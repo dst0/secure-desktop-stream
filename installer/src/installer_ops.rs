@@ -19,7 +19,7 @@ use crate::probe::{
 use crate::uninstall::{record_client_install, record_host_install, HostManifestEntry};
 use crate::validation::{
     constant_time_hex_eq, shell_single_quote, validate_https_url, validate_ip_or_host,
-    validate_ipv4_or_ipv6_literal, validate_pin, validate_sha256_hex, validate_signing_identity,
+    validate_lan_controller_ip, validate_pin, validate_sha256_hex, validate_signing_identity,
     validate_ssh_target,
 };
 use base64::Engine;
@@ -2228,7 +2228,7 @@ pub async fn open_pairing_session(
     let host = validate_ip_or_host(&req.host).map_err(|e| e.to_string())?;
     let ssh_target = validate_ssh_target(&req.ssh_target).map_err(|e| e.to_string())?;
     let controller_ip =
-        validate_ipv4_or_ipv6_literal(&req.controller_ip).map_err(|e| e.to_string())?;
+        validate_lan_controller_ip(&req.controller_ip).map_err(|e| e.to_string())?;
     let mut effective_fw = req.firewall_backend;
     if effective_fw == crate::config_gen::FirewallBackend::Auto && !req.dry_run {
         let mut fw_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);

@@ -19,6 +19,8 @@ pub enum ValidationError {
     InvalidHost(String),
     #[error("invalid IP address literal: {0}")]
     InvalidIpLiteral(String),
+    #[error("controller IP must be a LAN address (RFC1918, IPv6 ULA or link-local): {0}")]
+    NonLanControllerIp(String),
     #[error("invalid SSH target (expected user@host or host): {0}")]
     InvalidSshTarget(String),
     #[error("invalid X11 display (expected :1 through :99): {0}")]
@@ -106,7 +108,11 @@ pub fn validate_ipv4_or_ipv6_literal(raw: &str) -> Result<IpAddr, ValidationErro
     Ok(ip)
 }
 
-/// Returns `true` when an IP address belongs to RFC1918/CGNAT/ULA/link-local/loopback space.
+/// Returns `true` when an IP address belongs to RFC1918/ULA/link-local/loopback space.
+///
+/// Carrier-grade NAT (100.64.0.0/10, also used by Tailscale) is deliberately NOT treated as
+/// private: Secure Desktop Stream is LAN-only and must not be reachable through a tailnet or an
+/// ISP NAT range.
 pub fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_private_v4(v4),
@@ -119,8 +125,6 @@ fn is_private_v4(v4: Ipv4Addr) -> bool {
     v4.is_private()
         || v4.is_loopback()
         || v4.is_link_local()
-        // Carrier-grade NAT / Tailscale 100.64.0.0/10
-        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
         // RFC 5737 TEST-NETs commonly used in offline fixtures
         || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
 }
@@ -130,6 +134,19 @@ fn is_private_v6(v6: Ipv6Addr) -> bool {
         || v6.is_unique_local()
         || ((v6.segments()[0] & 0xffc0) == 0xfe80)
         || v6.to_ipv4_mapped().is_some_and(is_private_v4)
+}
+
+/// Validates the controller (client) address used for host firewall allow rules: an IP literal
+/// that is a LAN address. Public, CGNAT/tailnet and loopback addresses are refused so a generated
+/// rule can never open the stream ports beyond the local network.
+pub fn validate_lan_controller_ip(raw: &str) -> Result<IpAddr, ValidationError> {
+    let ip = validate_ipv4_or_ipv6_literal(raw)?;
+    let lan =
+        is_private_or_loopback_ip(ip) && !ip.is_loopback() && !ip.to_canonical().is_loopback();
+    if !lan {
+        return Err(ValidationError::NonLanControllerIp(raw.trim().to_string()));
+    }
+    Ok(ip)
 }
 
 /// Validates an SSH destination (`user@host` or `host` alias) without CLI flags or metacharacters.
@@ -378,6 +395,40 @@ pub fn constant_time_hex_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_ip_must_be_lan() {
+        for ok in [
+            "192.168.1.10",
+            "10.0.0.5",
+            "172.16.3.4",
+            "fd12:3456::1",
+            "fe80::1",
+        ] {
+            assert!(
+                validate_lan_controller_ip(ok).is_ok(),
+                "{ok} should be accepted"
+            );
+        }
+        for bad in [
+            "100.64.0.1",      // CGNAT / Tailscale
+            "100.100.100.100", // Tailscale MagicDNS range
+            "8.8.8.8",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "2001:4860::8888",
+        ] {
+            assert!(
+                matches!(
+                    validate_lan_controller_ip(bad),
+                    Err(ValidationError::NonLanControllerIp(_))
+                ),
+                "{bad} should be refused"
+            );
+        }
+        assert!(!is_private_or_loopback_ip("100.64.0.1".parse().unwrap()));
+    }
 
     #[test]
     fn host_and_ssh_validators_reject_injection_and_flags() {
