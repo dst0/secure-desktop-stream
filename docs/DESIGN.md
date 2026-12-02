@@ -46,14 +46,84 @@ Everything below is designed so that each of those "must not" rows maps to a con
 
 Facts from the host source (Sunshine v2026.1120.205658):
 
-* The nvhttp HTTPS server runs on **one asio thread** (`thread_pool_size=1`). A handler that
-  blocks stalls `/serverinfo`, `/launch` and every other client. Therefore every `/sds/v1/*`
-  handler only validates and enqueues work; disk I/O, hashing and clipboard backend calls run
-  on dedicated worker threads that write the response asynchronously (the handler keeps the
-  `shared_ptr<Response>`). Long-polls are parked the same way. The host uses two workers:
-  `sds` (clipboard backend calls, events, stream lifecycle) and `sds-io` (uploads, outbox
-  reads, hashing), so a large file operation never delays clipboard traffic. `sds::stop()`
-  runs before the HTTPS server is destroyed and completes every parked response.
+* Upstream ran the nvhttp HTTPS server on **one asio thread** (`thread_pool_size=1`). The
+  fork's Rust HTTP server (`third-party/sds-http-rs`) runs each connection's handler on its own
+  blocking thread, so handlers of different connections run in parallel. To keep upstream's
+  guarantee for state that has no locks of its own (app launch and termination in
+  `proc::proc`, `rtsp_stream::session_count()`, the process-wide session overrides, host
+  audio), every GameStream handler on both nvhttp servers (`/launch`, `/resume`, `/cancel`,
+  `/serverinfo`, `/applist`, `/appasset`, unknown paths) runs one at a time under one
+  process-wide host-state mutex (`http::host_state_mutex()`). The Web UI's state-changing
+  handlers (apps, clients, config, credentials, covers, display and portal resets, license)
+  take the same mutex after authentication and the CSRF check, so a password check never runs
+  under it. `/pair` (its own locks; it waits for the Web UI PIN and the client's next round
+  trip), the Web UI's `POST /api/pin` (it waits for that round trip), `restart` and the
+  permission prompt do not take it. `/sds/v1/*` handlers never take it either: a GameStream
+  handler that blocks stalls the other GameStream handlers, but not `/sds`. Therefore every
+  `/sds/v1/*` handler only validates and enqueues work; disk I/O, hashing and clipboard
+  backend calls run on dedicated worker threads that write the response asynchronously (the
+  handler keeps the `shared_ptr<Response>`). Long-polls are parked the same way. The host
+  uses two workers: `sds` (clipboard backend calls, events, stream lifecycle) and `sds-io`
+  (uploads, outbox reads, hashing), so a large file operation never delays clipboard traffic.
+  `sds::stop()` runs before the HTTPS server is destroyed and completes every parked response.
+* Connection admission (47984, 47989 and the Web UI): an accepted socket first takes a slot in
+  a pre-authentication pool of 64 sockets, at most 8 per source (16 on the Web UI). A source is
+  an IPv4 address, an off-link IPv6 peer's /64 prefix (IPv4-mapped IPv6 counts as IPv4), an
+  on-link IPv6 peer's own address with its scope, or all loopback addresses together
+  (`127.0.0.0/8` and `::1`), since one host can use any of those. Sources form groups whose
+  sources are free to one host, each capped at half the pool: on-link IPv6 addresses inside the
+  /64 of the server address the connection arrived on, or in fe80::/64 of one interface; and
+  off-link /64s inside one /56 (a site typically gets 256). IPv4 and loopback sources are groups
+  of their own. A newcomer is never refused: when its source holds its share, that source's
+  oldest unprotected socket is closed, else its oldest protected one; a capped group at its cap
+  loses its oldest unprotected socket (heaviest source first), else its oldest protected one;
+  and a full pool uses the dynamic fair share max(1, pool / active groups). A newcomer whose
+  group is above the fair share displaces a socket of its own group (unprotected first), at the
+  share only an unprotected one of its own; otherwise the group
+  holding the most sockets above the fair share loses its oldest unprotected socket, else its
+  oldest protected one; with no group above the fair share, the heaviest group's oldest
+  unprotected socket goes. A group at or below the fair share never loses a protected socket,
+  and never any socket while another group is above it (except an unprotected one of the
+  newcomer's own group). If nothing may go, the pool grows up to twice
+  its size, where the heaviest group loses its oldest socket regardless. Protected means a
+  handler running or a response parked (a pairing request waiting for the PIN); TLS handshakes,
+  request reads and response writes never are, since a peer can stall any of them cheaply.
+  Accepted limitation: address-based fairness (connections and pairing sessions) cannot defend
+  against one attacker with many routable IPv6 addresses (a /48 from a tunnel broker gives 256
+  capped /56 groups), and further prefix levels would only move that limit. IPv6 is off by
+  default (`address_family = ipv4`, as on the deployed hosts); with `address_family = both`
+  Sunshine logs a startup warning recommending `ipv4` plus a firewall allowlist.
+  A socket must finish the TLS handshake and send its first request byte within 2 s, and may
+  stay unauthenticated for at most 10 s in total. Keep-alive
+  does not extend that; time the server spends producing a response (a pairing request waiting
+  for the PIN) does not count against it. A response normally has `timeout_content` (30 s);
+  a parked pairing response may wait up to the pairing-session lifetime (5 min), and a socket
+  whose peer closes while a response is pending is released at once. Only after its client certificate is verified
+  (47984) or a request on it passes the Web UI login does it move to the authenticated budget
+  (64 connections; at most 8 per certificate on 47984). Nothing on 47989 authenticates, so its
+  connections always stay in the pre-auth pool and may carry at most 4 requests. A peer with
+  many addresses therefore only displaces its own and other heavy sources' sockets and cannot
+  lock paired clients or a pairing request out. A peer with more addresses than the pool has
+  slots, or a client that shares its address (the same host, the same NAT), can still be
+  displaced.
+* Prep and undo commands run while `/launch` or `/cancel` hold the host-state lock; each runs
+  in its own process group (on Windows a job object whose members cannot break away) and is
+  terminated with its whole process tree after 60 s so that a hung command cannot keep the lock
+  (long-running helpers belong in `detached`). The command is polled without being reaped (`waitid(WNOWAIT)`), so its pid and
+  group cannot be reused before the kill; the wait after the kill is bounded (5 s), after which
+  the command is abandoned. Background helpers of a command that finished by itself keep
+  running. A helper that leaves the group (`setsid`) escapes the kill. Limitation (Windows):
+  since the job forbids breakaway, a descendant that asks for `CREATE_BREAKAWAY_FROM_JOB` fails
+  to start (`ERROR_ACCESS_DENIED`); such helpers belong in `detached`. A failure to set the job
+  limits is logged as a warning, and a command that exits non-zero is logged with this hint.
+* Pairing (`getservercert` waiting for the PIN): at most 32 pending sessions, at most 4 per
+  source, with sources and groups as for connections (using the server address the request
+  arrived on); a capped IPv6 group (on-link /64, fe80::/64, off-link /56) holds at most 16. A newer request from a source over its
+  share replaces that source's oldest session, a capped group at its cap replaces its heaviest
+  address's oldest session, and a full store makes room by the same dynamic fair share as the
+  connection pool; a replaced request is answered with 503 at once. A session whose connection closed
+  before the PIN was entered is dropped, and a retry with the same `uniqueid` replaces a
+  session that can no longer be answered instead of getting 409.
 * Simple-Web-Server buffers the whole request body before calling the handler, so the
   server-wide `max_request_streambuf_size` caps memory (section 4.3) and uploads are chunked
   at the application level.
@@ -182,8 +252,8 @@ client's own caps (`clipboard_text_max` 16 MiB, `clipboard_image_max` 64 MiB, `c
 | `clipboard_rate` | 10/s | per client, both directions |
 | `file_max` | 4 GiB | per file |
 | `file_chunk_max` | 4 MiB | request body cap for upload chunks and download ranges |
-| `file_uploads_max_concurrent` | 2 | open upload sessions per client |
-| `file_min_free_space` | 1 GiB | refuse uploads that would leave less free space |
+| `file_uploads_max_concurrent` | 2 | open upload sessions and drops per client, together |
+| `file_min_free_space` | 1 GiB | refuse uploads, drops and client offers that would leave less free space (checked on create and on every chunk; staging keeps at least 64 MiB) |
 | `file_upload_idle_timeout` | 120 s | idle upload sessions are discarded with their `.part` file |
 
 The HTTPS server's maximum request buffer is set to
@@ -565,11 +635,31 @@ When `file_clipboard` / `lazy_clipboard` is enabled (permission check `clipboard
   staged `NSURL` fallback on chunk completion if Finder rejects lazy `NSPasteboardTypeFileURL`),
   client downloads `GET /sds/v1/clipboard-offer/<offer>/entries/<entry>?offset=N&length=M`
   (checking `X-SDS-File-Sha256`) into quarantined `0600` files.
+  * An image offer (`kind:"image"`, one entry) larger than min(`clipboard_image_max`,
+    64 MiB) is refused when it is announced. Images are fetched into memory only, never
+    staged to disk, and must pass the 5.1 PNG check (signature, IHDR, w*h*4 <= 256 MiB)
+    before the pasteboard sees them; the client never reads a staged file into memory.
+  * File offers are staged only if at least 1 GiB stays free after the whole offer (as for
+    outbox downloads, 6.5). That check, the outbox check and a re-check before every chunk
+    write subtract what any in-flight outbox download or lazy staging still has to write, so
+    concurrent transfers cannot together cross the floor. The last chunk of every entry must
+    carry a 64-hex
+    `X-SDS-File-Sha256` that matches the received bytes; otherwise the entry fails and is
+    never published.
 * **Unified Drag-and-Drop (`xdnd_drop`):** Dragged files/images upload via `POST /sds/v1/drops`
   (carrying normalized `[0,1]` coordinates relative to the rendered video rect), `PUT /sds/v1/drops/<id>?offset=N`,
   and `POST /sds/v1/drops/<id>/complete`. Host drives X11 XDND v5 at the deepest `XdndAware`
   window under the mapped pointer coordinates and falls back atomically to `file_inbox_dir`
   (`~/Downloads/Moonlight`) when unaccepted.
+* **Host staging limits (S11, S12):** when a drop or a client offer creates its stage, its
+  declared size is reserved against a global budget (2 x `file_max`) and a per-client budget
+  (`file_max`); the reservation is released when the drop or offer completes, is cancelled or
+  retired, or its stream ends. A stage is created only if free space covers every reserved
+  byte not yet written plus the floor, and every staged chunk re-checks the floor
+  (`max(file_min_free_space, 64 MiB)`), whether the stage is in `$XDG_RUNTIME_DIR` (RAM) or in
+  appdata. Exceeding either gives `507 insufficient_space`. Drops and uploads share
+  `file_uploads_max_concurrent`, re-checked on the `sds-io` worker where every create runs
+  (`429`). Only the client that published an offer can cancel it; other clients get `404`.
 
 ## 7. Microphone passthrough
 
@@ -601,10 +691,12 @@ control stream, no control-stream changes.
   stream starts, then every 500 ms until the first mic packet, then every 5 s.
 * The host binds the UDP source endpoint (address **and port**) of the first valid ping, and
   only if the ping's source address equals the RTSP client's address (IPv4-mapped IPv6 is
-  normalized). A ping from another endpoint never rebinds. Data packets are routed by the bound
-  endpoint; packets from any other source, or before the binding, are dropped without
-  decryption. (An on-path attacker can race the binding, which only denies the mic: data must
-  still authenticate.)
+  normalized). A ping from another endpoint never rebinds. An endpoint is bound to at most one
+  session: a ping from an endpoint that another session already holds is rejected, so a second
+  client behind the same address cannot take over the first one's packets. Data packets are
+  routed by the bound endpoint; packets from any other source, or before the binding, are
+  dropped without decryption. (An on-path attacker can race the binding, which only denies the
+  mic: data must still authenticate.)
 * The host opens the mic UDP socket only while at least one mic session is running and closes
   it after the last one ends (not with the other stream sockets).
 * Client lifecycle (common-c): the mic stream starts after the input stream, i.e. once the
@@ -671,7 +763,10 @@ struct sds_mic_header {      // 12 bytes, big-endian, authenticated as GCM AAD
   at stream end. Fallback when no PipeWire daemon is reachable but PulseAudio is:
   `module-null-sink sink_name=sunshine_mic_sink` + `module-remap-source
   master=sunshine_mic_sink.monitor source_name=sunshine-mic` loaded and unloaded by the mic
-  code's own PulseAudio context, fed by a playback stream into the null sink.
+  code's own PulseAudio context, fed by a playback stream into the null sink. The modules are
+  reference-counted across concurrent sessions and unloaded by the last one, and the playback
+  stream uses `PA_STREAM_DONT_MOVE`, so if the sink disappears the stream is killed instead of
+  being moved to the host speakers.
 * Windows: render with WASAPI (shared mode, 48 kHz mono S16 with auto-conversion) into the
   playback side of a loopback cable whose capture side apps use as a microphone: "CABLE Input"
   (VB-CABLE), else a "Steam Streaming Microphone" render endpoint. `mic_device` (name substring
@@ -711,11 +806,97 @@ struct sds_mic_header {      // 12 bytes, big-endian, authenticated as GCM AAD
   on Linux/Windows hosts.
 * Client private key stored in the login Keychain as a generic password item. The service
   is `local.secure-desktop-stream.Moonlight.identity.<SHA256 of absolute profile path>`;
-  separate profiles and the upstream application have separate identities. The implementation
-  uses the login Keychain's access control; it does not set an iOS-style "this device only"
-  accessibility attribute. Existing matching QSettings PEM is migrated and removed from
+  separate profiles and the upstream application have separate identities. The item is
+  non-synchronizable; the code sets `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, which
+  the macOS file-based login keychain ignores, so protection comes from the login Keychain's
+  access control. Existing matching QSettings PEM is migrated and removed from
   QSettings after a verified Keychain write. If either half of an existing identity is missing
   or mismatched, startup preserves it and reports a recovery error rather than replacing it.
+  Migration moves the same RSA key; it does not rotate it. Copies of the old plaintext
+  settings can survive in Time Machine backups and APFS snapshots, so a user who needs a
+  clean identity re-pairs every host after migration (known limitation, no automatic
+  rotation).
+* UI text: host-controlled strings (host names, GPU adapter names, app names, host error
+  messages) are always rendered as plain text (`Text.PlainText` on every dynamic QML
+  `Label`/`Text`, the shared tool tip, message dialogs and the items of every combo box, all of
+  which are `AutoResizingComboBox`); Controls 2 controls and dialog titles only show trusted
+  UI strings. Host strings are also sanitized when they are received or loaded from settings:
+  `<`, `>`, `&`, control and invisible format characters (including bidi overrides) are
+  removed, whitespace is collapsed, and names are capped at 64 (host names, PCI slots) or 128
+  characters (adapter and app names); adapters whose id would need sanitizing are dropped,
+  and encoder/lossless-backend tokens must be `[a-z0-9_.-]{1,32}`.
+  The QML engine uses a network access manager that refuses everything except `qrc:`,
+  `file:` and `data:` URLs (and every non-GET/HEAD request), so no QML `Text`, `Image` or
+  `XMLHttpRequest` can load remote content.
+* Shaders (`sds_lossless.metal`, the lossless SPIR-V, `vt_renderer.metal`, D3D11 and EGL
+  shaders), the overlay font (`ModeSeven.ttf`) and the gamepad mapping database
+  (`gamecontrollerdb.txt`) are loaded only from the copy compiled into the binary
+  (`:/data/`), never from the user-writable cache folder or the working directory.
+* QML disk cache: off. Qt accepts a cached compiled unit when its URL and the MD5 of the QML
+  source match, without checking the bytecode, so a unit planted in the cache folder would
+  run inside the app. Before the QML engine exists the client sets `QML_DISABLE_DISK_CACHE=1`
+  and clears `QML_FORCE_DISK_CACHE` (which overrides it), `QML_DISK_CACHE` and
+  `QML_DISK_CACHE_PATH`; the UI is compiled from the embedded sources at every start. Qt
+  Quick's graphics pipeline cache (`qtpipelinecache-*/qqpc_metal`, handed to Metal after
+  checking only the QRhi version, device name and OS version) is off as well
+  (`QSG_RHI_DISABLE_DISK_CACHE=1`, `QSG_RHI_PIPELINE_CACHE_LOAD`/`_SAVE` cleared).
+* Process start: the macOS bundle has no Team ID (it is signed ad hoc or with a local
+  self-signed identity), which needs the `disable-library-validation` entitlement, so dyld
+  would load any dylib the process opens. `CFBundleExecutable` (`Contents/MacOS/Moonlight`)
+  is the app itself. (0) The bundled SDL3 and sdl2-compat are built by
+  `tools/build-client-mac.sh` from the pinned upstream releases that match the Homebrew
+  packages the app compiles against (`SDL3-3.4.16.tar.gz`, SHA-256
+  `7322236cd12090c3eb40b9728be4d49c76f66ad17d04369584d4ecad5cf77c68`;
+  `sdl2-compat-2.32.72.tar.gz`, SHA-256
+  `a14d2f78dad8e83ef1039b6534ace4d14f11f5b11d023af989affd70ac1bb35e`; both values are the
+  source checksums in Homebrew's SBOMs; builds cached under `build/deps/`), each with
+  `SDL_DYNAMIC_API` set to 0 in `src/dynapi/SDL_dynapi.h` (neither project has a build option
+  for it). SDL3 therefore has no `SDL3_DYNAMIC_API` loader at all; this matters because
+  sdl2-compat's constructor calls into SDL3 before `main()`. sdl2-compat has no
+  `SDL2COMPAT_*` variable that names a library, but it carries SDL2's dynamic API
+  (`SDL_DYNAMIC_API`, read on the first SDL2 call, after the scrub below) and searched for
+  SDL3 in `~/Library/Frameworks/SDL3.framework` (`HOME` as fallback), `/Library/Frameworks`
+  and the dyld default paths whenever the SDL3 next to it failed to load; the build compiles
+  the former out and patches `LoadSDL3Library()` to open only `@loader_path/libSDL3.dylib`
+  (`Contents/Frameworks`). The build fails if either library still contains its lookup or
+  sdl2-compat names another SDL3 location, and refuses to fall back to Homebrew's builds
+  unless `SDS_ALLOW_HOMEBREW_SDL3=1` is set for a development bundle. On the macOS bundle
+  only, (1) `main()` first unsets
+  every variable that points Qt, SDL, OpenSSL, Vulkan, VA-API/VDPAU or the GL/EGL loaders at
+  code (`QT_PLUGIN_PATH`, `QT_QPA_PLATFORM_PLUGIN_PATH`, `QML_IMPORT_PATH`,
+  `QML2_IMPORT_PATH`, `QT_QPA_PLATFORMTHEME`, `QT_STYLE_OVERRIDE`, `QT_VULKAN_LIB`,
+  `QSG_RHI_BACKEND`, `SDL_DYNAMIC_API`, `SDL3_DYNAMIC_API`, `SDL_*_LIBRARY`, `OPENSSL_CONF`,
+  `OPENSSL_MODULES`, `OPENSSL_ENGINES`, `VK_*` layer and driver lists, ...); (2) it then
+  initializes every libcrypto in the process (the linked 4.x and the 3.x that FFmpeg brings)
+  with `OPENSSL_INIT_NO_LOAD_CONFIG`, so no `openssl.cnf` (which can load provider modules)
+  is ever read, even when Qt's TLS backend initializes OpenSSL later; Qt Quick is pinned to
+  Metal (`QQuickWindow::setGraphicsApi`), so no `QSG_RHI_BACKEND` can make it create a Vulkan
+  instance that would load `QT_VULKAN_LIB`, and `Qt::AA_DisableShaderDiskCache` is set;
+  (3) right after the `QGuiApplication` exists, Qt's library paths are the bundle's `PlugIns`
+  folder only; (4) the build writes `Contents/Resources/qt.conf` (`Prefix = .`,
+  `Plugins = PlugIns`, `QmlImports = Resources/qml`), so Qt never derives a prefix (and
+  `<prefix>/share/qt/plugins`) outside the bundle, and adds any QML module `qmldir`
+  macdeployqt left out (QtQuick.Templates), so every QML plugin resolves inside the bundle.
+  The build works with the local identity and ad hoc (`-`). `tools/run-client-smoke-test.sh`
+  starts the built bundle in portable mode twice, directly and through LaunchServices
+  (`open -n`, which starts apps in `/`, so the smoke-test-only `SDS_SMOKE_WORKDIR` names the
+  portable folder), with planted `SDL3_DYNAMIC_API`, `SDL_DYNAMIC_API`, `QT_VULKAN_LIB`,
+  `QSG_RHI_BACKEND=vulkan`, `OPENSSL_CONF` and `QT_PLUGIN_PATH` that each point at a canary
+  dylib (control runs prove each canary loads when used directly). It fails if the main
+  window does not load, if QML/plugin errors are logged, if any plugin loads from outside the
+  bundle, if any canary runs, if the bundled SDL3 or sdl2-compat still has its dynamic API
+  or if, during the direct launch, `lsof` shows an SDL3 or sdl2-compat image mapped from
+  outside `Contents/Frameworks`. Signing with a real Team ID (and dropping
+  `disable-library-validation`) remains the long-term fix.
+* Lossless (SDLL) video: every frame must have exactly the negotiated stream width and
+  height. Any other frame is rejected on its header, before its payload is buffered or
+  queued, and again by every renderer and the CPU decoder. The receive buffer and packet
+  bound follow the negotiated size, the frame queue holds at most 4 frames and 64 MiB (one
+  frame is always accepted), and an allocation failure while decoding drops the frame and
+  requests a keyframe. The host captures at its display's native size, so lossless mode needs
+  the host display to match the stream resolution ("Match host resolution while streaming",
+  or the same resolution on both sides); if wrong-size frames persist for 3 s the session
+  ends with an error that says so.
 * Connections use numeric private/link-local or loopback addresses. Hostnames and public
   addresses are refused before network activity; HTTP redirects are never followed. HTTPS
   traffic is pinned to the paired host certificate with client-certificate authentication.
@@ -807,25 +988,43 @@ Client (`moonlight-qt/`):
 | S8 | Symlink/reparse inbox or outbox, symlinked `.part` target, symlink in outbox -> refused | host |
 | S9 | Never overwrite: collision -> `name (n)`; `O_EXCL` | both |
 | S10 | Upload session of client A not usable by client B | host |
-| S11 | Disk space floor and per-file max | host |
-| S12 | Concurrency and rate limits | host |
+| S11 | Disk space floor (uploads, drops, client offers; on create and on every chunk), staging reservations and per-file max | host |
+| S12 | Concurrency and rate limits (drops and uploads share one cap) | host |
 | S13 | Clipboard: invalid UTF-8 / NUL / bad PNG header / oversized -> rejected | both |
 | S14 | Received files not executable; Windows MOTW; macOS quarantine xattr | both |
 | S15 | Mic: unauthenticated or replayed packets dropped; mic only with permission | host |
 | S16 | All new state cleared when the stream ends | host |
+| S17 | Lazy host image above min(`clipboard_image_max`, 64 MiB) refused; images never staged; PNG check before the pasteboard; lazy files need the 1 GiB floor and `X-SDS-File-Sha256` | client |
+| S18 | Lossless frames of another size than the negotiated one rejected before buffering; queue bounded; allocation failure drops the frame | client |
+| S19 | Host strings (labels, tool tips, dialogs, combo items) rendered as plain text; host, adapter and app names sanitized; the QML engine never loads remote URLs | client |
+| S20 | Shaders, overlay font and gamepad DB loaded only from the built-in resources; QML bytecode and Qt Quick pipeline caches never loaded from disk | client |
+| S21 | Bundled SDL3 built without its dynamic API (no pre-`main()` `SDL3_DYNAMIC_API` lookup); bundle-only environment scrub; no OpenSSL config ever read; Qt Quick Metal only; plugins only from the bundle (`qt.conf`, library paths); smoke test with canary plants | client |
 
 Host tests live in `sunshine/tests/unit/sds` (`test_sds_*.cpp`: auth S2-S6/S12, http S1/S2/S6/S10
 over a real mTLS server, sanitize S7, files S8/S9/S10/S11/S14, clipboard S13, module S16,
 events, fs, rtsp, nvhttp permissions, config). Client-side tests live in `moonlight-qt/tests/sds`: S7 `tst_sanitizer`, S9 and S14
 `tst_downloaddir` and `tst_sdsclient`, S13 `tst_clipboard` and `tst_sdsclient`, plus server
-certificate pinning (`tst_sdsclient::pinningRejectsWrongServerCert`).
+certificate pinning (`tst_sdsclient::pinningRejectsWrongServerCert`). S17 is covered by
+`tst_sdsclient` (`lazyHostImageCappedAndAlwaysValidated`, `lazyFetchNeedsFileHashAndFreeSpace`),
+`tst_controller` and `tst_fileclipboard`; S18-S21 live in `moonlight-qt/tests/unit`
+(`test_lossless_codec`, `tst_qmlsafety`, `tst_startuphardening`, `tst_sourcepolicy`); S21
+is also covered end to end by `tests/smoke/macos-bundle-smoke.sh`.
 
 ## 10. Hardening (non-feature) changes, for reference
 
 Host: mDNS advertising off by default (`mdns_advertise`), UPnP off, `lan_encryption_mode=2`,
 `wan_encryption_mode=2`, `origin_web_ui_allowed=pc`, no unauthenticated first-run password
 setup (credentials must exist before the service starts: `sunshine --creds` or a
-pre-provisioned state file), web UI login rate limiting and lockout, no external fetches from
+pre-provisioned state file), web UI login rate limiting and lockout (each password check is
+reserved under the limiter lock, one at a time per source, and counts as a failure until it
+finishes; a loopback login does not clear the failures recorded for loopback, which every
+local user shares; a successful login sets an `sds_session` cookie (`HttpOnly`, `Secure`,
+`SameSite=Strict`, 256-bit random token, 1 h idle lifetime, bound to the Authorization header
+and the stored credentials, revoked by logout; re-sent with every authenticated response, so
+the browser's `Max-Age` is renewed together with the server-side lifetime). While a source is locked out only that token
+is accepted, so another local user's guesses cannot lock out a logged-in admin; every other
+attempt, a previously verified header included, is refused without evaluating a password and
+counted against the source), no external fetches from
 the web UI or the C++ code (igdb covers, GitHub release checks), no `setcap` in packages.
 
 Client: no update checks, no compatibility list or gamepad DB downloads, no STUN, no
@@ -880,3 +1079,86 @@ safest reading was chosen):
 * 4.3, 4.5, 6.6: `file_clipboard` generalized config toggle, lazy clipboard offers & 4 MiB
   chunked streaming (`clipboard_offer`, `clipboard_pull`), clipboard-manager `SelectionRequest`
   blocking, and unified `/sds/v1/drops` XDND v5 delivery with `~/Downloads/Moonlight` fallback.
+
+2026-12-02, client security review fixes (moonlight-qt `fix/sds-client-review-findings`):
+
+* 6.6: lazy host image offers capped at min(`clipboard_image_max`, 64 MiB), never staged,
+  always PNG-checked; lazy files need the 1 GiB free-space floor and a mandatory
+  `X-SDS-File-Sha256` on the last chunk.
+* 8: lossless frames must match the negotiated stream size (bounded queue, no crash on
+  allocation failure); host strings shown as plain text, host names sanitized, QML engine
+  refuses remote URLs; shaders only from built-in resources; Keychain attribute wording
+  corrected and the unrotated-key migration limitation documented.
+* 9: client checks S17-S20 and their test locations.
+* After re-review: combo box items are plain text and adapter/app names are sanitized (8);
+  in-flight transfers share the free-space floor (6.6); the overlay font and gamepad DB load
+  only from built-in resources (8); the QML disk cache is disabled (8, S20).
+* After re-review 3: Qt Quick pipeline cache off; process-start environment scrub, OpenSSL
+  config lock-down, bundle-only plugin paths and `qt.conf` (8, S21); missing QML `qmldir`
+  files deployed and a bundle startup smoke test added (8, S21).
+* After re-review 4: second layer limited to the macOS bundle, Qt Quick pinned to Metal,
+  shader disk cache off, canary plants in the smoke test (8, S21).
+* After re-review 5: no launcher (`CFBundleExecutable` is the app again); the bundled SDL3 and
+  sdl2-compat are built from pinned release sources with their dynamic APIs compiled out, and
+  sdl2-compat opens only the SDL3 next to it; the smoke test also starts the bundle through
+  LaunchServices and checks the mapped SDL images (8, S21).
+
+2026-12-02, host security review fixes (sunshine `fix/sds-host-review-findings`):
+
+* 3.0: the Rust HTTP server runs handlers in parallel; GameStream handlers and the Web UI's
+  state-changing handlers are serialized by one host-state mutex (`/sds` and `/pair` bypass
+  it). Connections first take a per-source-capped pre-authentication slot (32 total, 8 per
+  address, 2 s handshake/first-byte deadline) and are charged to the 64-connection budget only
+  after client verification or Web UI login.
+* 4.2, 6.6: drops and client offers reserve their declared size against global and per-client
+  staging budgets and re-check the free-space floor on every chunk; drops and uploads share
+  `file_uploads_max_concurrent`; only an offer's publisher can cancel it.
+* 7: a mic endpoint binds to one session only; the PulseAudio fallback reference-counts its
+  modules and uses `PA_STREAM_DONT_MOVE`.
+* 10: login attempts are reserved atomically; loopback logins keep the shared failure history.
+
+2026-12-02, host re-review fixes (same branch):
+
+* 3.0: pre-auth pool of 64, sources grouped by IPv6 /64 and loopback; newcomers evict the
+  oldest socket of their own over-share source or of the heaviest source instead of being
+  refused; unauthenticated connections live at most 10 s (47989: at most 4 requests each);
+  prep and undo commands are terminated after 60 s.
+* 10: verified (cached) Web UI logins are accepted before the lockout check.
+
+2026-12-02, host re-review 2 fixes (same branch):
+
+* 3.0: busy sockets (TLS handshake, request in flight, parked response) are never evicted; a
+  source may exceed its share only up to twice; on-link IPv6 peers are grouped by address and
+  scope; parked pairing responses may wait 5 min and are released when their peer closes;
+  prep and undo commands are killed with their process tree, with a bounded wait.
+* 3.0: pending pairing sessions are capped per source (4) and replaced instead of refused;
+  sessions whose connection closed are dropped.
+* 10: during a lockout only the session cookie of an earlier login passes; cached headers do
+  not, and refused attempts are counted.
+
+2026-12-02, host re-review 3 fixes (same branch):
+
+* 3.0: a newcomer is never refused again; TLS handshakes are no longer busy; busy sockets are
+  protected only within their source's share and below twice the pool size; pairing sessions
+  group on-link IPv6 hosts by address using the local address; on Windows a prep command's
+  descendants cannot break away from its job (documented limitation: `CREATE_BREAKAWAY_FROM_JOB`
+  then fails).
+* 10: the session cookie is re-sent whenever it is accepted.
+
+2026-12-02, host re-review 4 fixes (same branch):
+
+* 3.0: protection covers only a running handler or a parked response (busy is cleared once the
+  response is ready, so slow-read writes are evictable); a full pool evicts by the dynamic fair
+  share max(1, pool / active groups); on-link IPv6 addresses form groups capped at half the pool
+  and half the pairing store, with per-address fairness inside.
+
+2026-12-02, host re-review 5 fixes (same branch):
+
+* 3.0: a newcomer's group at the fair share only gives up an unprotected socket of its own
+  (otherwise the group most above the share pays); off-link IPv6 /56s are capped groups of /64
+  sources (half the pool, half the pairing store).
+
+2026-12-02, host re-review 6 notes (same branch):
+
+* 3.0: the many-IPv6-addresses limit of address-based fairness is an accepted limitation;
+  `address_family` defaults to `ipv4`, and `both` logs a startup warning.
