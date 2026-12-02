@@ -897,6 +897,27 @@ struct sds_mic_header {      // 12 bytes, big-endian, authenticated as GCM AAD
   the host display to match the stream resolution ("Match host resolution while streaming",
   or the same resolution on both sides); if wrong-size frames persist for 3 s the session
   ends with an error that says so.
+* Lossless client memory: let P = `SdsLosslessClient::maxPacketBytes(w, h)` for the negotiated
+  w x h (header plus the worst-case tile payload, at most 128 MiB; about 6 MiB at 1080p and
+  24 MiB at 4K). The client never holds more frame data than max(64 MiB, P) in the queue, plus P
+  being received or (while reading is paused for backpressure) completed and waiting outside
+  the queue, plus P held by the decode thread, plus 3 P in the packet buffers of the 3-slot
+  Metal decode ring (each slot also holds its tile descriptors, 32 bytes per tile, and row
+  CRCs, 4 bytes per 256-pixel segment per row), plus the 4 MiB socket read buffer. Decoded
+  pixels add two w x h x 4 frame buffers, and two more if the CPU decoder runs. At 4K that is
+  about 190 MiB of packets and 64 MiB of frames. Frames of another size never get a buffer, and
+  a failed receive-buffer allocation drops only that packet (a dropped frame requests a
+  keyframe).
+* Host cursor (SDCU, only in absolute mouse mode, when the client asked for it with
+  `set_cursor_mode`): packets of a client that did not ask are skipped unread. The header must
+  carry the protocol version and known flags only; a shape is 1..256 pixels per side, exactly
+  width x height x 4 BGRA bytes, with the hotspot inside it. The client checks the image again
+  where it becomes the OS cursor, draws it at most 128 points per side (aspect kept), shows it
+  only while it lies entirely inside the stream window (the system arrow otherwise, so it never
+  covers other windows or the menu bar) and creates OS cursors at most once per 16 ms (the newest
+  update wins, a throttled one is applied later). The client holds at most three 256 KiB cursor
+  images (being received, waiting for the main thread, current) plus its OS cursors (at most
+  128 x 128 x 4 bytes each).
 * Connections use numeric private/link-local or loopback addresses. Hostnames and public
   addresses are refused before network activity; HTTP redirects are never followed. HTTPS
   traffic is pinned to the paired host certificate with client-certificate authentication.
@@ -999,6 +1020,7 @@ Client (`moonlight-qt/`):
 | S19 | Host strings (labels, tool tips, dialogs, combo items) rendered as plain text; host, adapter and app names sanitized; the QML engine never loads remote URLs | client |
 | S20 | Shaders, overlay font and gamepad DB loaded only from the built-in resources; QML bytecode and Qt Quick pipeline caches never loaded from disk | client |
 | S21 | Bundled SDL3 built without its dynamic API (no pre-`main()` `SDL3_DYNAMIC_API` lookup); bundle-only environment scrub; no OpenSSL config ever read; Qt Quick Metal only; plugins only from the bundle (`qt.conf`, library paths); smoke test with canary plants | client |
+| S22 | SDCU cursor packets accepted only after the client requested cursor mode (otherwise skipped unread); version and flags checked, 1..256 pixels per side, image exactly width x height x 4 bytes, hotspot inside; re-checked at render time, drawn at most 128 points per side and only while inside the stream window; OS cursors created at most once per 16 ms | client |
 
 Host tests live in `sunshine/tests/unit/sds` (`test_sds_*.cpp`: auth S2-S6/S12, http S1/S2/S6/S10
 over a real mTLS server, sanitize S7, files S8/S9/S10/S11/S14, clipboard S13, module S16,
@@ -1006,9 +1028,11 @@ events, fs, rtsp, nvhttp permissions, config). Client-side tests live in `moonli
 `tst_downloaddir` and `tst_sdsclient`, S13 `tst_clipboard` and `tst_sdsclient`, plus server
 certificate pinning (`tst_sdsclient::pinningRejectsWrongServerCert`). S17 is covered by
 `tst_sdsclient` (`lazyHostImageCappedAndAlwaysValidated`, `lazyFetchNeedsFileHashAndFreeSpace`),
-`tst_controller` and `tst_fileclipboard`; S18-S21 live in `moonlight-qt/tests/unit`
-(`test_lossless_codec`, `tst_qmlsafety`, `tst_startuphardening`, `tst_sourcepolicy`); S21
-is also covered end to end by `tests/smoke/macos-bundle-smoke.sh`.
+`tst_controller` and `tst_fileclipboard`; S18-S22 live in `moonlight-qt/tests/unit`
+(`test_lossless_codec`, `test_metal_lossless`, `tst_qmlsafety`, `tst_startuphardening`,
+`tst_sourcepolicy`); S21 is also covered end to end by `tests/smoke/macos-bundle-smoke.sh`.
+The "send files" picker gate (files reach the host only from an open picker, once per opening,
+local paths only) is tested in `moonlight-qt/tests/sds/tst_filepicker`.
 
 ## 10. Hardening (non-feature) changes, for reference
 
@@ -1162,3 +1186,9 @@ safest reading was chosen):
 
 * 3.0: the many-IPv6-addresses limit of address-based fairness is an accepted limitation;
   `address_family` defaults to `ipv4`, and `both` logs a startup warning.
+
+2026-12-03, client merge with main (async Metal ring, zero-copy receive, client cursor, file picker):
+
+* 8: full lossless client memory bound (queue, pending or in-progress packet, decoder-held
+  packet, 3-slot Metal ring, socket buffer, frame buffers); host cursor (SDCU) rules.
+* 9: S22 (SDCU cursor); test locations (`test_metal_lossless`, `tst_filepicker`).
