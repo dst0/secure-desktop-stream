@@ -1021,6 +1021,7 @@ Client (`moonlight-qt/`):
 | S20 | Shaders, overlay font and gamepad DB loaded only from the built-in resources; QML bytecode and Qt Quick pipeline caches never loaded from disk | client |
 | S21 | Bundled SDL3 built without its dynamic API (no pre-`main()` `SDL3_DYNAMIC_API` lookup); bundle-only environment scrub; no OpenSSL config ever read; Qt Quick Metal only; plugins only from the bundle (`qt.conf`, library paths); smoke test with canary plants | client |
 | S22 | SDCU cursor packets accepted only after the client requested cursor mode (otherwise skipped unread); version and flags checked, 1..256 pixels per side, image exactly width x height x 4 bytes, hotspot inside; re-checked at render time, drawn at most 128 points per side and only while inside the stream window; OS cursors created at most once per 16 ms | client |
+| S23 | Wake-on-LAN only on physical LAN interfaces (macOS `en<n>`; Linux `eth*`/`en*`/`wl*`; Windows hardware NICs with a connector; Ethernet or Wi-Fi, no tunnel, VPN, AWDL, bridge or point-to-point; a denylist as a second check), every socket bound to that interface (a failed bind skips the target): the host's known private address and its subnet's directed broadcast (computed as ip\|~mask), `ff02::1` only on the interface where the host was seen; a target inside a more specific non-LAN subnet is dropped; never 255.255.255.255 or other subnets the client is on | client |
 
 Host tests live in `sunshine/tests/unit/sds` (`test_sds_*.cpp`: auth S2-S6/S12, http S1/S2/S6/S10
 over a real mTLS server, sanitize S7, files S8/S9/S10/S11/S14, clipboard S13, module S16,
@@ -1030,7 +1031,7 @@ certificate pinning (`tst_sdsclient::pinningRejectsWrongServerCert`). S17 is cov
 `tst_sdsclient` (`lazyHostImageCappedAndAlwaysValidated`, `lazyFetchNeedsFileHashAndFreeSpace`),
 `tst_controller` and `tst_fileclipboard`; S18-S22 live in `moonlight-qt/tests/unit`
 (`test_lossless_codec`, `test_metal_lossless`, `tst_qmlsafety`, `tst_startuphardening`,
-`tst_sourcepolicy`); S21 is also covered end to end by `tests/smoke/macos-bundle-smoke.sh`.
+`tst_sourcepolicy`), S23 in `tst_lanpolicy` (`wake*`) and `tst_sourcepolicy`; S21 is also covered end to end by `tests/smoke/macos-bundle-smoke.sh`.
 The "send files" picker gate (files reach the host only from an open picker, once per opening,
 local paths only) is tested in `moonlight-qt/tests/sds/tst_filepicker`.
 
@@ -1052,7 +1053,7 @@ counted against the source), no external fetches from
 the web UI or the C++ code (igdb covers, GitHub release checks), no `setcap` in packages.
 
 Client: no update checks, no compatibility list or gamepad DB downloads, no STUN, no
-connection test servers, no Discord RPC. Optional mDNS discovery sends local multicast
+connection test servers, no Discord RPC. Wake-on-LAN packets stay on the host's physical LAN (S23). Optional mDNS discovery sends local multicast
 queries and listens for replies; it does not advertise the client as a Sunshine host.
 
 ## 11. Revision log
@@ -1192,3 +1193,8 @@ safest reading was chosen):
 * 8: full lossless client memory bound (queue, pending or in-progress packet, decoder-held
   packet, 3-slot Metal ring, socket buffer, frame buffers); host cursor (SDCU) rules.
 * 9: S22 (SDCU cursor); test locations (`test_metal_lossless`, `tst_filepicker`).
+
+2026-12-03, client Wake-on-LAN (combined branch, rounds 3-5):
+
+* 9: S23 (Wake-on-LAN targets: physical LAN interfaces only, sockets bound to the interface, no limited broadcast).
+* 10: Wake-on-LAN noted under client hardening.
