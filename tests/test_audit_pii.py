@@ -87,5 +87,30 @@ class AuditPiiTests(unittest.TestCase):
             self.assertIn("nested/sub/leak.txt", res.stderr)
 
 
+class CiPiiJobTests(unittest.TestCase):
+    """The CI job must audit the full pushed history of the PR head, with every check on."""
+
+    def _pii_job(self) -> str:
+        text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        lines = text[text.index("\n  pii-audit:") + 1 :].splitlines()
+        # The job ends at the next job key: a line indented by exactly two spaces.
+        body = [lines[0]]
+        for line in lines[1:]:
+            if line.startswith("  ") and not line.startswith("   ") and line.strip():
+                break
+            body.append(line)
+        return "\n".join(body)
+
+    def test_pull_requests_audit_the_pushed_head_not_the_synthetic_merge(self) -> None:
+        job = self._pii_job()
+        self.assertIn("ref: ${{ github.event.pull_request.head.sha || github.sha }}", job)
+        self.assertIn("fetch-depth: 0", job)
+        self.assertIn("submodules: true", job)
+
+    def test_audit_runs_with_every_check(self) -> None:
+        job = self._pii_job()
+        self.assertIn("python3 tools/audit-pii.py --strict --check-git-history --check-submodule-deltas", job)
+
+
 if __name__ == "__main__":
     unittest.main()
