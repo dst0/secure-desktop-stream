@@ -17,6 +17,11 @@ jobs:
       - name: Checkout repository (full history)
         uses: actions/checkout@v4
         with:
+          # On pull requests, audit the pushed PR head, not GitHub's synthetic
+          # refs/pull/N/merge commit: GitHub authors that commit with the account's
+          # profile name, it never enters branch history, and the auditor would
+          # flag it on every PR. Pushes to main audit the merged history itself.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           submodules: true
 
