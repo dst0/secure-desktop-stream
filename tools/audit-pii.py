@@ -28,7 +28,8 @@ def _c(*parts: str) -> str:
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "macos_user_path",
-        re.compile(r"/Users/[A-Za-z0-9._-]+(?:/|$|\s|\"|'|`)"),
+        # Generic placeholder accounts are allowed, like the Linux and Windows rules below.
+        re.compile(r"/Users/(?!(?:user|runner|someone)(?:/|$|\s|\"|'|`))[A-Za-z0-9._-]+(?:/|$|\s|\"|'|`)"),
     ),
     (
         "linux_non_generic_home_path",

@@ -87,6 +87,40 @@ class AuditPiiTests(unittest.TestCase):
             self.assertIn("nested/sub/leak.txt", res.stderr)
 
 
+class MacosHomePathRuleTests(unittest.TestCase):
+    """Placeholder macOS accounts pass; any other account name, even a near miss, is still caught."""
+
+    def _rule(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("audit_pii", AUDIT_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return dict(mod.FORBIDDEN_PATTERNS)["macos_user_path"]
+
+    def test_placeholder_accounts_pass(self) -> None:
+        rule = self._rule()
+        for text in (
+            'HOME=/Users/someone"',
+            "HOME=/Users/someone",
+            "/Users/runner/work/repo",
+            "/Users/user/Library",
+            "cd /Users/someone/dev ",
+        ):
+            self.assertIsNone(rule.search(text), msg=text)
+
+    def test_other_accounts_are_caught(self) -> None:
+        rule = self._rule()
+        for text in (
+            _c("/Users/", "alice", "/dev"),
+            _c("HOME=/Users/", "someone2", '"'),
+            _c("/Users/", "someoneelse", "/x"),
+            _c("/Users/", "runner.bak", "/x"),
+            _c("/Users/someone/a and /Users/", "bob", "/b"),
+        ):
+            self.assertIsNotNone(rule.search(text), msg=text)
+
+
 class CiPiiJobTests(unittest.TestCase):
     """The CI job must audit the full pushed history of the PR head, with every check on."""
 
