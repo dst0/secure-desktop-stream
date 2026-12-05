@@ -560,8 +560,8 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
         findings.push(ProbeFinding {
             severity: "warning".into(),
             code: "public_ip_target".into(),
-            message_ru: "Целевой адрес не относится к частным LAN/VPN подсетям — Secure Desktop Stream предназначен только для LAN/VPN.".into(),
-            message_en: "Target IP is not in private LAN/VPN space; Secure Desktop Stream is designed for LAN/VPN only.".into(),
+            message_ru: "Целевой адрес не относится к частным подсетям LAN — Secure Desktop Stream предназначен только для LAN.".into(),
+            message_en: "Target IP is not in private LAN space; Secure Desktop Stream is designed for LAN only.".into(),
         });
     }
 

@@ -2,7 +2,7 @@
 //! for Linux (Virtual X11 / Physical X11) and Windows hosts.
 
 use crate::validation::{
-    validate_instance_name, validate_ipv4_or_ipv6_literal, validate_render_device,
+    validate_instance_name, validate_lan_controller_ip, validate_render_device,
     validate_resolution, validate_x11_display,
 };
 use serde::{Deserialize, Serialize};
@@ -190,7 +190,7 @@ fn validate_safe_install_dir(raw: &str, profile: HostProfileKind) -> Result<Stri
 pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle, String> {
     let instance = validate_instance_name(&params.instance_name).map_err(|e| e.to_string())?;
     let controller_ip =
-        validate_ipv4_or_ipv6_literal(&params.controller_ip).map_err(|e| e.to_string())?;
+        validate_lan_controller_ip(&params.controller_ip).map_err(|e| e.to_string())?;
     let display = validate_x11_display(&params.display).map_err(|e| e.to_string())?;
     let display_num = display.trim_start_matches(':');
     let (width, height) = validate_resolution(&params.resolution).map_err(|e| e.to_string())?;
