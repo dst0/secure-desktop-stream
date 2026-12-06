@@ -10,7 +10,7 @@ use crate::installer_ops::{
 use crate::probe::HostProbeRequest;
 use crate::uninstall::{UninstallComponent, UninstallRequest};
 use crate::validation::{
-    validate_instance_name, validate_ip_or_host, validate_ipv4_or_ipv6_literal, validate_pin,
+    validate_instance_name, validate_ip_or_host, validate_lan_controller_ip, validate_pin,
     validate_render_device, validate_resolution, validate_sha256_hex, validate_signing_identity,
     validate_ssh_target, validate_x11_display,
 };
@@ -323,7 +323,7 @@ impl HostFormState {
     pub fn to_host_config_params(&self) -> Result<HostConfigParams, String> {
         let instance_name =
             validate_instance_name(&self.instance_name).map_err(|e| e.to_string())?;
-        let controller_ip = validate_ipv4_or_ipv6_literal(&self.controller_ip)
+        let controller_ip = validate_lan_controller_ip(&self.controller_ip)
             .map_err(|e| e.to_string())?
             .to_string();
         let display = validate_x11_display(&self.display).map_err(|e| e.to_string())?;
@@ -453,7 +453,7 @@ impl ProbePairFormState {
     pub fn to_open_pairing_request(&self, dry_run: bool) -> Result<OpenPairingRequest, String> {
         let host = validate_ip_or_host(&self.host).map_err(|e| e.to_string())?;
         let ssh_target = validate_ssh_target(&self.ssh_target).map_err(|e| e.to_string())?;
-        let controller_ip = validate_ipv4_or_ipv6_literal(&self.controller_ip)
+        let controller_ip = validate_lan_controller_ip(&self.controller_ip)
             .map_err(|e| e.to_string())?
             .to_string();
         Ok(OpenPairingRequest {
