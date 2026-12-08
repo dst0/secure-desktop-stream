@@ -1048,3 +1048,73 @@ fn probe_remote_cert_lookup_script_handles_zsh_server_pem_and_sunshine_conf() {
         );
     }
 }
+
+#[test]
+fn windows_host_script_is_rendered_from_the_shared_profile() {
+    let render = |enable_mic: bool, install_dir: Option<&str>| {
+        generate_host_bundle(&HostConfigParams {
+            instance_name: "sds-win".into(),
+            controller_ip: "192.168.10.20".into(),
+            profile: HostProfileKind::WindowsHost,
+            display: ":97".into(),
+            resolution: "1920x1080".into(),
+            encoder: EncoderKind::Auto,
+            render_device: None,
+            enable_clipboard: true,
+            enable_file_transfer: true,
+            enable_native_file_clipboard: true,
+            enable_mic,
+            firewall_backend: FirewallBackend::Auto,
+            install_dir: install_dir.map(str::to_string),
+        })
+        .unwrap()
+        .files["configure-windows-host.ps1"]
+            .content
+            .clone()
+    };
+
+    let script = render(true, None);
+    let profile = include_str!("../../profiles/windows-host/configure-windows-host.ps1");
+    assert!(script.contains("[string[]]$ControllerIp = @('192.168.10.20'),"));
+    assert!(script.contains(
+        r"[string]$InstallDir = '%LOCALAPPDATA%\Programs\SecureDesktopStream\Sunshine',"
+    ));
+    assert!(script.contains("[bool]$EnableMic = $true,"));
+    assert!(!script.contains("$ControllerIp = @(),"));
+    // Everything after the param block is the profile script verbatim.
+    let body = |s: &str| s[s.find("$ErrorActionPreference").unwrap()..].to_string();
+    assert_eq!(body(&script), body(&profile.replace("\r\n", "\n")));
+
+    for rule in [
+        "SDS-Block-WebUI-47990",
+        "SDS-Block-Pairing-47989",
+        "SDS-Block-NonController-TCP",
+        "SDS-Block-NonController-UDP",
+        "SDS-Block-Sunshine-NonController-In",
+        "SDS-Block-Sunshine-NonLAN-Out",
+        "SDS-Allow-HTTPS-47984",
+        "SDS-Allow-RTSP-48010",
+        "SDS-Allow-Stream-UDP",
+        "SDS-Allow-Mic-48002",
+    ] {
+        assert!(script.contains(rule), "missing firewall rule {rule}");
+    }
+    // Outbound: every non-LAN IPv4 range is blocked and none of the LAN ranges is.
+    for range in [
+        "'0.0.0.0-9.255.255.255'",
+        "'11.0.0.0-126.255.255.255'",
+        "'128.0.0.0-169.253.255.255'",
+        "'169.255.0.0-172.15.255.255'",
+        "'172.32.0.0-192.167.255.255'",
+        "'192.169.0.0-255.255.255.255'",
+    ] {
+        assert!(script.contains(range), "missing non-LAN range {range}");
+    }
+    assert!(script.contains("Test-LanAddress"));
+    assert!(script.contains("Disable-NetFirewallRule"));
+    assert!(script.contains("Enable-NetFirewallRule"));
+
+    let no_mic = render(false, Some(r"C:\SDS\Sunshine"));
+    assert!(no_mic.contains("[bool]$EnableMic = $false,"));
+    assert!(no_mic.contains(r"[string]$InstallDir = 'C:\SDS\Sunshine',"));
+}

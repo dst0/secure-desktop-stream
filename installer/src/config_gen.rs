@@ -873,70 +873,39 @@ fn render_physical_session_script(
     )
 }
 
+/// Hardened Windows host script, shared verbatim with `profiles/windows-host/`.
+const WINDOWS_HOST_PS1: &str =
+    include_str!("../../profiles/windows-host/configure-windows-host.ps1");
+
 fn render_windows_host_ps1(install_dir: &str, controller_ip: IpAddr, enable_mic: bool) -> String {
-    let ip_str = controller_ip.to_string();
-    let mic_line = if enable_mic {
-        "New-NetFirewallRule -DisplayName 'SDS-Allow-Mic-48002' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 48002 -RemoteAddress $ControllerIp -Profile Private,Domain | Out-Null\n"
-    } else {
-        ""
-    };
-    format!(
-        r#"param(
-    [string]$ControllerIp = '{ip_str}',
-    [string]$InstallDir = '{install_dir}',
-    [switch]$OpenPairing,
-    [switch]$ClosePairing,
-    [switch]$Uninstall
-)
-$ErrorActionPreference = 'Stop'
-Set-StrictMode -Version Latest
-
-if ($Uninstall) {{
-    Get-NetFirewallRule -DisplayName 'SDS-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-    Write-Output 'Removed all SDS-* firewall rules'
-    exit 0
-}}
-
-$parsedIp = $null
-if (-not [System.Net.IPAddress]::TryParse($ControllerIp, [ref]$parsedIp) -or $parsedIp.Equals([System.Net.IPAddress]::Any) -or $parsedIp.Equals([System.Net.IPAddress]::IPv6Any)) {{
-    throw "ControllerIp must be a specific IPv4/IPv6 literal, not Any/unspecified: $ControllerIp"
-}}
-
-$expandedDir = [Environment]::ExpandEnvironmentVariables($InstallDir)
-$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-
-function Protect-PrivateDirectory([string]$Path) {{
-    if (-not (Test-Path -LiteralPath $Path)) {{ New-Item -ItemType Directory -Path $Path -Force | Out-Null }}
-    $acl = New-Object System.Security.AccessControl.DirectorySecurity
-    $acl.SetSecurityDescriptorSddlForm("O:$sid" + "D:P(A;OICI;FA;;;$sid)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
-    Set-Acl -LiteralPath $Path -AclObject $acl
-}}
-
-Protect-PrivateDirectory (Join-Path $env:USERPROFILE 'Downloads\Moonlight')
-Protect-PrivateDirectory (Join-Path $env:USERPROFILE 'Downloads\Moonlight\Outbox')
-Protect-PrivateDirectory (Join-Path $expandedDir 'config')
-
-if ($OpenPairing) {{
-    Get-NetFirewallRule -DisplayName 'SDS-Pairing-47989' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-    New-NetFirewallRule -DisplayName 'SDS-Pairing-47989' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 47989 -RemoteAddress $ControllerIp -Profile Private,Domain | Out-Null
-    Write-Output "Opened 47989/tcp temporarily for pairing from $ControllerIp"
-    exit 0
-}}
-
-if ($ClosePairing) {{
-    Get-NetFirewallRule -DisplayName 'SDS-Pairing-47989' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-    Write-Output 'Closed 47989/tcp pairing firewall rule'
-    exit 0
-}}
-
-Get-NetFirewallRule -DisplayName 'SDS-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-New-NetFirewallRule -DisplayName 'SDS-Block-WebUI-47990' -Direction Inbound -Action Block -Protocol TCP -LocalPort 47990 | Out-Null
-New-NetFirewallRule -DisplayName 'SDS-Allow-HTTPS-47984' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 47984 -RemoteAddress $ControllerIp -Profile Private,Domain | Out-Null
-New-NetFirewallRule -DisplayName 'SDS-Allow-RTSP-48010' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 48010 -RemoteAddress $ControllerIp -Profile Private,Domain | Out-Null
-New-NetFirewallRule -DisplayName 'SDS-Allow-Stream-UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 47998-48000 -RemoteAddress $ControllerIp -Profile Private,Domain | Out-Null
-{mic_line}Write-Output "Hardened Windows firewall and private directories configured for controller $ControllerIp"
-"#
-    )
+    // install_dir is validated to contain no quotes, `$`, backticks or `;`, so it is safe in a
+    // single-quoted PowerShell literal; an IP literal never contains quotes.
+    let substitutions = [
+        (
+            "    [string[]]$ControllerIp = @(),\n",
+            format!("    [string[]]$ControllerIp = @('{controller_ip}'),\n"),
+        ),
+        (
+            "    [string]$InstallDir = '%LOCALAPPDATA%\\Programs\\SecureDesktopStream\\Sunshine',\n",
+            format!("    [string]$InstallDir = '{install_dir}',\n"),
+        ),
+        (
+            "    [bool]$EnableMic = $true,\n",
+            format!(
+                "    [bool]$EnableMic = ${},\n",
+                if enable_mic { "true" } else { "false" }
+            ),
+        ),
+    ];
+    let mut script = WINDOWS_HOST_PS1.replace("\r\n", "\n");
+    for (default_line, rendered) in substitutions {
+        assert!(
+            script.contains(default_line),
+            "configure-windows-host.ps1 parameter default changed: {default_line}"
+        );
+        script = script.replacen(default_line, &rendered, 1);
+    }
+    script
 }
 
 fn include_lxqt_conf() -> &'static str {

@@ -18,7 +18,7 @@ This document summarizes the architectural enhancements across the Secure Deskto
 - **Compositor Stability (`picom`):** If running `picom` on X11 alongside Sunshine `x11grab`, configure `backend = "xrender"` (see [`profiles/linux-physical-x11/picom-xrender.conf`](../profiles/linux-physical-x11/picom-xrender.conf)). Using `backend = "glx"` can trigger X11 frame freezes during fullscreen hardware-accelerated video playback in browsers.
 
 ### C. `windows-host`
-- Applies `origin_web_ui_allowed = pc`, mandatory LAN/WAN encryption (`2`), UPnP/mDNS disabled, protected SDDL DACLs on `Downloads\Moonlight`, `Outbox`, and config folders, and Windows Defender Firewall rules strictly scoped via `-RemoteAddress <controller_ip>`.
+- Applies `origin_web_ui_allowed = pc`, mandatory LAN/WAN encryption (`2`), UPnP/mDNS disabled, protected SDDL DACLs on `Downloads\Moonlight`, `Outbox`, and config folders, and Windows Defender Firewall rules strictly scoped via `-RemoteAddress <controller_ip>[,<controller_ip>...]` (LAN addresses only), with block rules for every non-controller source and for `sunshine.exe` outbound traffic to non-LAN destinations.
 
 ---
 
