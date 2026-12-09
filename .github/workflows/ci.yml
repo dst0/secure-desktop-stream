@@ -31,7 +31,26 @@ jobs:
           python-version: "3.12"
 
       - name: Audit tracked files and git history for PII/paths
-        run: python3 tools/audit-pii.py --strict --check-git-history --check-submodule-deltas
+        env:
+          PII_PRIVATE_RULES_B64: ${{ secrets.PII_PRIVATE_RULES_B64 }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os
+          encoded = os.environ.get("PII_PRIVATE_RULES_B64", "").strip()
+          if encoded:
+              print(f"::add-mask::{encoded}")
+              for item in json.loads(base64.b64decode(encoded).decode("utf-8")):
+                  pat = item.get("pattern", "")
+                  if pat:
+                      print(f"::add-mask::{pat}")
+          PY
+          python3 tools/audit-pii.py \
+            --strict \
+            --check-git-history \
+            --check-submodule-deltas \
+            --no-default-private-rules \
+            --extra-rules-env PII_PRIVATE_RULES_B64 \
+            --redact-matches
 
       - name: Run Python test suites
         run: |
