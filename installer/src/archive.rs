@@ -6,7 +6,7 @@ use crate::validation::{
 };
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
@@ -338,6 +338,188 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, ArchiveError> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Computes lowercase hex SHA-384 (CNSA 2.0 digest) of a regular file without following symlinks.
+pub fn compute_file_sha384(path: &Path) -> Result<String, ArchiveError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(ArchiveError::SymlinkForbidden(path.display().to_string()));
+    }
+    let mut file = File::open(path)?;
+    let mut hasher = Sha384::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedReleaseTrustPolicy {
+    pub min_epoch: u64,
+    pub pinned_hybrid_pk: crate::pqc::HybridSigPublicKey,
+    pub pinned_slh_pk: crate::pqc::SlhDsaRootPublicKey,
+}
+
+#[derive(Debug, Clone)]
+pub struct PqcReleaseVerificationInput<'a> {
+    pub manifest_path: Option<&'a Path>,
+    pub sig_bundle_path: Option<&'a Path>,
+    pub trust_policy_path: Option<&'a Path>,
+    pub require_signed: bool,
+}
+
+pub fn pqc_manifest_required_from_env() -> bool {
+    matches!(
+        std::env::var("SDS_REQUIRE_PQC_MANIFEST").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ArchiveError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(ArchiveError::SymlinkForbidden(path.display().to_string()));
+    }
+    if !meta.is_file() {
+        return Err(ArchiveError::InvalidManifest(format!(
+            "not a regular file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ArchiveError::SizeLimitExceeded {
+            actual: meta.len(),
+            max: max_bytes as u64,
+        });
+    }
+    let mut f = File::open(path)?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    (&mut f)
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(ArchiveError::SizeLimitExceeded {
+            actual: buf.len() as u64,
+            max: max_bytes as u64,
+        });
+    }
+    Ok(buf)
+}
+
+/// Parses a JSON release manifest AND verifies its dual PQC signatures
+/// (ML-DSA-87+Ed25519 hybrid AND SLH-DSA FIPS 205 root) with anti-downgrade epoch check.
+pub fn parse_and_verify_signed_release_manifest(
+    manifest_raw: &[u8],
+    sig_bundle: &crate::pqc::ReleaseSignatureBundle,
+    min_epoch: u64,
+    pinned_hybrid_pk: &crate::pqc::HybridSigPublicKey,
+    pinned_slh_pk: &crate::pqc::SlhDsaRootPublicKey,
+) -> Result<ReleaseManifest, ArchiveError> {
+    crate::pqc::verify_release_manifest_bytes(
+        manifest_raw,
+        sig_bundle,
+        min_epoch,
+        pinned_hybrid_pk,
+        pinned_slh_pk,
+    )
+    .map_err(|e| ArchiveError::InvalidManifest(e.to_string()))?;
+    parse_release_manifest_json(manifest_raw)
+}
+
+/// Verifies a dual-signed release manifest + `ReleaseSignatureBundle` on disk against a pinned
+/// `SignedReleaseTrustPolicy` and confirms `archive_path` matches an entry in the verified manifest.
+pub fn verify_signed_release_manifest_files(
+    manifest_path: &Path,
+    sig_bundle_path: &Path,
+    trust_policy_path: &Path,
+    archive_path: &Path,
+    expected_sha256: &str,
+) -> Result<ReleaseManifest, ArchiveError> {
+    let manifest_raw = read_bounded_regular_file(manifest_path, MAX_MANIFEST_BYTES)?;
+    let bundle_raw = read_bounded_regular_file(sig_bundle_path, 256 * 1024)?;
+    let policy_raw = read_bounded_regular_file(trust_policy_path, 256 * 1024)?;
+
+    let sig_bundle: crate::pqc::ReleaseSignatureBundle = serde_json::from_slice(&bundle_raw)?;
+    let policy: SignedReleaseTrustPolicy = serde_json::from_slice(&policy_raw)?;
+
+    let manifest = parse_and_verify_signed_release_manifest(
+        &manifest_raw,
+        &sig_bundle,
+        policy.min_epoch,
+        &policy.pinned_hybrid_pk,
+        &policy.pinned_slh_pk,
+    )?;
+
+    let expected_norm = validate_sha256_hex(expected_sha256)?;
+    let archive_name = archive_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let matched = manifest.builds.values().any(|entry| {
+        constant_time_hex_eq(&entry.sha256.to_ascii_lowercase(), &expected_norm)
+            && (archive_name.is_empty()
+                || entry.file == archive_name
+                || archive_name.ends_with(".archive"))
+    });
+    if !matched {
+        return Err(ArchiveError::InvalidManifest(
+            "verified signed release manifest does not cover archive SHA-256".into(),
+        ));
+    }
+
+    Ok(manifest)
+}
+
+/// Verifies an archive file (`verify_archive_file` + SHA-384 computation) and, when signed
+/// PQC manifest inputs or sidecars are present (or `require_signed` / `SDS_REQUIRE_PQC_MANIFEST=1`
+/// is active), verifies dual ML-DSA-87+Ed25519 and SLH-DSA-SHA2-256f signatures fail-closed.
+pub fn verify_archive_with_signed_manifest(
+    archive_path: &Path,
+    expected_sha256: &str,
+    max_bytes: u64,
+    pqc_input: &PqcReleaseVerificationInput<'_>,
+) -> Result<(u64, String, Option<ReleaseManifest>), ArchiveError> {
+    let size = verify_archive_file(archive_path, expected_sha256, max_bytes)?;
+    let sha384_hex = compute_file_sha384(archive_path)?;
+
+    let sidecar_manifest = archive_path.with_extension("manifest.json");
+    let sidecar_bundle = archive_path.with_extension("sigbundle.json");
+    let sidecar_policy = archive_path.with_extension("trustpolicy.json");
+
+    let manifest_p = pqc_input
+        .manifest_path
+        .map(Path::to_path_buf)
+        .or_else(|| sidecar_manifest.is_file().then_some(sidecar_manifest));
+    let bundle_p = pqc_input
+        .sig_bundle_path
+        .map(Path::to_path_buf)
+        .or_else(|| sidecar_bundle.is_file().then_some(sidecar_bundle));
+    let policy_p = pqc_input
+        .trust_policy_path
+        .map(Path::to_path_buf)
+        .or_else(|| sidecar_policy.is_file().then_some(sidecar_policy));
+
+    let require = pqc_input.require_signed || pqc_manifest_required_from_env();
+    let any_present = manifest_p.is_some() || bundle_p.is_some() || policy_p.is_some();
+
+    if require || any_present {
+        let (Some(mp), Some(bp), Some(pp)) = (manifest_p, bundle_p, policy_p) else {
+            return Err(ArchiveError::InvalidManifest(
+                "PQC signed release verification requires manifest, signature bundle, and pinned trust policy".into(),
+            ));
+        };
+        let manifest =
+            verify_signed_release_manifest_files(&mp, &bp, &pp, archive_path, expected_sha256)?;
+        return Ok((size, sha384_hex, Some(manifest)));
+    }
+
+    Ok((size, sha384_hex, None))
+}
+
 /// Verifies an archive file exists as a regular file (no symlink), fits `max_bytes`, and matches SHA-256.
 pub fn verify_archive_file(
     path: &Path,
@@ -514,7 +696,7 @@ fn extract_zip_inner(
 
     for idx in 0..zip.len() {
         let mut entry = zip.by_index(idx)?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry.name()?.to_string();
         let is_dir = raw_name.ends_with('/') || entry.is_dir();
         let mut clean_raw = raw_name.as_str();
         while let Some(stripped) = clean_raw.strip_prefix("./") {
@@ -902,7 +1084,40 @@ pub fn extract_archive_auto(
     }
 }
 
-/// Downloads an HTTPS release artifact via `curl` (HTTPS-only, TLS >= 1.2) and verifies its SHA-256.
+async fn resolve_curl_bin_and_tls_flag() -> (&'static str, &'static str) {
+    let candidates = [
+        "/opt/homebrew/opt/curl/bin/curl",
+        "/usr/local/opt/curl/bin/curl",
+        "curl",
+    ];
+    let mut chosen = "curl";
+    for c in candidates {
+        if c == "curl" || Path::new(c).is_file() {
+            chosen = c;
+            break;
+        }
+    }
+
+    let mut tls_flag = "--tlsv1.3";
+    if cfg!(target_os = "macos") {
+        if let Ok(ver) = tokio::process::Command::new(chosen)
+            .arg("--version")
+            .output()
+            .await
+        {
+            let text = String::from_utf8_lossy(&ver.stdout);
+            if text.contains("LibreSSL") || text.contains("SecureTransport") {
+                // macOS system LibreSSL SecureTransport exits with curl (4) on --tlsv1.3.
+                tls_flag = "--tlsv1.2";
+            }
+        }
+    }
+    (chosen, tls_flag)
+}
+
+/// Downloads an HTTPS release artifact via `curl` (HTTPS-only, TLS 1.3 enforced where supported;
+/// LibreSSL SecureTransport on macOS falls back to `--tlsv1.2` unless Homebrew curl is present)
+/// and verifies its SHA-256.
 pub async fn download_https_verified(
     url: &str,
     dest: &Path,
@@ -920,8 +1135,9 @@ pub async fn download_https_verified(
         .tempfile_in(parent)?;
     let tmp_path = tmp.path().to_path_buf();
     let max_arg = max_bytes.to_string();
+    let (curl_bin, tls_flag) = resolve_curl_bin_and_tls_flag().await;
 
-    let output = tokio::process::Command::new("curl")
+    let output = tokio::process::Command::new(curl_bin)
         .args([
             "--fail",
             "--silent",
@@ -931,7 +1147,7 @@ pub async fn download_https_verified(
             "=https",
             "--proto-redir",
             "=https",
-            "--tlsv1.2",
+            tls_flag,
             "--connect-timeout",
             "15",
             "--max-time",

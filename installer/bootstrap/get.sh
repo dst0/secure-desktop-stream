@@ -86,7 +86,25 @@ esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/sds-bootstrap.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+
+select_curl_bin() {
+  for candidate in /opt/homebrew/opt/curl/bin/curl /usr/local/opt/curl/bin/curl; do
+    if [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  command -v curl
+}
+
+curl_bin=$(select_curl_bin)
+tls_flag=--tlsv1.3
+if [ "$(uname -s)" = Darwin ] && "$curl_bin" --version 2>/dev/null | grep -qiE 'LibreSSL|SecureTransport'; then
+  # macOS system /usr/bin/curl uses LibreSSL SecureTransport and fails with exit 4 on --tlsv1.3.
+  tls_flag=--tlsv1.2
+fi
+
+if ! "$curl_bin" --fail --silent --show-error --location --proto '=https' --proto-redir '=https' "$tls_flag" \
   --connect-timeout 10 --max-time 60 "${release_base%/}/$target_script" -o "$work/$target_script"; then
   printf '%s\n' \
     "Failed to download bootstrap script from ${release_base%/}/$target_script." \

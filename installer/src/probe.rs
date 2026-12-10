@@ -15,7 +15,7 @@ use rustls::crypto::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,13 +101,16 @@ pub struct HostProbeReport {
     pub pq_tls13_ok: bool,
     pub mtls_client_auth_required: bool,
     pub negotiated_kx_group: Option<String>,
+    pub negotiated_cipher_suite: Option<String>,
     pub negotiated_tls_version: Option<String>,
     pub classical_kex_rejected: bool,
+    pub weak_cipher_rejected: bool,
     pub tls12_rejected: bool,
     pub port_47989_http_open: bool,
     pub port_47990_webui_open: bool,
     pub port_48010_rtsp_open: bool,
     pub cert_sha256_hex: Option<String>,
+    pub cert_sha384_hex: Option<String>,
     pub cert_sha256_fingerprint: Option<String>,
     pub ssh_fingerprint_status: SshFingerprintStatus,
     pub ssh_cert_sha256_hex: Option<String>,
@@ -189,6 +192,13 @@ impl ServerCertVerifier for CapturingServerCertVerifier {
 /// Computes lowercase hex SHA-256 of DER-encoded certificate bytes.
 pub fn sha256_der_hex(der: &[u8]) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(der);
+    hex::encode(hasher.finalize())
+}
+
+/// Computes lowercase hex SHA-384 (96 chars) of DER-encoded certificate bytes.
+pub fn sha384_der_hex(der: &[u8]) -> String {
+    let mut hasher = Sha384::new();
     hasher.update(der);
     hex::encode(hasher.finalize())
 }
@@ -276,6 +286,7 @@ struct TlsProbeOutcome {
     server_sig_verified: bool,
     captured_der: Option<Vec<u8>>,
     negotiated_kx: Option<String>,
+    negotiated_cipher: Option<String>,
     negotiated_version: Option<String>,
     error_note: Option<String>,
 }
@@ -288,6 +299,7 @@ fn empty_outcome(error_note: impl Into<String>) -> TlsProbeOutcome {
         server_sig_verified: false,
         captured_der: None,
         negotiated_kx: None,
+        negotiated_cipher: None,
         negotiated_version: None,
         error_note: Some(error_note.into()),
     }
@@ -361,6 +373,9 @@ async fn run_tls_probe(
             let negotiated_kx = conn
                 .negotiated_key_exchange_group()
                 .map(|g| format!("{:?}", g.name()));
+            let negotiated_cipher = conn
+                .negotiated_cipher_suite()
+                .map(|c| format!("{:?}", c.suite()));
             let negotiated_version = conn.protocol_version().map(|v| format!("{v:?}"));
             // In TLS 1.3, server-side client-cert rejection alerts arrive right after client Finished
             // (during the first post-handshake read), so briefly poll for a TLS alert.
@@ -378,6 +393,7 @@ async fn run_tls_probe(
                 server_sig_verified: verifier.sig_verified.load(Ordering::SeqCst),
                 captured_der: verifier.captured_der.lock().ok().and_then(|g| g.clone()),
                 negotiated_kx,
+                negotiated_cipher,
                 negotiated_version,
                 error_note: None,
             }
@@ -400,6 +416,7 @@ async fn run_tls_probe(
                 server_sig_verified: verifier.sig_verified.load(Ordering::SeqCst),
                 captured_der: verifier.captured_der.lock().ok().and_then(|g| g.clone()),
                 negotiated_kx: None,
+                negotiated_cipher: None,
                 negotiated_version: None,
                 error_note: Some(format!("TLS handshake rejected: {e}")),
             }
@@ -411,6 +428,7 @@ async fn run_tls_probe(
             server_sig_verified: verifier.sig_verified.load(Ordering::SeqCst),
             captured_der: verifier.captured_der.lock().ok().and_then(|g| g.clone()),
             negotiated_kx: None,
+            negotiated_cipher: None,
             negotiated_version: None,
             error_note: Some("TLS handshake timed out".into()),
         },
@@ -419,9 +437,22 @@ async fn run_tls_probe(
 
 pub(crate) fn pq_only_provider() -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+    ];
+    provider.cipher_suites =
+        vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384];
+    Arc::new(provider)
+}
+
+fn weak_cipher_pq_provider() -> Arc<CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+    ];
     provider.cipher_suites = vec![
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
         rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
         rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
     ];
@@ -714,13 +745,16 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
             pq_tls13_ok: false,
             mtls_client_auth_required: false,
             negotiated_kx_group: None,
+            negotiated_cipher_suite: None,
             negotiated_tls_version: None,
             classical_kex_rejected: false,
+            weak_cipher_rejected: false,
             tls12_rejected: false,
             port_47989_http_open,
             port_47990_webui_open,
             port_48010_rtsp_open,
             cert_sha256_hex: None,
+            cert_sha384_hex: None,
             cert_sha256_fingerprint: None,
             ssh_fingerprint_status,
             ssh_cert_sha256_hex,
@@ -745,26 +779,34 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
     }
 
     let pq_tls13_ok = if pq.handshake_completed {
-        let kx_ok = pq
-            .negotiated_kx
+        let kx_ok = pq.negotiated_kx.as_deref().is_some_and(|k| {
+            k.contains("X25519MLKEM768") || k.contains("MLKEM1024") || k.contains("MlKem")
+        });
+        let cipher_ok = pq
+            .negotiated_cipher
             .as_deref()
-            .is_some_and(|k| k.contains("X25519MLKEM768") || k.contains("MlKem"));
+            .is_some_and(|c| c.contains("TLS13_AES_256_GCM_SHA384"));
         let ver_ok = pq
             .negotiated_version
             .as_deref()
             .is_some_and(|v| v.contains("TLSv1_3"));
-        kx_ok && ver_ok && pq.server_sig_verified
+        kx_ok && cipher_ok && ver_ok && pq.server_sig_verified
     } else {
-        // If server aborted strictly on mTLS client cert verification AFTER completing ServerHello(X25519MLKEM768)
-        // and cryptographically verifying its own TLS 1.3 CertificateVerify signature:
-        pq.server_sig_verified && pq.captured_der.is_some()
+        false
     };
 
     let mtls_client_auth_required =
         pq.client_cert_rejected_alert || (!pq.handshake_completed && pq.server_sig_verified);
     let negotiated_kx_group = pq.negotiated_kx.or_else(|| {
         if pq_tls13_ok {
-            Some("X25519MLKEM768".to_string())
+            Some("MLKEM1024/X25519MLKEM768".to_string())
+        } else {
+            None
+        }
+    });
+    let negotiated_cipher_suite = pq.negotiated_cipher.or_else(|| {
+        if pq_tls13_ok {
+            Some("TLS13_AES_256_GCM_SHA384".to_string())
         } else {
             None
         }
@@ -778,21 +820,22 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
     });
 
     let cert_sha256_hex = pq.captured_der.as_deref().map(sha256_der_hex);
+    let cert_sha384_hex = pq.captured_der.as_deref().map(sha384_der_hex);
     let cert_sha256_fingerprint = cert_sha256_hex.as_deref().map(format_sha256_colon);
 
     if pq_tls13_ok {
         findings.push(ProbeFinding {
             severity: "ok".into(),
             code: "pq_tls13_verified".into(),
-            message_ru: "Подтверждён TLS 1.3 + постквантовый обмен ключами X25519MLKEM768.".into(),
-            message_en: "Verified TLS 1.3 + post-quantum X25519MLKEM768 key exchange.".into(),
+            message_ru: "Подтверждён TLS 1.3 + постквантовый обмен ключами (MLKEM1024/X25519MLKEM768) и AES-256-GCM-SHA384.".into(),
+            message_en: "Verified TLS 1.3 + post-quantum key exchange (MLKEM1024/X25519MLKEM768) with AES-256-GCM-SHA384.".into(),
         });
     } else {
         findings.push(ProbeFinding {
             severity: "critical".into(),
             code: "pq_tls13_failed".into(),
-            message_ru: "Сервер не поддерживает TLS 1.3 с X25519MLKEM768 (возможно, это обычный upstream Sunshine без патча).".into(),
-            message_en: "Server did not negotiate TLS 1.3 with X25519MLKEM768 (may be unhardened upstream Sunshine).".into(),
+            message_ru: "Сервер не поддерживает TLS 1.3 с MLKEM1024/X25519MLKEM768 и AES-256-GCM-SHA384 (возможно, это обычный upstream Sunshine без патча).".into(),
+            message_en: "Server did not negotiate TLS 1.3 with MLKEM1024/X25519MLKEM768 and AES-256-GCM-SHA384 (may be unhardened upstream Sunshine).".into(),
         });
     }
 
@@ -855,6 +898,35 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
             code: "tls12_accepted".into(),
             message_ru: "ОПАСНО: сервер принимает TLS 1.2!".into(),
             message_en: "INSECURE: server accepted legacy TLS 1.2!".into(),
+        });
+    }
+
+    // 3b. Negative probe: weak TLS 1.3 ciphers (AES-128-GCM / ChaCha20-Poly1305)
+    let weak = run_tls_probe(
+        &host,
+        &https_addrs,
+        weak_cipher_pq_provider(),
+        &[&rustls::version::TLS13],
+        false,
+    )
+    .await;
+    if let Some(ref e) = weak.error_note {
+        notes.push(format!("Weak-cipher negative probe: {e}"));
+    }
+    let weak_cipher_rejected = !weak.handshake_completed && !weak.server_sig_verified;
+    if weak_cipher_rejected {
+        findings.push(ProbeFinding {
+            severity: "ok".into(),
+            code: "weak_tls13_cipher_rejected".into(),
+            message_ru: "Слабые шифронаборы TLS 1.3 (AES-128-GCM / ChaCha20) отвергнуты сервером; разрешён только AES-256-GCM-SHA384.".into(),
+            message_en: "Weak TLS 1.3 cipher suites (AES-128-GCM / ChaCha20) were rejected by server; only AES-256-GCM-SHA384 is accepted.".into(),
+        });
+    } else {
+        findings.push(ProbeFinding {
+            severity: "critical".into(),
+            code: "weak_tls13_cipher_accepted".into(),
+            message_ru: "ОПАСНО: сервер принимает шифронаборы ниже CNSA 2.0 (AES-128-GCM / ChaCha20)!".into(),
+            message_en: "INSECURE: server accepted non-CNSA 2.0 TLS 1.3 cipher suites (AES-128-GCM / ChaCha20)!".into(),
         });
     }
 
@@ -942,6 +1014,7 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
 
     let verdict = if !pq_tls13_ok
         || !classical_kex_rejected
+        || !weak_cipher_rejected
         || !tls12_rejected
         || port_47990_webui_open
         || ssh_fingerprint_status == SshFingerprintStatus::Mismatch
@@ -960,13 +1033,16 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
         pq_tls13_ok,
         mtls_client_auth_required,
         negotiated_kx_group,
+        negotiated_cipher_suite,
         negotiated_tls_version,
         classical_kex_rejected,
+        weak_cipher_rejected,
         tls12_rejected,
         port_47989_http_open,
         port_47990_webui_open,
         port_48010_rtsp_open,
         cert_sha256_hex,
+        cert_sha384_hex,
         cert_sha256_fingerprint,
         ssh_fingerprint_status,
         ssh_cert_sha256_hex,

@@ -139,7 +139,7 @@ else
     bytes=$(wc -c < "$work/download.zip")
   else
     case "$release_base" in https://*) ;; *) fail '--release-base must start with https://' ;; esac
-    if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.3 \
       --connect-timeout 10 --max-time 120 "${release_base%/}/linux-latest.txt" -o "$work/manifest"; then
       printf '%s\n' \
         "Failed to fetch release manifest from ${release_base%/}/linux-latest.txt." \
@@ -160,7 +160,7 @@ else
     [ "$bytes" -gt 0 ] && [ "$bytes" -le 268435456 ] || fail 'Invalid archive size'
     [ "$file" = "sds-installer-$version-linux-$arch.zip" ] || fail 'Invalid archive filename'
     printf 'Downloading %s\n' "$file"
-    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.3 \
       --connect-timeout 10 --max-time 120 "${release_base%/}/$file" -o "$work/download.zip"
     [ "$(wc -c < "$work/download.zip")" -eq "$bytes" ] || fail 'Archive size mismatch'
   fi

@@ -10,6 +10,7 @@ pub mod host_deps;
 pub mod installer_ops;
 pub mod native_gui;
 pub mod platform;
+pub mod pqc;
 pub mod probe;
 pub mod signing;
 pub mod tui;

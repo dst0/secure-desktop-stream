@@ -250,6 +250,10 @@ impl ClientFormState {
             local_signing_identity,
             auto_deps: self.auto_deps,
             dry_run,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         })
     }
 }
@@ -441,6 +445,10 @@ impl HostFormState {
             auto_deps: self.auto_deps,
             execute_sudo: self.execute_sudo,
             dry_run,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         })
     }
 
@@ -469,6 +477,10 @@ impl HostFormState {
             auto_deps: self.auto_deps,
             execute_sudo: self.execute_sudo,
             dry_run,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         })
     }
 }
@@ -579,6 +591,9 @@ impl ProbePairFormState {
             ssh_cert_path: None,
             firewall_backend: self.firewall_backend,
             dry_run,
+            pairing_manifest_path: None,
+            pairing_policy_path: None,
+            require_pqc_pairing: false,
         })
     }
 
