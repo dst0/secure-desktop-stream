@@ -1477,6 +1477,10 @@ async fn allow_sudo_clears_stale_nnp_dropin_and_plans_cleanup() {
             execute_sudo: false,
             auto_deps: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -1500,6 +1504,10 @@ async fn allow_sudo_clears_stale_nnp_dropin_and_plans_cleanup() {
             execute_sudo: false,
             auto_deps: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -1522,6 +1530,10 @@ async fn allow_sudo_clears_stale_nnp_dropin_and_plans_cleanup() {
             execute_sudo: false,
             auto_deps: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -1545,6 +1557,10 @@ async fn allow_sudo_clears_stale_nnp_dropin_and_plans_cleanup() {
             execute_sudo: false,
             auto_deps: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -1675,6 +1691,10 @@ async fn install_host_local_rejects_windows_from_source_and_cross_os_apply() {
             execute_sudo: false,
             auto_deps: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -1696,6 +1716,10 @@ async fn install_host_local_rejects_windows_from_source_and_cross_os_apply() {
                 execute_sudo: false,
                 auto_deps: false,
                 dry_run: false,
+                pqc_manifest_path: None,
+                pqc_sig_bundle_path: None,
+                pqc_trust_policy_path: None,
+                require_pqc_manifest: false,
             },
             &emit,
         )
@@ -1733,6 +1757,10 @@ async fn install_host_local_rejects_windows_from_source_and_cross_os_apply() {
             execute_sudo: false,
             auto_deps: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -1777,6 +1805,10 @@ async fn deploy_host_ssh_dry_run_with_archive_plans_remote_install_to_opt() {
             execute_sudo: false,
             auto_deps: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -3217,6 +3249,10 @@ async fn obsolete_sunshine_and_wayland_dropins_cleaned_on_profile_switches() {
             execute_sudo: false,
             auto_deps: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -3241,6 +3277,10 @@ async fn obsolete_sunshine_and_wayland_dropins_cleaned_on_profile_switches() {
             execute_sudo: false,
             auto_deps: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -3656,6 +3696,10 @@ async fn probe_custom_instance_glob_and_installer_ops_helpers_work() {
             execute_sudo: false,
             auto_deps: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -4005,6 +4049,10 @@ async fn audit_fixes_elevation_windows_payload_reparse_firewalld_and_pq_ssh_work
             execute_sudo: false,
             auto_deps: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -5182,6 +5230,10 @@ async fn uninstall_user_only_excludes_linux_root_paths_and_local_host_respects_a
             auto_deps: false,
             execute_sudo: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -5198,6 +5250,10 @@ async fn uninstall_user_only_excludes_linux_root_paths_and_local_host_respects_a
             auto_deps: true,
             execute_sudo: false,
             dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
         },
         &emit,
     )
@@ -5379,4 +5435,473 @@ fn cnsa2_hybrid_kem_hybrid_sig_slh_dsa_aes256_and_antidowngrade() {
         root_slh.public_key(),
     )
     .is_err());
+}
+
+#[test]
+fn verify_archive_with_signed_manifest_and_fail_closed_policy() {
+    use sds_installer::archive::{
+        verify_archive_with_signed_manifest, PqcReleaseVerificationInput, SignedReleaseTrustPolicy,
+        MAX_ARCHIVE_BYTES,
+    };
+    use sds_installer::pqc::{sign_release_manifest_bytes, HybridSigKeypair, SlhDsaRootKeypair};
+
+    let dir = tempdir().unwrap();
+    let archive_path = dir.path().join("sds-0.3.0-arm64.zip");
+    std::fs::write(&archive_path, b"dummy-signed-release-payload").unwrap();
+    let sha256 = compute_file_sha256(&archive_path).unwrap();
+
+    let host_sig = HybridSigKeypair::generate().unwrap();
+    let root_slh = SlhDsaRootKeypair::generate().unwrap();
+
+    let manifest_bytes = format!(
+        r#"{{"format":1,"version":"0.3.0","revision":"{}","builds":{{"arm64":{{"file":"sds-0.3.0-arm64.zip","sha256":"{}","bytes":{}}}}}}}"#,
+        "d".repeat(40),
+        sha256,
+        std::fs::metadata(&archive_path).unwrap().len()
+    );
+    let sig_bundle =
+        sign_release_manifest_bytes(manifest_bytes.as_bytes(), 5, &host_sig, &root_slh).unwrap();
+    let trust_policy = SignedReleaseTrustPolicy {
+        min_epoch: 5,
+        pinned_hybrid_pk: host_sig.public_key().clone(),
+        pinned_slh_pk: root_slh.public_key().clone(),
+    };
+
+    let manifest_path = dir.path().join("release.manifest.json");
+    let sig_path = dir.path().join("release.sigbundle.json");
+    let policy_path = dir.path().join("release.trustpolicy.json");
+    std::fs::write(&manifest_path, manifest_bytes.as_bytes()).unwrap();
+    std::fs::write(&sig_path, serde_json::to_vec(&sig_bundle).unwrap()).unwrap();
+    std::fs::write(&policy_path, serde_json::to_vec(&trust_policy).unwrap()).unwrap();
+
+    let verified = verify_archive_with_signed_manifest(
+        &archive_path,
+        &sha256,
+        MAX_ARCHIVE_BYTES,
+        &PqcReleaseVerificationInput {
+            manifest_path: Some(&manifest_path),
+            sig_bundle_path: Some(&sig_path),
+            trust_policy_path: Some(&policy_path),
+            require_signed: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(verified.2.unwrap().version, "0.3.0");
+
+    // Missing signed metadata must fail closed when require_signed = true
+    assert!(verify_archive_with_signed_manifest(
+        &archive_path,
+        &sha256,
+        MAX_ARCHIVE_BYTES,
+        &PqcReleaseVerificationInput {
+            manifest_path: None,
+            sig_bundle_path: None,
+            trust_policy_path: None,
+            require_signed: true,
+        },
+    )
+    .is_err());
+
+    // Downgrade epoch must fail closed
+    let higher_policy = SignedReleaseTrustPolicy {
+        min_epoch: 6,
+        ..trust_policy
+    };
+    std::fs::write(&policy_path, serde_json::to_vec(&higher_policy).unwrap()).unwrap();
+    assert!(verify_archive_with_signed_manifest(
+        &archive_path,
+        &sha256,
+        MAX_ARCHIVE_BYTES,
+        &PqcReleaseVerificationInput {
+            manifest_path: Some(&manifest_path),
+            sig_bundle_path: Some(&sig_path),
+            trust_policy_path: Some(&policy_path),
+            require_signed: true,
+        },
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn probe_host_never_marks_pq_tls13_ok_when_handshake_incomplete() {
+    // Bind a TCP listener that immediately drops after ClientHello (handshake never completes).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let h = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+            drop(stream);
+        }
+    });
+
+    let rep = probe_host(&HostProbeRequest {
+        host: "127.0.0.1".into(),
+        https_port: port,
+        http_port: alloc_closed_port(),
+        webui_port: alloc_closed_port(),
+        rtsp_port: alloc_closed_port(),
+        ssh_target: None,
+        require_pq_ssh: false,
+        strict_ssh_host_key: false,
+        ssh_cert_path: None,
+    })
+    .await
+    .unwrap();
+    assert!(!rep.pq_tls13_ok);
+    h.abort();
+}
+
+#[test]
+fn cpp_openssl4_rust_pqc_cross_verification_interop() {
+    use sds_installer::pqc::{
+        aes256_gcm_seal, hybrid_kem_encapsulate, hybrid_sig_verify, slh_dsa_verify,
+        HybridKemKeypair, HybridSigKeypair, HybridSigPublicKey, HybridSignature, SlhDsaRootKeypair,
+        SlhDsaRootPublicKey,
+    };
+
+    // Assert source parity in sunshine/src/crypto.cpp as well.
+    let crypto_cpp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sunshine/src/crypto.cpp");
+    if crypto_cpp.is_file() {
+        let src = std::fs::read_to_string(&crypto_cpp).unwrap();
+        assert!(src.contains(r#"HYBRID_SIG_DOMAIN {"sds-cnsa2-hybrid-sig-v2\0", 24}"#));
+        assert!(src.contains(r#"SLH_DSA_CONTEXT {"sds-cnsa2-root-v2"}"#));
+        assert!(src.contains("OSSL_SIGNATURE_PARAM_CONTEXT_STRING"));
+    }
+
+    let openssl_inc = Path::new("/opt/homebrew/opt/openssl@4/include");
+    let openssl_lib = Path::new("/opt/homebrew/opt/openssl@4/lib");
+    if !openssl_inc.is_dir() || !openssl_lib.is_dir() {
+        eprintln!("Skipping OpenSSL 4.x C++<->Rust interop test (OpenSSL 4 not found at /opt/homebrew/opt/openssl@4)");
+        return;
+    }
+
+    let dir = tempdir().unwrap();
+    let cpp_path = dir.path().join("interop.cpp");
+    let bin_path = dir.path().join("interop");
+    let cpp_src = r#"
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/kdf.h>
+#include <openssl/params.h>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+static std::vector<unsigned char> from_hex(const char *s) {
+  std::vector<unsigned char> out;
+  size_t len = strlen(s);
+  for (size_t i = 0; i + 1 < len; i += 2) {
+    unsigned int v = 0;
+    sscanf(s + i, "%2x", &v);
+    out.push_back(static_cast<unsigned char>(v));
+  }
+  return out;
+}
+static void to_hex(const std::vector<unsigned char> &v) {
+  for (auto b : v) printf("%02x", b);
+  printf("\n");
+}
+static std::vector<unsigned char> hkdf_sha384(const std::vector<unsigned char> &ikm) {
+  const char salt[] = "sds-cnsa2-hybrid-kem-v2";
+  const char info[] = "ML-KEM-1024+X25519";
+  char dig[] = "SHA384";
+  EVP_KDF *kdf = EVP_KDF_fetch(nullptr, "HKDF", nullptr);
+  EVP_KDF_CTX *kctx = EVP_KDF_CTX_new(kdf);
+  EVP_KDF_free(kdf);
+  OSSL_PARAM params[5] = {
+    OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, dig, 0),
+    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, (void *)ikm.data(), ikm.size()),
+    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT, (void *)salt, sizeof(salt) - 1),
+    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, (void *)info, sizeof(info) - 1),
+    OSSL_PARAM_construct_end()
+  };
+  std::vector<unsigned char> out(32);
+  if (EVP_KDF_derive(kctx, out.data(), out.size(), params) != 1) out.clear();
+  EVP_KDF_CTX_free(kctx);
+  return out;
+}
+int main(int argc, char **argv) {
+  std::string cmd = argv[1];
+  if (cmd == "slh-sign") {
+    auto msg = from_hex(argv[2]);
+    EVP_PKEY *pk_obj = EVP_PKEY_Q_keygen(nullptr, nullptr, "SLH-DSA-SHA2-256f");
+    size_t pk_len = 0;
+    EVP_PKEY_get_raw_public_key(pk_obj, nullptr, &pk_len);
+    std::vector<unsigned char> pk(pk_len);
+    EVP_PKEY_get_raw_public_key(pk_obj, pk.data(), &pk_len);
+    const char ctx[] = "sds-cnsa2-root-v2";
+    OSSL_PARAM params[2] = {
+      OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_CONTEXT_STRING, (void *)ctx, sizeof(ctx) - 1),
+      OSSL_PARAM_construct_end()
+    };
+    EVP_MD_CTX *m = EVP_MD_CTX_new();
+    if (EVP_DigestSignInit_ex(m, nullptr, nullptr, nullptr, nullptr, pk_obj, params) != 1) return 11;
+    size_t sl = 0;
+    EVP_DigestSign(m, nullptr, &sl, msg.data(), msg.size());
+    std::vector<unsigned char> sig(sl);
+    if (EVP_DigestSign(m, sig.data(), &sl, msg.data(), msg.size()) != 1) return 12;
+    sig.resize(sl);
+    to_hex(pk);
+    to_hex(sig);
+    EVP_MD_CTX_free(m);
+    EVP_PKEY_free(pk_obj);
+    return 0;
+  }
+  if (cmd == "slh-verify") {
+    auto pk = from_hex(argv[2]);
+    auto msg = from_hex(argv[3]);
+    auto sig = from_hex(argv[4]);
+    EVP_PKEY *p = EVP_PKEY_new_raw_public_key_ex(nullptr, "SLH-DSA-SHA2-256f", nullptr, pk.data(), pk.size());
+    const char ctx[] = "sds-cnsa2-root-v2";
+    OSSL_PARAM params[2] = {
+      OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_CONTEXT_STRING, (void *)ctx, sizeof(ctx) - 1),
+      OSSL_PARAM_construct_end()
+    };
+    EVP_MD_CTX *m = EVP_MD_CTX_new();
+    if (!p || EVP_DigestVerifyInit_ex(m, nullptr, nullptr, nullptr, nullptr, p, params) != 1) return 21;
+    int ok = EVP_DigestVerify(m, sig.data(), sig.size(), msg.data(), msg.size());
+    EVP_MD_CTX_free(m);
+    EVP_PKEY_free(p);
+    return ok == 1 ? 0 : 22;
+  }
+  if (cmd == "hybrid-sign") {
+    auto msg = from_hex(argv[2]);
+    std::vector<unsigned char> dmsg;
+    const char dom[] = "sds-cnsa2-hybrid-sig-v2";
+    dmsg.insert(dmsg.end(), dom, dom + sizeof(dom)); // includes trailing NUL
+    dmsg.insert(dmsg.end(), msg.begin(), msg.end());
+    auto sign_one = [&](const char *alg, std::vector<unsigned char> &pk_out, std::vector<unsigned char> &sig_out) -> bool {
+      EVP_PKEY *k = EVP_PKEY_Q_keygen(nullptr, nullptr, alg);
+      size_t pl = 0; EVP_PKEY_get_raw_public_key(k, nullptr, &pl);
+      pk_out.resize(pl); EVP_PKEY_get_raw_public_key(k, pk_out.data(), &pl);
+      EVP_MD_CTX *m = EVP_MD_CTX_new();
+      if (EVP_DigestSignInit_ex(m, nullptr, nullptr, nullptr, nullptr, k, nullptr) != 1) return false;
+      size_t sl = 0; EVP_DigestSign(m, nullptr, &sl, dmsg.data(), dmsg.size());
+      sig_out.resize(sl);
+      bool ok = EVP_DigestSign(m, sig_out.data(), &sl, dmsg.data(), dmsg.size()) == 1;
+      sig_out.resize(sl);
+      EVP_MD_CTX_free(m); EVP_PKEY_free(k);
+      return ok;
+    };
+    std::vector<unsigned char> ml_pk, ml_sig, ed_pk, ed_sig;
+    if (!sign_one("ML-DSA-87", ml_pk, ml_sig) || !sign_one("ED25519", ed_pk, ed_sig)) return 31;
+    to_hex(ml_pk); to_hex(ml_sig); to_hex(ed_pk); to_hex(ed_sig);
+    return 0;
+  }
+  if (cmd == "hybrid-verify") {
+    auto ml_pk = from_hex(argv[2]);
+    auto ml_sig = from_hex(argv[3]);
+    auto ed_pk = from_hex(argv[4]);
+    auto ed_sig = from_hex(argv[5]);
+    auto msg = from_hex(argv[6]);
+    std::vector<unsigned char> dmsg;
+    const char dom[] = "sds-cnsa2-hybrid-sig-v2";
+    dmsg.insert(dmsg.end(), dom, dom + sizeof(dom));
+    dmsg.insert(dmsg.end(), msg.begin(), msg.end());
+    auto ver_one = [&](const char *alg, const std::vector<unsigned char> &pk, const std::vector<unsigned char> &sig) -> bool {
+      EVP_PKEY *p = EVP_PKEY_new_raw_public_key_ex(nullptr, alg, nullptr, pk.data(), pk.size());
+      EVP_MD_CTX *m = EVP_MD_CTX_new();
+      bool ok = p && EVP_DigestVerifyInit_ex(m, nullptr, nullptr, nullptr, nullptr, p, nullptr) == 1 &&
+                EVP_DigestVerify(m, sig.data(), sig.size(), dmsg.data(), dmsg.size()) == 1;
+      EVP_MD_CTX_free(m); EVP_PKEY_free(p);
+      return ok;
+    };
+    return (ver_one("ML-DSA-87", ml_pk, ml_sig) && ver_one("ED25519", ed_pk, ed_sig)) ? 0 : 41;
+  }
+  if (cmd == "kem-encap") {
+    auto ml_ek = from_hex(argv[2]);
+    auto x_pk = from_hex(argv[3]);
+    EVP_PKEY *peer_ml = EVP_PKEY_new_raw_public_key_ex(nullptr, "ML-KEM-1024", nullptr, ml_ek.data(), ml_ek.size());
+    EVP_PKEY *peer_x = EVP_PKEY_new_raw_public_key_ex(nullptr, "X25519", nullptr, x_pk.data(), x_pk.size());
+    EVP_PKEY_CTX *ec = EVP_PKEY_CTX_new_from_pkey(nullptr, peer_ml, nullptr);
+    EVP_PKEY_encapsulate_init(ec, nullptr);
+    size_t ct_l = 0, ss_l = 0;
+    EVP_PKEY_encapsulate(ec, nullptr, &ct_l, nullptr, &ss_l);
+    std::vector<unsigned char> ct(ct_l), ml_ss(ss_l);
+    EVP_PKEY_encapsulate(ec, ct.data(), &ct_l, ml_ss.data(), &ss_l);
+    EVP_PKEY *eph = EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519");
+    size_t eph_l = 0; EVP_PKEY_get_raw_public_key(eph, nullptr, &eph_l);
+    std::vector<unsigned char> eph_pub(eph_l);
+    EVP_PKEY_get_raw_public_key(eph, eph_pub.data(), &eph_l);
+    EVP_PKEY_CTX *dc = EVP_PKEY_CTX_new_from_pkey(nullptr, eph, nullptr);
+    EVP_PKEY_derive_init(dc); EVP_PKEY_derive_set_peer(dc, peer_x);
+    size_t x_l = 0; EVP_PKEY_derive(dc, nullptr, &x_l);
+    std::vector<unsigned char> x_ss(x_l); EVP_PKEY_derive(dc, x_ss.data(), &x_l);
+    std::vector<unsigned char> ikm;
+    ikm.insert(ikm.end(), ml_ss.begin(), ml_ss.end());
+    ikm.insert(ikm.end(), x_ss.begin(), x_ss.end());
+    ikm.insert(ikm.end(), ct.begin(), ct.end());
+    ikm.insert(ikm.end(), eph_pub.begin(), eph_pub.end());
+    ikm.insert(ikm.end(), ml_ek.begin(), ml_ek.end());
+    ikm.insert(ikm.end(), x_pk.begin(), x_pk.end());
+    auto shared = hkdf_sha384(ikm);
+    to_hex(ct); to_hex(eph_pub); to_hex(shared);
+    EVP_PKEY_CTX_free(ec); EVP_PKEY_CTX_free(dc);
+    EVP_PKEY_free(eph); EVP_PKEY_free(peer_ml); EVP_PKEY_free(peer_x);
+    return 0;
+  }
+  if (cmd == "gcm-open") {
+    auto key = from_hex(argv[2]);
+    auto iv = from_hex(argv[3]);
+    auto aad = from_hex(argv[4]);
+    auto ct_tag = from_hex(argv[5]);
+    size_t clen = ct_tag.size() - 16;
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+    EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), nullptr, nullptr, nullptr);
+    EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_IVLEN, (int)iv.size(), nullptr);
+    EVP_DecryptInit_ex(c, nullptr, nullptr, key.data(), iv.data());
+    int outl = 0;
+    EVP_DecryptUpdate(c, nullptr, &outl, aad.data(), (int)aad.size());
+    std::vector<unsigned char> pt(clen);
+    EVP_DecryptUpdate(c, pt.data(), &outl, ct_tag.data(), (int)clen);
+    EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, ct_tag.data() + clen);
+    int fl = 0;
+    int ok = EVP_DecryptFinal_ex(c, pt.data() + outl, &fl);
+    EVP_CIPHER_CTX_free(c);
+    if (ok != 1) return 51;
+    pt.resize(outl + fl);
+    to_hex(pt);
+    return 0;
+  }
+  return 99;
+}
+"#;
+    std::fs::write(&cpp_path, cpp_src).unwrap();
+    let compile = std::process::Command::new("clang++")
+        .args([
+            "-std=c++20",
+            &format!("-I{}", openssl_inc.display()),
+            &format!("-L{}", openssl_lib.display()),
+            &format!("-Wl,-rpath,{}", openssl_lib.display()),
+            "-lcrypto",
+        ])
+        .arg(&cpp_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "clang++ failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let msg = b"cross-lang-cnsa2-interop-payload";
+    let msg_hex = hex::encode(msg);
+
+    // 1. C++ SLH-DSA sign -> Rust verify
+    let out = std::process::Command::new(&bin_path)
+        .args(["slh-sign", &msg_hex])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let lines: Vec<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let cpp_slh_pk = SlhDsaRootPublicKey {
+        bytes: hex::decode(&lines[0]).unwrap(),
+    };
+    let cpp_slh_sig = hex::decode(&lines[1]).unwrap();
+    slh_dsa_verify(&cpp_slh_pk, msg, &cpp_slh_sig).unwrap();
+
+    // 2. Rust SLH-DSA sign -> C++ verify
+    let rust_slh = SlhDsaRootKeypair::generate().unwrap();
+    let rust_slh_sig = rust_slh.sign(msg).unwrap();
+    let ver_slh = std::process::Command::new(&bin_path)
+        .args([
+            "slh-verify",
+            &hex::encode(&rust_slh.public_key().bytes),
+            &msg_hex,
+            &hex::encode(&rust_slh_sig),
+        ])
+        .output()
+        .unwrap();
+    assert!(ver_slh.status.success());
+
+    // 3. C++ Hybrid Sign (ML-DSA-87 + Ed25519) -> Rust verify
+    let out = std::process::Command::new(&bin_path)
+        .args(["hybrid-sign", &msg_hex])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let lines: Vec<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let cpp_hyb_pk = HybridSigPublicKey {
+        ml_dsa_87_pk: hex::decode(&lines[0]).unwrap(),
+        ed25519_pk: hex::decode(&lines[2]).unwrap(),
+    };
+    let cpp_hyb_sig = HybridSignature {
+        ml_dsa_87_sig: hex::decode(&lines[1]).unwrap(),
+        ed25519_sig: hex::decode(&lines[3]).unwrap(),
+    };
+    hybrid_sig_verify(&cpp_hyb_pk, msg, &cpp_hyb_sig).unwrap();
+
+    // 4. Rust Hybrid Sign -> C++ verify
+    let rust_hyb = HybridSigKeypair::generate().unwrap();
+    let rust_hyb_sig = rust_hyb.sign(msg).unwrap();
+    let ver_hyb = std::process::Command::new(&bin_path)
+        .args([
+            "hybrid-verify",
+            &hex::encode(&rust_hyb.public_key().ml_dsa_87_pk),
+            &hex::encode(&rust_hyb_sig.ml_dsa_87_sig),
+            &hex::encode(&rust_hyb.public_key().ed25519_pk),
+            &hex::encode(&rust_hyb_sig.ed25519_sig),
+            &msg_hex,
+        ])
+        .output()
+        .unwrap();
+    assert!(ver_hyb.status.success());
+
+    // 5. Rust Hybrid KEM Keypair <-> C++ Hybrid KEM encapsulate + HKDF-SHA384
+    let rust_kem = HybridKemKeypair::generate().unwrap();
+    let out = std::process::Command::new(&bin_path)
+        .args([
+            "kem-encap",
+            &hex::encode(&rust_kem.public_key().ml_kem_1024_ek),
+            &hex::encode(&rust_kem.public_key().x25519_pk),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let lines: Vec<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let ct = sds_installer::pqc::HybridKemCiphertext {
+        ml_kem_ct: hex::decode(&lines[0]).unwrap(),
+        x25519_eph_pk: hex::decode(&lines[1]).unwrap(),
+    };
+    let cpp_ss = hex::decode(&lines[2]).unwrap();
+    let rust_ss = rust_kem.decapsulate(&ct).unwrap();
+    assert_eq!(rust_ss.as_slice(), cpp_ss.as_slice());
+
+    // Also test Rust encapsulate -> key bytes non-empty
+    let (_ct2, ss2) = hybrid_kem_encapsulate(rust_kem.public_key()).unwrap();
+    assert_eq!(ss2.len(), 32);
+
+    // 6. Rust AES-256-GCM seal -> C++ OpenSSL 4.1.0 decrypt
+    let nonce = [0x42u8; 12];
+    let aad = b"cnsa2-aad-interop";
+    let sealed = aes256_gcm_seal(&rust_ss, &nonce, aad, msg).unwrap();
+    let gcm_out = std::process::Command::new(&bin_path)
+        .args([
+            "gcm-open",
+            &hex::encode(rust_ss.as_slice()),
+            &hex::encode(nonce),
+            &hex::encode(aad),
+            &hex::encode(&sealed),
+        ])
+        .output()
+        .unwrap();
+    assert!(gcm_out.status.success());
+    let dec_hex = String::from_utf8(gcm_out.stdout).unwrap();
+    assert_eq!(hex::decode(dec_hex.trim()).unwrap(), msg);
 }

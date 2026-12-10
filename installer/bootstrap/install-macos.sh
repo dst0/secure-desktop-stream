@@ -226,7 +226,22 @@ EOF
   printf 'APPL????' > "$source_app/Contents/PkgInfo"
   /usr/bin/codesign --force --options runtime -s "${signing_identity:--}" "$source_app"
 else
-  fetch() { /usr/bin/curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' --tlsv1.3 "$1" -o "$2"; }
+  fetch() {
+    local curl_bin=/usr/bin/curl
+    local candidate
+    for candidate in /opt/homebrew/opt/curl/bin/curl /usr/local/opt/curl/bin/curl; do
+      if [ -x "$candidate" ]; then
+        curl_bin=$candidate
+        break
+      fi
+    done
+    local tls_flag=--tlsv1.3
+    if "$curl_bin" --version 2>/dev/null | grep -qiE 'LibreSSL|SecureTransport'; then
+      # macOS /usr/bin/curl (LibreSSL SecureTransport) exits with curl (4) on --tlsv1.3.
+      tls_flag=--tlsv1.2
+    fi
+    "$curl_bin" --fail --show-error --silent --location --proto '=https' --proto-redir '=https' "$tls_flag" "$1" -o "$2"
+  }
   if [ -n "$archive_path" ]; then
     [ -n "$archive_sha256" ] || { printf '%s\n' '--sha256 is required with --archive.' >&2; exit 2; }
     [ -f "$archive_path" ] && [ ! -L "$archive_path" ] || { printf '%s\n' 'Archive must be an existing regular file.' >&2; exit 1; }

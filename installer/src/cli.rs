@@ -18,9 +18,9 @@ use crate::fleet::{
     FleetEvent, FleetHostSpec, FleetUpdateRequest,
 };
 use crate::installer_ops::{
-    deploy_host_ssh_with_auth, install_client, install_host_local_with_auth, ClientInstallRequest,
-    ClientSource, InstallScope, LocalHostInstallRequest, ProgressEmitter, ProgressEvent,
-    SshDeployRequest,
+    deploy_host_ssh_with_auth, install_client, install_host_local_with_auth,
+    verify_signed_release_cli, ClientInstallRequest, ClientSource, InstallScope,
+    LocalHostInstallRequest, ProgressEmitter, ProgressEvent, SshDeployRequest,
 };
 use crate::native_gui::run_native_gui;
 use crate::platform::{collect_preflight, current_os, detect_repo_root};
@@ -345,6 +345,27 @@ pub enum Commands {
         auto_deps: bool,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        pqc_manifest: Option<String>,
+        #[arg(long)]
+        pqc_sig_bundle: Option<String>,
+        #[arg(long)]
+        pqc_trust_policy: Option<String>,
+        #[arg(long)]
+        require_pqc_manifest: bool,
+    },
+    /// Verify a release archive against a dual-signed (ML-DSA-87+Ed25519 & SLH-DSA) manifest
+    VerifyRelease {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        sig_bundle: PathBuf,
+        #[arg(long)]
+        trust_policy: PathBuf,
+        #[arg(long)]
+        archive: PathBuf,
+        #[arg(long)]
+        sha256: String,
     },
     /// Generate and install hardened host configuration locally
     InstallHost {
@@ -984,6 +1005,10 @@ pub fn run_cli_status(cli: Cli) -> u8 {
             local_sign,
             auto_deps,
             dry_run,
+            pqc_manifest,
+            pqc_sig_bundle,
+            pqc_trust_policy,
+            require_pqc_manifest,
         } => {
             let source = if from_source {
                 ClientSource::FromSource { repo_root }
@@ -1017,6 +1042,10 @@ pub fn run_cli_status(cli: Cli) -> u8 {
                 local_signing_identity: local_sign,
                 auto_deps,
                 dry_run,
+                pqc_manifest_path: pqc_manifest,
+                pqc_sig_bundle_path: pqc_sig_bundle,
+                pqc_trust_policy_path: pqc_trust_policy,
+                require_pqc_manifest,
             };
             let rt = match Runtime::new() {
                 Ok(r) => r,
@@ -1039,6 +1068,31 @@ pub fn run_cli_status(cli: Cli) -> u8 {
                 }
             }
         }
+        Commands::VerifyRelease {
+            manifest,
+            sig_bundle,
+            trust_policy,
+            archive,
+            sha256,
+        } => match verify_signed_release_cli(
+            &manifest,
+            &sig_bundle,
+            &trust_policy,
+            &archive,
+            &sha256,
+        ) {
+            Ok(m) => {
+                println!(
+                    "Verified PQC signed release manifest version={} revision={}",
+                    m.version, m.revision
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("Signed release verification failed: {e}");
+                1
+            }
+        },
         Commands::InstallHost {
             profile,
             controller_ip,
@@ -1099,6 +1153,10 @@ pub fn run_cli_status(cli: Cli) -> u8 {
                 execute_sudo: execute_sudo || sudo_stdin,
                 auto_deps,
                 dry_run,
+                pqc_manifest_path: None,
+                pqc_sig_bundle_path: None,
+                pqc_trust_policy_path: None,
+                require_pqc_manifest: false,
             };
             let rt = match Runtime::new() {
                 Ok(r) => r,
@@ -1212,6 +1270,10 @@ pub fn run_cli_status(cli: Cli) -> u8 {
                 execute_sudo: execute_sudo || sudo_stdin,
                 auto_deps,
                 dry_run,
+                pqc_manifest_path: None,
+                pqc_sig_bundle_path: None,
+                pqc_trust_policy_path: None,
+                require_pqc_manifest: false,
             };
             let rt = match Runtime::new() {
                 Ok(r) => r,

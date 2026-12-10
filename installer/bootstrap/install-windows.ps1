@@ -237,7 +237,12 @@ try {
             Copy-Item -LiteralPath $ArchivePath -Destination $zipFile -Force
         } else {
             if ($ReleaseBase -notmatch '^https://') { throw '-ReleaseBase must start with https://' }
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls13
+            } catch {
+                Write-Warning 'TLS 1.3 unavailable in this .NET/Windows runtime; falling back to TLS 1.2.'
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            }
             $manifestUri = $ReleaseBase.TrimEnd('/') + '/windows-latest.json'
             try {
                 $manifest = Invoke-RestMethod -Uri $manifestUri -TimeoutSec 30

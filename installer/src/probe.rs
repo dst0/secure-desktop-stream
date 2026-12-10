@@ -792,9 +792,7 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
             .is_some_and(|v| v.contains("TLSv1_3"));
         kx_ok && cipher_ok && ver_ok && pq.server_sig_verified
     } else {
-        // If server aborted strictly on mTLS client cert verification AFTER completing ServerHello(MLKEM)
-        // and cryptographically verifying its own TLS 1.3 CertificateVerify signature:
-        pq.server_sig_verified && pq.captured_der.is_some()
+        false
     };
 
     let mtls_client_auth_required =

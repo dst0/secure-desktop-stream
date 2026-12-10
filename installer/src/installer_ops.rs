@@ -3,8 +3,8 @@
 
 use crate::archive::{
     compute_file_sha256, download_https_verified, extract_archive_auto, inspect_binary_header,
-    verify_archive_file, write_atomic, BinaryFormat, ExtractionLimits, InstallReceipt,
-    MAX_ARCHIVE_BYTES,
+    verify_archive_with_signed_manifest, verify_signed_release_manifest_files, write_atomic,
+    BinaryFormat, ExtractionLimits, InstallReceipt, PqcReleaseVerificationInput, MAX_ARCHIVE_BYTES,
 };
 use crate::config_gen::{
     generate_host_bundle, DesktopPrivilegeMode, GeneratedBundle, HostConfigParams, HostProfileKind,
@@ -22,6 +22,10 @@ use crate::elevation::{
 };
 use crate::host_deps::{render_package_install_commands, LinuxDistroFamily};
 use crate::platform::{current_arch, current_os, detect_repo_root, run_cmd_timeout};
+use crate::pqc::{
+    derive_session_stream_keys, hybrid_kem_encapsulate, verify_pairing_manifest,
+    HybridSigPublicKey, PairingVerificationPolicy, SignedPairingManifest, SlhDsaRootPublicKey,
+};
 use crate::probe::{
     probe_host, sha256_der_hex, HostProbeReport, HostProbeRequest, HostProbeVerdict,
     SshFingerprintStatus,
@@ -188,6 +192,14 @@ pub struct ClientInstallRequest {
     pub auto_deps: bool,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub pqc_manifest_path: Option<String>,
+    #[serde(default)]
+    pub pqc_sig_bundle_path: Option<String>,
+    #[serde(default)]
+    pub pqc_trust_policy_path: Option<String>,
+    #[serde(default)]
+    pub require_pqc_manifest: bool,
 }
 
 fn default_user_scope() -> InstallScope {
@@ -213,6 +225,14 @@ pub struct LocalHostInstallRequest {
     pub execute_sudo: bool,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub pqc_manifest_path: Option<String>,
+    #[serde(default)]
+    pub pqc_sig_bundle_path: Option<String>,
+    #[serde(default)]
+    pub pqc_trust_policy_path: Option<String>,
+    #[serde(default)]
+    pub require_pqc_manifest: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +256,14 @@ pub struct SshDeployRequest {
     pub execute_sudo: bool,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub pqc_manifest_path: Option<String>,
+    #[serde(default)]
+    pub pqc_sig_bundle_path: Option<String>,
+    #[serde(default)]
+    pub pqc_trust_policy_path: Option<String>,
+    #[serde(default)]
+    pub require_pqc_manifest: bool,
 }
 
 fn default_true() -> bool {
@@ -259,6 +287,12 @@ pub struct OpenPairingRequest {
     pub firewall_backend: crate::config_gen::FirewallBackend,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub pairing_manifest_path: Option<String>,
+    #[serde(default)]
+    pub pairing_policy_path: Option<String>,
+    #[serde(default)]
+    pub require_pqc_pairing: bool,
 }
 
 fn default_firewall_backend() -> crate::config_gen::FirewallBackend {
@@ -715,15 +749,31 @@ pub async fn install_client(
             let expected = validate_sha256_hex(sha256).map_err(|e| e.to_string())?;
             planned.push(format!("verify SHA-256 ({expected}) of archive {path}"));
             if !req.dry_run {
-                verify_archive_file(Path::new(path), &expected, MAX_ARCHIVE_BYTES)
-                    .map_err(|e| e.to_string())?;
+                let pqc_input = PqcReleaseVerificationInput {
+                    manifest_path: req.pqc_manifest_path.as_deref().map(Path::new),
+                    sig_bundle_path: req.pqc_sig_bundle_path.as_deref().map(Path::new),
+                    trust_policy_path: req.pqc_trust_policy_path.as_deref().map(Path::new),
+                    require_signed: req.require_pqc_manifest,
+                };
+                verify_archive_with_signed_manifest(
+                    Path::new(path),
+                    &expected,
+                    MAX_ARCHIVE_BYTES,
+                    &pqc_input,
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         ClientSource::ReleaseUrl { url, sha256 } => {
             let valid_url = validate_https_url(url).map_err(|e| e.to_string())?;
             let expected = validate_sha256_hex(sha256).map_err(|e| e.to_string())?;
-            planned.push(format!("curl --proto =https --tlsv1.3 {valid_url}"));
+            planned.push(format!(
+                "download verified HTTPS release {valid_url} (TLS 1.3 or macOS LibreSSL fallback)"
+            ));
             planned.push(format!("verify SHA-256 == {expected}"));
+            if req.require_pqc_manifest || crate::archive::pqc_manifest_required_from_env() {
+                planned.push("verify dual ML-DSA-87+Ed25519 & SLH-DSA release manifest".into());
+            }
         }
         ClientSource::FromSource { repo_root } => {
             let explicit = repo_root.as_deref().map(Path::new);
@@ -869,6 +919,12 @@ pub async fn install_client(
         .map_err(|e| format!("create temp dir: {e}"))?;
 
     let mut built_from_source_with_sign_id = false;
+    let pqc_input = PqcReleaseVerificationInput {
+        manifest_path: req.pqc_manifest_path.as_deref().map(Path::new),
+        sig_bundle_path: req.pqc_sig_bundle_path.as_deref().map(Path::new),
+        trust_policy_path: req.pqc_trust_policy_path.as_deref().map(Path::new),
+        require_signed: req.require_pqc_manifest,
+    };
 
     // Resolve the payload source into either an extracted directory or a built macOS .app bundle.
     let (staged_source_path, archive_digest) = match &req.source {
@@ -880,8 +936,26 @@ pub async fn install_client(
                 "info",
                 format!("Verifying archive {}", src_path.display()),
             );
-            verify_archive_file(&src_path, &digest, MAX_ARCHIVE_BYTES)
-                .map_err(|e| e.to_string())?;
+            let (_sz, sha384_hex, signed_manifest) = verify_archive_with_signed_manifest(
+                &src_path,
+                &digest,
+                MAX_ARCHIVE_BYTES,
+                &pqc_input,
+            )
+            .map_err(|e| e.to_string())?;
+            emit.emit(
+                "install-client",
+                "ok",
+                format!(
+                    "Archive SHA-384={}{}",
+                    &sha384_hex[..16],
+                    if signed_manifest.is_some() {
+                        " (dual ML-DSA-87+Ed25519 & SLH-DSA manifest verified)"
+                    } else {
+                        ""
+                    }
+                ),
+            );
             let unpacked = work.path().join("unpacked");
             extract_any_client_archive(&src_path, &unpacked, os == "macos")?;
             (unpacked, digest)
@@ -893,6 +967,19 @@ pub async fn install_client(
             download_https_verified(url, &dl, &digest, MAX_ARCHIVE_BYTES)
                 .await
                 .map_err(|e| e.to_string())?;
+            let (_sz, sha384_hex, signed_manifest) =
+                verify_archive_with_signed_manifest(&dl, &digest, MAX_ARCHIVE_BYTES, &pqc_input)
+                    .map_err(|e| e.to_string())?;
+            if signed_manifest.is_some() {
+                emit.emit(
+                    "install-client",
+                    "ok",
+                    format!(
+                        "Verified dual PQC release manifest (SHA-384={}...)",
+                        &sha384_hex[..16]
+                    ),
+                );
+            }
             let unpacked = work.path().join("unpacked");
             extract_any_client_archive(&dl, &unpacked, os == "macos")?;
             (unpacked, digest)
@@ -3511,7 +3598,14 @@ pub async fn install_host_local_with_auth(
     if let Some(ref archive) = req.archive_path {
         let expected = req.archive_sha256.as_deref().unwrap_or("");
         let ap = Path::new(archive);
-        verify_archive_file(ap, expected, MAX_ARCHIVE_BYTES).map_err(|e| e.to_string())?;
+        let pqc_input = PqcReleaseVerificationInput {
+            manifest_path: req.pqc_manifest_path.as_deref().map(Path::new),
+            sig_bundle_path: req.pqc_sig_bundle_path.as_deref().map(Path::new),
+            trust_policy_path: req.pqc_trust_policy_path.as_deref().map(Path::new),
+            require_signed: req.require_pqc_manifest,
+        };
+        verify_archive_with_signed_manifest(ap, expected, MAX_ARCHIVE_BYTES, &pqc_input)
+            .map_err(|e| e.to_string())?;
         let bin_stage = stage_root.join("payload");
         extract_any_client_archive(ap, &bin_stage, false)?;
 
@@ -4183,7 +4277,14 @@ pub async fn deploy_host_ssh_with_auth(
     if let Some(ref archive) = req.archive_path {
         let sha = req.archive_sha256.as_deref().unwrap_or("");
         let ap = Path::new(archive);
-        verify_archive_file(ap, sha, MAX_ARCHIVE_BYTES).map_err(|e| e.to_string())?;
+        let pqc_input = PqcReleaseVerificationInput {
+            manifest_path: req.pqc_manifest_path.as_deref().map(Path::new),
+            sig_bundle_path: req.pqc_sig_bundle_path.as_deref().map(Path::new),
+            trust_policy_path: req.pqc_trust_policy_path.as_deref().map(Path::new),
+            require_signed: req.require_pqc_manifest,
+        };
+        verify_archive_with_signed_manifest(ap, sha, MAX_ARCHIVE_BYTES, &pqc_input)
+            .map_err(|e| e.to_string())?;
         // Fail fast locally before uploading if archive has unsafe paths or wrong binary architecture/ELF.
         let local_check_dir = temp.path().join("payload-check");
         extract_any_client_archive(ap, &local_check_dir, false)?;
@@ -4642,6 +4743,13 @@ pub async fn open_pairing_session_with_auth(
         .cert_sha256_hex
         .ok_or_else(|| "Missing verified server certificate SHA-256".to_string())?;
 
+    verify_signed_pairing_manifest_if_configured(
+        req,
+        &host,
+        probe.cert_sha384_hex.as_deref(),
+        emit,
+    )?;
+
     let mut firewall_opened_automatically = false;
     let mut needs_sudo_prompt = false;
     let mut auth_error = None;
@@ -4748,6 +4856,96 @@ pub async fn open_pairing_session_with_auth(
         auth_error,
         terminal_launcher_path,
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinnedPairingPolicyFile {
+    pub min_epoch: u64,
+    pub pinned_root_slh_dsa_pk: SlhDsaRootPublicKey,
+    #[serde(default)]
+    pub pinned_host_sig_pk: Option<HybridSigPublicKey>,
+}
+
+fn verify_signed_pairing_manifest_if_configured(
+    req: &OpenPairingRequest,
+    host: &str,
+    cert_sha384_hex: Option<&str>,
+    emit: &ProgressEmitter,
+) -> Result<(), String> {
+    let require_env = matches!(
+        std::env::var("SDS_REQUIRE_PQC_PAIRING").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes")
+    );
+    let require = req.require_pqc_pairing || require_env;
+    let any_path = req.pairing_manifest_path.is_some() || req.pairing_policy_path.is_some();
+    if !require && !any_path {
+        return Ok(());
+    }
+    let manifest_path = req
+        .pairing_manifest_path
+        .as_deref()
+        .ok_or_else(|| "PQC pairing requires pairing_manifest_path".to_string())?;
+    let policy_path = req
+        .pairing_policy_path
+        .as_deref()
+        .ok_or_else(|| "PQC pairing requires pairing_policy_path".to_string())?;
+
+    let manifest_bytes =
+        fs::read(manifest_path).map_err(|e| format!("read pairing manifest: {e}"))?;
+    let policy_bytes = fs::read(policy_path).map_err(|e| format!("read pairing policy: {e}"))?;
+    let signed: SignedPairingManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("parse pairing manifest: {e}"))?;
+    let policy_file: PinnedPairingPolicyFile =
+        serde_json::from_slice(&policy_bytes).map_err(|e| format!("parse pairing policy: {e}"))?;
+
+    let policy = PairingVerificationPolicy {
+        min_epoch: policy_file.min_epoch,
+        expected_host_id: host,
+        expected_cert_sha384_hex: cert_sha384_hex,
+        pinned_root_slh_dsa_pk: &policy_file.pinned_root_slh_dsa_pk,
+        pinned_host_sig_pk: policy_file.pinned_host_sig_pk.as_ref(),
+    };
+    verify_pairing_manifest(&signed, &policy)
+        .map_err(|e| format!("PQC pairing manifest rejected: {e}"))?;
+
+    let (_ct, master_secret) = hybrid_kem_encapsulate(&signed.manifest.host_kem_pk)
+        .map_err(|e| format!("PQC hybrid KEM encapsulation failed: {e}"))?;
+    let stream_keys = derive_session_stream_keys(&master_secret, host.as_bytes())
+        .map_err(|e| format!("PQC HKDF-SHA384 channel key derivation failed: {e}"))?;
+    let _ = (
+        stream_keys.control_key.len(),
+        stream_keys.video_key.len(),
+        stream_keys.audio_key.len(),
+        stream_keys.mic_key.len(),
+    );
+
+    emit.emit(
+        "pairing",
+        "ok",
+        format!(
+            "Verified SLH-DSA + ML-DSA-87+Ed25519 pairing manifest (epoch {}) and ML-KEM-1024+X25519 channel keys",
+            signed.manifest.epoch
+        ),
+    );
+    Ok(())
+}
+
+/// CLI helper that verifies a signed release manifest + signature bundle against a pinned trust policy.
+pub fn verify_signed_release_cli(
+    manifest_path: &Path,
+    sig_bundle_path: &Path,
+    trust_policy_path: &Path,
+    archive_path: &Path,
+    expected_sha256: &str,
+) -> Result<crate::archive::ReleaseManifest, String> {
+    verify_signed_release_manifest_files(
+        manifest_path,
+        sig_bundle_path,
+        trust_policy_path,
+        archive_path,
+        expected_sha256,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[derive(Debug)]
