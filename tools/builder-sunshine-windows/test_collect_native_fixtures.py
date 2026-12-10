@@ -70,8 +70,8 @@ class FixtureAdmissionTest(unittest.TestCase):
         result = self.collect()
         entries = COLLECTOR.EXPORTER.read_manifest(self.output)
         self.assertEqual(result['source_fixtures'], 3)
-        self.assertEqual(result['runtime_fixtures'], 31)
-        self.assertEqual(len(entries), 34)
+        self.assertEqual(result['runtime_fixtures'], 32)
+        self.assertEqual(len(entries), 35)
         self.assertNotIn('source/private-non-fixture.txt', entries)
         self.assertFalse(any(name.endswith('.a') for name in entries))
         for runtime, source in COLLECTOR.RENAMES.items():
@@ -153,7 +153,7 @@ class FixtureAdmissionTest(unittest.TestCase):
         metadata = json.loads(result.stdout)
         self.assertEqual(metadata['source_inventory_sha256'], hashlib.sha256(self.inventory.read_bytes()).hexdigest())
         self.assertEqual(metadata['fixture_manifest_sha256'], hashlib.sha256(self.output.read_bytes()).hexdigest())
-        self.assertEqual(len(COLLECTOR.EXPORTER.read_manifest(self.output)), 34)
+        self.assertEqual(len(COLLECTOR.EXPORTER.read_manifest(self.output)), 35)
 
     def test_case_collisions_and_immutable_output(self):
         for name in ('A.txt', 'a.txt'):
