@@ -163,6 +163,29 @@ pub fn format_scp_remote(ssh_target: &str, remote_path: &str) -> String {
     }
 }
 
+/// Ensures `scp` never misinterprets a relative local archive path containing `:` as `host:path`.
+pub fn format_scp_local(local_path: &str) -> String {
+    let trimmed = local_path.trim();
+    let is_windows_drive = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && matches!(trimmed.as_bytes()[2], b'/' | b'\\');
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
+        || is_windows_drive
+        || !trimmed.contains(':')
+    {
+        trimmed.to_string()
+    } else {
+        format!("./{trimmed}")
+    }
+}
+
 fn is_private_v4(v4: Ipv4Addr) -> bool {
     let octets = v4.octets();
     v4.is_private()
@@ -562,6 +585,18 @@ mod tests {
         assert!(!constant_time_hex_eq("abcd", "abce"));
         assert!(!constant_time_hex_eq("abcd", "abc"));
         assert_eq!(shell_single_quote("a'b"), "'a'\"'\"'b'");
+        assert_eq!(
+            format_scp_local("rel:dir/sunshine.tar.gz"),
+            "./rel:dir/sunshine.tar.gz"
+        );
+        assert_eq!(
+            format_scp_local("/tmp/rel:dir/sunshine.tar.gz"),
+            "/tmp/rel:dir/sunshine.tar.gz"
+        );
+        assert_eq!(
+            format_scp_local(r"C:\stage\sunshine.zip"),
+            r"C:\stage\sunshine.zip"
+        );
     }
 
     #[test]

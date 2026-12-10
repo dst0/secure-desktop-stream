@@ -47,7 +47,7 @@ DEFAULT_PRIVATE_RULES_PATH = Path.home() / ".config/sds/pii-private-rules.json"
 PUBLIC_REGEX_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "macos_user_path",
-        re.compile(r"/Users/(?!(?:user|runner|someone)(?:/|$|\s|\"|'|`|&))[A-Za-z0-9._-]+(?:/|$|\s|\"|'|`)"),
+        re.compile(r"/Users/(?!(?:user|runner|someone)(?:/|$|\s|\"|'|`|&|:|,|\)))[A-Za-z0-9._-]+(?:/|$|\s|\"|'|`|:|,|\))"),
     ),
     (
         "linux_non_generic_home_path",
@@ -55,7 +55,10 @@ PUBLIC_REGEX_RULES: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "windows_user_path",
-        re.compile(r"C:\\{1,2}Users\\{1,2}(?!(?:Public|Default|YourUser|user|runner|sample)(?:\\|$))[A-Za-z0-9._-]+", re.IGNORECASE),
+        re.compile(
+            r"C:(?:\\{1,2}|/)Users(?:\\{1,2}|/)(?!(?:Public|Default|YourUser|user|runner|sample)(?:\\|/|$))[A-Za-z0-9._-]+",
+            re.IGNORECASE,
+        ),
     ),
     (
         "private_key_block",
@@ -160,8 +163,6 @@ def _scan_line(
     private_rules: list[PrivateRule],
     redact_matches: bool,
 ) -> list[str]:
-    if "audit-pii: ignore-line" in line:
-        return []
     findings: list[str] = []
 
     for rule_name, pat in PUBLIC_REGEX_RULES:
@@ -199,8 +200,6 @@ def scan_text(
     private_rules: list[PrivateRule],
     redact_matches: bool,
 ) -> list[str]:
-    if _c("# audit-pii:", " skip-file") in text:
-        return []
     findings: list[str] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         findings.extend(_scan_line(f"{label}:{lineno}", line, private_rules, redact_matches))

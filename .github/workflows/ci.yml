@@ -97,7 +97,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config clang cmake \
             libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

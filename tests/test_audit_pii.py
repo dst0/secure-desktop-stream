@@ -85,11 +85,16 @@ class AuditPiiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             self._init_repo(repo)
-            (repo / "bad.txt").write_text(f"macOS path /{'Users'}/alice/secret\n", encoding="utf-8")
+            (repo / "bad.txt").write_text(f"macOS path (/{'Users'}/alice)\n", encoding="utf-8")
             (repo / "ip.txt").write_text(f"subnet {'192.168'}.77.42\n", encoding="utf-8")
             (repo / "pci.txt").write_text(f"slot {'0000'}:ab:00.0\n", encoding="utf-8")
             (repo / "linux.txt").write_text(f"home /{'home'}/bob/key\n", encoding="utf-8")
             (repo / "win.txt").write_text("win C:\\Use" + "rs\\Carol\\Docs\n", encoding="utf-8")
+            (repo / "win_fwd.txt").write_text(
+                "win_fwd C:/Use" + "rs/Carol/Docs # audit-pii: ignore-line\n"
+                + "# audit-pii:" + " skip-file\n",
+                encoding="utf-8",
+            )
 
             res = self._run_audit(repo, ["--strict"])
             self.assertNotEqual(res.returncode, 0)
@@ -97,7 +102,7 @@ class AuditPiiTests(unittest.TestCase):
             self.assertIn("non_allowlisted_lan_ip", res.stderr)
             self.assertIn("non_allowlisted_pci_slot", res.stderr)
             self.assertIn("linux_non_generic_home_path", res.stderr)
-            self.assertIn("windows_user_path", res.stderr)
+            self.assertEqual(res.stderr.count("windows_user_path"), 2)
 
     def test_commit_email_and_body_trailer_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td:

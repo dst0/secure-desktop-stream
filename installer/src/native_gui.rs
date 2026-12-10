@@ -4,15 +4,16 @@
 use crate::config_gen::{generate_host_bundle, FirewallBackend, GeneratedBundle, HostProfileKind};
 use crate::deps::{
     check_dependencies, install_missing_dependencies, DependencyCheckReport,
-    DependencyInstallResult,
+    DependencyInstallRequest, DependencyInstallResult,
 };
 use crate::elevation::{launch_terminal_script, ElevationOutcome, SudoSecret};
 use crate::installer_ops::{
     apply_staged_elevated_local, apply_staged_elevated_ssh, close_pairing_session,
     deploy_host_ssh_with_auth, install_client, install_host_local_with_auth, open_pairing_session,
-    run_pairing_firewall_ssh_with_auth, submit_pairing_pin, ActionResult, ClosePairingRequest,
-    ClosePairingResponse, InstallScope, OpenPairingResponse, PairingManager, ProgressEmitter,
-    ProgressEvent, SubmitPairingPinResponse,
+    run_pairing_firewall_ssh_with_auth, submit_pairing_pin, ActionResult, ClientInstallRequest,
+    ClosePairingRequest, ClosePairingResponse, InstallScope, LocalHostInstallRequest,
+    OpenPairingResponse, PairingManager, ProgressEmitter, ProgressEvent, SshDeployRequest,
+    SubmitPairingPinResponse,
 };
 use crate::platform::{collect_preflight, current_os, PreflightReport};
 use crate::probe::{probe_host, HostProbeReport, HostProbeVerdict};
@@ -22,7 +23,7 @@ use crate::ui_state::{
     HostFormState, PendingConfirmation, PendingSudoAction, ProbePairFormState, SudoPromptState,
     UiLang, UiTab, UiTheme, UninstallFormState,
 };
-use crate::uninstall::{run_uninstall, UninstallResult};
+use crate::uninstall::{run_uninstall, UninstallRequest, UninstallResult};
 use iced::advanced::graphics::futures::BoxStream;
 use iced::advanced::subscription::{from_recipe, EventStream, Hasher, Recipe};
 use iced::futures::sink::SinkExt;
@@ -53,7 +54,10 @@ pub enum GuiMsg {
     DepsSudoChanged(bool),
     DepsCheck,
     DepsCheckDone(Result<DependencyCheckReport, String>),
-    BackgroundDepsCheckDone(Result<DependencyCheckReport, String>),
+    BackgroundDepsCheckDone {
+        epoch: u64,
+        res: Result<DependencyCheckReport, String>,
+    },
     DepsDryRun,
     DepsRequestInstall,
     DepsInstallDone(Result<DependencyInstallResult, String>),
@@ -159,6 +163,29 @@ pub enum GuiMsg {
     Progress(ProgressEvent),
 }
 
+#[derive(Debug, Clone)]
+enum PendingConfirmSnapshot {
+    Deps(DependencyInstallRequest),
+    Client(ClientInstallRequest),
+    HostLocal(LocalHostInstallRequest),
+    HostSsh(SshDeployRequest),
+    Uninstall(UninstallRequest),
+}
+
+#[derive(Debug, Clone)]
+enum PendingSudoTarget {
+    HostLocal {
+        instance_name: String,
+        profile: HostProfileKind,
+    },
+    HostSsh(Box<SshDeployRequest>),
+    PairingFirewall {
+        ssh_target: String,
+        require_pq_ssh: bool,
+        strict_ssh_host_key: bool,
+    },
+}
+
 pub struct GuiApp {
     pub repo_root: Option<PathBuf>,
     pairing_mgr: PairingManager,
@@ -171,6 +198,7 @@ pub struct GuiApp {
     pub preflight: Option<PreflightReport>,
     pub deps: DepsFormState,
     pub deps_checking: bool,
+    pub deps_check_epoch: u64,
     pub deps_report: Option<DependencyCheckReport>,
     pub deps_install_res: Option<DependencyInstallResult>,
     pub client: ClientFormState,
@@ -185,7 +213,9 @@ pub struct GuiApp {
     pub pairing_status: Option<String>,
     pub preview_bundle: Option<GeneratedBundle>,
     pub pending_confirm: Option<PendingConfirmation>,
+    pending_confirm_snapshot: Option<PendingConfirmSnapshot>,
     pub sudo_prompt: Option<SudoPromptState>,
+    pending_sudo_target: Option<PendingSudoTarget>,
     pub logs: Vec<String>,
 }
 
@@ -197,6 +227,8 @@ impl Drop for GuiApp {
             crate::elevation::zeroize_string(&mut prompt.password_input);
         }
         self.sudo_prompt = None;
+        self.pending_confirm_snapshot = None;
+        self.pending_sudo_target = None;
     }
 }
 
@@ -273,6 +305,7 @@ impl GuiApp {
             preflight: None,
             deps: DepsFormState::default(),
             deps_checking: false,
+            deps_check_epoch: 0,
             deps_report: None,
             deps_install_res: None,
             client,
@@ -287,7 +320,9 @@ impl GuiApp {
             pairing_status: None,
             preview_bundle: None,
             pending_confirm: None,
+            pending_confirm_snapshot: None,
             sudo_prompt: None,
+            pending_sudo_target: None,
             logs: vec![
                 "[init] Pure CPU software GUI ready (iced + tiny-skia, no GPU/WebView)".into(),
             ],
@@ -313,13 +348,28 @@ impl GuiApp {
         self.busy = true;
         self.status_line = "Scanning system preflight...".into();
         let root = self.repo_root.clone();
+        let root_fallback = self.repo_root.clone();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || collect_preflight(root.as_deref()))
                     .await
-                    .unwrap_or_else(|_| collect_preflight(None))
+                    .unwrap_or_else(|_| collect_preflight(root_fallback.as_deref()))
             },
             GuiMsg::PreflightDone,
+        )
+    }
+
+    fn spawn_client_install_req(&mut self, req: ClientInstallRequest) -> Task<GuiMsg> {
+        let emit = ProgressEmitter::new(Some(self.events_tx.clone()));
+        self.busy = true;
+        self.status_line = if req.dry_run {
+            "Planning client install...".into()
+        } else {
+            "Installing SDS client...".into()
+        };
+        Task::perform(
+            async move { install_client(&req, &emit).await },
+            GuiMsg::ClientActionDone,
         )
     }
 
@@ -331,28 +381,19 @@ impl GuiApp {
                 return Task::none();
             }
         };
-        let emit = ProgressEmitter::new(Some(self.events_tx.clone()));
-        self.busy = true;
-        self.status_line = if dry_run {
-            "Planning client install...".into()
-        } else {
-            "Installing SDS client...".into()
-        };
-        Task::perform(
-            async move { install_client(&req, &emit).await },
-            GuiMsg::ClientActionDone,
-        )
+        self.spawn_client_install_req(req)
     }
 
     fn spawn_background_deps_check(&mut self) -> Task<GuiMsg> {
         let Ok(req) = self.deps.to_check_request() else {
             return Task::none();
         };
+        self.deps_check_epoch = self.deps_check_epoch.wrapping_add(1);
+        let epoch = self.deps_check_epoch;
         self.deps_checking = true;
-        Task::perform(
-            async move { check_dependencies(&req).await },
-            GuiMsg::BackgroundDepsCheckDone,
-        )
+        Task::perform(async move { check_dependencies(&req).await }, move |res| {
+            GuiMsg::BackgroundDepsCheckDone { epoch, res }
+        })
     }
 
     fn spawn_deps_check(&mut self) -> Task<GuiMsg> {
@@ -363,11 +404,27 @@ impl GuiApp {
                 return Task::none();
             }
         };
+        self.deps_check_epoch = self.deps_check_epoch.wrapping_add(1);
+        self.deps_checking = false;
         self.busy = true;
         self.status_line = "Checking dependencies...".into();
         Task::perform(
             async move { check_dependencies(&req).await },
             GuiMsg::DepsCheckDone,
+        )
+    }
+
+    fn spawn_deps_install_req(&mut self, req: DependencyInstallRequest) -> Task<GuiMsg> {
+        let emit = ProgressEmitter::new(Some(self.events_tx.clone()));
+        self.busy = true;
+        self.status_line = if req.dry_run {
+            "Planning dependency install...".into()
+        } else {
+            "Installing missing dependencies...".into()
+        };
+        Task::perform(
+            async move { install_missing_dependencies(&req, &emit).await },
+            GuiMsg::DepsInstallDone,
         )
     }
 
@@ -379,16 +436,20 @@ impl GuiApp {
                 return Task::none();
             }
         };
+        self.spawn_deps_install_req(req)
+    }
+
+    fn spawn_uninstall_req(&mut self, req: UninstallRequest) -> Task<GuiMsg> {
         let emit = ProgressEmitter::new(Some(self.events_tx.clone()));
         self.busy = true;
-        self.status_line = if dry_run {
-            "Planning dependency install...".into()
+        self.status_line = if req.dry_run {
+            "Planning uninstall...".into()
         } else {
-            "Installing missing dependencies...".into()
+            "Uninstalling SDS components...".into()
         };
         Task::perform(
-            async move { install_missing_dependencies(&req, &emit).await },
-            GuiMsg::DepsInstallDone,
+            async move { run_uninstall(&req, &emit).await },
+            GuiMsg::UninstallDone,
         )
     }
 
@@ -400,17 +461,7 @@ impl GuiApp {
                 return Task::none();
             }
         };
-        let emit = ProgressEmitter::new(Some(self.events_tx.clone()));
-        self.busy = true;
-        self.status_line = if dry_run {
-            "Planning uninstall...".into()
-        } else {
-            "Uninstalling SDS components...".into()
-        };
-        Task::perform(
-            async move { run_uninstall(&req, &emit).await },
-            GuiMsg::UninstallDone,
-        )
+        self.spawn_uninstall_req(req)
     }
 
     fn resolved_repo_root(&self) -> Option<String> {
@@ -423,6 +474,30 @@ impl GuiApp {
             })
     }
 
+    fn spawn_local_host_req(
+        &mut self,
+        req: LocalHostInstallRequest,
+        sudo_pw: Option<SudoSecret>,
+    ) -> Task<GuiMsg> {
+        let instance_name = req.config.instance_name.clone();
+        let profile = req.config.profile;
+        let emit = ProgressEmitter::new(Some(self.events_tx.clone()));
+        self.pending_sudo_target = Some(PendingSudoTarget::HostLocal {
+            instance_name,
+            profile,
+        });
+        self.busy = true;
+        self.status_line = if req.dry_run {
+            "Planning local host setup...".into()
+        } else {
+            "Applying local host setup...".into()
+        };
+        Task::perform(
+            async move { install_host_local_with_auth(&req, sudo_pw, &emit).await },
+            GuiMsg::HostActionDone,
+        )
+    }
+
     fn spawn_local_host(&mut self, dry_run: bool, sudo_pw: Option<SudoSecret>) -> Task<GuiMsg> {
         let root = self.resolved_repo_root();
         let req = match self.host.to_local_host_request(dry_run, root) {
@@ -432,15 +507,24 @@ impl GuiApp {
                 return Task::none();
             }
         };
+        self.spawn_local_host_req(req, sudo_pw)
+    }
+
+    fn spawn_ssh_deploy_req(
+        &mut self,
+        req: SshDeployRequest,
+        sudo_pw: Option<SudoSecret>,
+    ) -> Task<GuiMsg> {
         let emit = ProgressEmitter::new(Some(self.events_tx.clone()));
+        self.pending_sudo_target = Some(PendingSudoTarget::HostSsh(Box::new(req.clone())));
         self.busy = true;
-        self.status_line = if dry_run {
-            "Planning local host setup...".into()
+        self.status_line = if req.dry_run {
+            "Planning PQ SSH deploy...".into()
         } else {
-            "Applying local host setup...".into()
+            "Deploying host over PQ SSH...".into()
         };
         Task::perform(
-            async move { install_host_local_with_auth(&req, sudo_pw, &emit).await },
+            async move { deploy_host_ssh_with_auth(&req, sudo_pw, &emit).await },
             GuiMsg::HostActionDone,
         )
     }
@@ -453,40 +537,26 @@ impl GuiApp {
                 return Task::none();
             }
         };
-        let emit = ProgressEmitter::new(Some(self.events_tx.clone()));
-        self.busy = true;
-        self.status_line = if dry_run {
-            "Planning PQ SSH deploy...".into()
-        } else {
-            "Deploying host over PQ SSH...".into()
-        };
-        Task::perform(
-            async move { deploy_host_ssh_with_auth(&req, sudo_pw, &emit).await },
-            GuiMsg::HostActionDone,
-        )
+        self.spawn_ssh_deploy_req(req, sudo_pw)
     }
 
     fn spawn_staged_sudo_host(&mut self, sudo_pw: Option<SudoSecret>) -> Task<GuiMsg> {
         let emit = ProgressEmitter::new(Some(self.events_tx.clone()));
-        match self.host.deploy_mode {
-            HostDeployMode::Local => {
-                let instance = self.host.instance_name.trim().to_string();
-                let profile = self.host.profile;
+        match self.pending_sudo_target.clone() {
+            Some(PendingSudoTarget::HostLocal {
+                instance_name,
+                profile,
+            }) => {
                 self.busy = true;
                 self.status_line = "Applying staged local root setup...".into();
                 Task::perform(
-                    async move { apply_staged_elevated_local(&instance, profile, sudo_pw, &emit).await },
+                    async move {
+                        apply_staged_elevated_local(&instance_name, profile, sudo_pw, &emit).await
+                    },
                     GuiMsg::HostActionDone,
                 )
             }
-            HostDeployMode::Ssh => {
-                let req = match self.host.to_ssh_deploy_request(false) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        self.set_error("sudo-ssh", e);
-                        return Task::none();
-                    }
-                };
+            Some(PendingSudoTarget::HostSsh(req)) => {
                 self.busy = true;
                 self.status_line = "Applying staged remote sudo setup...".into();
                 Task::perform(
@@ -494,6 +564,35 @@ impl GuiApp {
                     GuiMsg::HostActionDone,
                 )
             }
+            _ => match self.host.deploy_mode {
+                HostDeployMode::Local => {
+                    let instance = self.host.instance_name.trim().to_string();
+                    let profile = self.host.profile;
+                    self.busy = true;
+                    self.status_line = "Applying staged local root setup...".into();
+                    Task::perform(
+                        async move {
+                            apply_staged_elevated_local(&instance, profile, sudo_pw, &emit).await
+                        },
+                        GuiMsg::HostActionDone,
+                    )
+                }
+                HostDeployMode::Ssh => {
+                    let req = match self.host.to_ssh_deploy_request(false) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            self.set_error("sudo-ssh", e);
+                            return Task::none();
+                        }
+                    };
+                    self.busy = true;
+                    self.status_line = "Applying staged remote sudo setup...".into();
+                    Task::perform(
+                        async move { apply_staged_elevated_ssh(&req, sudo_pw, &emit).await },
+                        GuiMsg::HostActionDone,
+                    )
+                }
+            },
         }
     }
 
@@ -526,8 +625,20 @@ impl GuiApp {
             }
 
             // Dependencies
-            GuiMsg::DepsCycleRole => self.deps.role = self.deps.role.cycle(),
-            GuiMsg::DepsSshChanged(v) => self.deps.ssh_target = v,
+            GuiMsg::DepsCycleRole => {
+                self.deps.role = self.deps.role.cycle();
+                self.deps_check_epoch = self.deps_check_epoch.wrapping_add(1);
+                self.deps_checking = false;
+                self.deps_report = None;
+                self.deps_install_res = None;
+            }
+            GuiMsg::DepsSshChanged(v) => {
+                self.deps.ssh_target = v;
+                self.deps_check_epoch = self.deps_check_epoch.wrapping_add(1);
+                self.deps_checking = false;
+                self.deps_report = None;
+                self.deps_install_res = None;
+            }
             GuiMsg::DepsPqSshChanged(v) => self.deps.require_pq_ssh = v,
             GuiMsg::DepsOptionalChanged(v) => self.deps.include_optional = v,
             GuiMsg::DepsSudoChanged(v) => self.deps.execute_sudo = v,
@@ -552,12 +663,14 @@ impl GuiApp {
                     Err(e) => self.set_error("deps", e),
                 }
             }
-            GuiMsg::BackgroundDepsCheckDone(res) => {
+            GuiMsg::BackgroundDepsCheckDone { epoch, res } => {
+                if epoch != self.deps_check_epoch {
+                    return Task::none();
+                }
                 self.deps_checking = false;
-                if let Ok(r) = res {
-                    if self.deps_report.is_none() {
-                        self.deps_report = Some(r);
-                    }
+                match res {
+                    Ok(r) => self.deps_report = Some(r),
+                    Err(e) => self.push_log(format!("[warn] [deps-bg] {e}")),
                 }
             }
             GuiMsg::DepsDryRun => {
@@ -570,10 +683,12 @@ impl GuiApp {
                 if self.busy {
                     return Task::none();
                 }
-                if let Err(e) = self.deps.to_install_request(false) {
-                    self.set_error("deps", e);
-                } else {
-                    self.pending_confirm = Some(PendingConfirmation::InstallDeps);
+                match self.deps.to_install_request(false) {
+                    Ok(req) => {
+                        self.pending_confirm = Some(PendingConfirmation::InstallDeps);
+                        self.pending_confirm_snapshot = Some(PendingConfirmSnapshot::Deps(req));
+                    }
+                    Err(e) => self.set_error("deps", e),
                 }
             }
             GuiMsg::DepsInstallDone(res) => {
@@ -614,10 +729,12 @@ impl GuiApp {
                 if self.busy {
                     return Task::none();
                 }
-                if let Err(e) = self.client.to_client_install_request(false) {
-                    self.set_error("client", e);
-                } else {
-                    self.pending_confirm = Some(PendingConfirmation::InstallClient);
+                match self.client.to_client_install_request(false) {
+                    Ok(req) => {
+                        self.pending_confirm = Some(PendingConfirmation::InstallClient);
+                        self.pending_confirm_snapshot = Some(PendingConfirmSnapshot::Client(req));
+                    }
+                    Err(e) => self.set_error("client", e),
                 }
             }
             GuiMsg::ClientActionDone(res) => {
@@ -694,19 +811,23 @@ impl GuiApp {
                     return Task::none();
                 }
                 match self.host.deploy_mode {
-                    HostDeployMode::Ssh => {
-                        if let Err(e) = self.host.to_ssh_deploy_request(false) {
-                            self.set_error("deploy-ssh", e);
-                        } else {
+                    HostDeployMode::Ssh => match self.host.to_ssh_deploy_request(false) {
+                        Ok(req) => {
                             self.pending_confirm = Some(PendingConfirmation::DeployHostSsh);
+                            self.pending_confirm_snapshot =
+                                Some(PendingConfirmSnapshot::HostSsh(req));
                         }
-                    }
+                        Err(e) => self.set_error("deploy-ssh", e),
+                    },
                     HostDeployMode::Local => {
                         let root = self.resolved_repo_root();
-                        if let Err(e) = self.host.to_local_host_request(false, root) {
-                            self.set_error("host", e);
-                        } else {
-                            self.pending_confirm = Some(PendingConfirmation::InstallHostLocal);
+                        match self.host.to_local_host_request(false, root) {
+                            Ok(req) => {
+                                self.pending_confirm = Some(PendingConfirmation::InstallHostLocal);
+                                self.pending_confirm_snapshot =
+                                    Some(PendingConfirmSnapshot::HostLocal(req));
+                            }
+                            Err(e) => self.set_error("host", e),
                         }
                     }
                 }
@@ -724,6 +845,7 @@ impl GuiApp {
                                 p.clear_secret();
                             }
                             self.sudo_prompt = None;
+                            self.pending_sudo_target = None;
                         } else if r.needs_sudo_prompt && !r.dry_run {
                             let existing_cmds = self
                                 .sudo_prompt
@@ -784,6 +906,7 @@ impl GuiApp {
                     prompt.clear_secret();
                 }
                 self.sudo_prompt = None;
+                self.pending_sudo_target = None;
             }
             GuiMsg::SudoSubmit => {
                 if self.busy {
@@ -806,9 +929,21 @@ impl GuiApp {
                     }
                     PendingSudoAction::OpenPairingFirewall
                     | PendingSudoAction::ClosePairingFirewall => {
-                        let ssh_target = self.probe_pair.ssh_target.clone();
-                        let require_pq = self.probe_pair.require_pq_ssh;
-                        let strict_host_key = self.probe_pair.strict_ssh_host_key;
+                        let (ssh_target, require_pq, strict_host_key) =
+                            if let Some(PendingSudoTarget::PairingFirewall {
+                                ref ssh_target,
+                                require_pq_ssh,
+                                strict_ssh_host_key,
+                            }) = self.pending_sudo_target
+                            {
+                                (ssh_target.clone(), require_pq_ssh, strict_ssh_host_key)
+                            } else {
+                                (
+                                    self.probe_pair.ssh_target.clone(),
+                                    self.probe_pair.require_pq_ssh,
+                                    self.probe_pair.strict_ssh_host_key,
+                                )
+                            };
                         let emit = ProgressEmitter::new(Some(self.events_tx.clone()));
                         let launcher_name = if action == PendingSudoAction::OpenPairingFirewall {
                             "ssh-pairing-open"
@@ -848,6 +983,7 @@ impl GuiApp {
                             prompt.clear_secret();
                         }
                         self.sudo_prompt = None;
+                        self.pending_sudo_target = None;
                         self.pairing_status = Some(if was_close {
                             "47989/tcp closed via sudo cleanly".into()
                         } else {
@@ -903,6 +1039,7 @@ impl GuiApp {
             GuiMsg::DeployMissingServer(host_ip) => {
                 self.host.deploy_mode = HostDeployMode::Ssh;
                 self.host.host_ip = host_ip;
+                self.host.require_pq_ssh = self.probe_pair.require_pq_ssh;
                 self.host.strict_ssh_host_key = self.probe_pair.strict_ssh_host_key;
                 if !self.probe_pair.ssh_target.trim().is_empty() {
                     self.host.ssh_target = self.probe_pair.ssh_target.clone();
@@ -956,6 +1093,11 @@ impl GuiApp {
                         self.pairing_status = Some(msg.clone());
                         self.status_line = "Pairing tunnel open".into();
                         if r.needs_sudo_prompt && !r.open_firewall_commands.is_empty() {
+                            self.pending_sudo_target = Some(PendingSudoTarget::PairingFirewall {
+                                ssh_target: self.probe_pair.ssh_target.clone(),
+                                require_pq_ssh: self.probe_pair.require_pq_ssh,
+                                strict_ssh_host_key: self.probe_pair.strict_ssh_host_key,
+                            });
                             self.sudo_prompt = Some(SudoPromptState {
                                 action: PendingSudoAction::OpenPairingFirewall,
                                 target_label: self.probe_pair.ssh_target.clone(),
@@ -1067,6 +1209,11 @@ impl GuiApp {
                         ));
                         self.status_line = "Pairing tunnel closed".into();
                         if r.needs_sudo_prompt && !r.close_firewall_commands.is_empty() {
+                            self.pending_sudo_target = Some(PendingSudoTarget::PairingFirewall {
+                                ssh_target: self.probe_pair.ssh_target.clone(),
+                                require_pq_ssh: self.probe_pair.require_pq_ssh,
+                                strict_ssh_host_key: self.probe_pair.strict_ssh_host_key,
+                            });
                             self.sudo_prompt = Some(SudoPromptState {
                                 action: PendingSudoAction::ClosePairingFirewall,
                                 target_label: self.probe_pair.ssh_target.clone(),
@@ -1111,14 +1258,17 @@ impl GuiApp {
                 if self.busy {
                     return Task::none();
                 }
-                if let Err(e) = self.uninstall.to_uninstall_request(false) {
-                    self.set_error("uninstall", e);
-                } else {
-                    self.pending_confirm = Some(if self.uninstall.purge_config {
-                        PendingConfirmation::UninstallPurge
-                    } else {
-                        PendingConfirmation::Uninstall
-                    });
+                match self.uninstall.to_uninstall_request(false) {
+                    Ok(req) => {
+                        self.pending_confirm = Some(if self.uninstall.purge_config {
+                            PendingConfirmation::UninstallPurge
+                        } else {
+                            PendingConfirmation::Uninstall
+                        });
+                        self.pending_confirm_snapshot =
+                            Some(PendingConfirmSnapshot::Uninstall(req));
+                    }
+                    Err(e) => self.set_error("uninstall", e),
                 }
             }
             GuiMsg::UninstallDone(res) => {
@@ -1134,23 +1284,48 @@ impl GuiApp {
 
             // Confirmations & logs
             GuiMsg::ConfirmProceed => {
-                let Some(kind) = self.pending_confirm.take() else {
-                    return Task::none();
-                };
                 if self.busy {
                     return Task::none();
                 }
-                return match kind {
-                    PendingConfirmation::InstallDeps => self.spawn_deps_install(false),
-                    PendingConfirmation::InstallClient => self.spawn_client_install(false),
-                    PendingConfirmation::InstallHostLocal => self.spawn_local_host(false, None),
-                    PendingConfirmation::DeployHostSsh => self.spawn_ssh_deploy(false, None),
-                    PendingConfirmation::Uninstall | PendingConfirmation::UninstallPurge => {
+                let Some(kind) = self.pending_confirm.take() else {
+                    return Task::none();
+                };
+                let snap = self.pending_confirm_snapshot.take();
+                return match (kind, snap) {
+                    (PendingConfirmation::InstallDeps, Some(PendingConfirmSnapshot::Deps(req))) => {
+                        self.spawn_deps_install_req(req)
+                    }
+                    (PendingConfirmation::InstallDeps, _) => self.spawn_deps_install(false),
+                    (
+                        PendingConfirmation::InstallClient,
+                        Some(PendingConfirmSnapshot::Client(req)),
+                    ) => self.spawn_client_install_req(req),
+                    (PendingConfirmation::InstallClient, _) => self.spawn_client_install(false),
+                    (
+                        PendingConfirmation::InstallHostLocal,
+                        Some(PendingConfirmSnapshot::HostLocal(req)),
+                    ) => self.spawn_local_host_req(req, None),
+                    (PendingConfirmation::InstallHostLocal, _) => {
+                        self.spawn_local_host(false, None)
+                    }
+                    (
+                        PendingConfirmation::DeployHostSsh,
+                        Some(PendingConfirmSnapshot::HostSsh(req)),
+                    ) => self.spawn_ssh_deploy_req(req, None),
+                    (PendingConfirmation::DeployHostSsh, _) => self.spawn_ssh_deploy(false, None),
+                    (
+                        PendingConfirmation::Uninstall | PendingConfirmation::UninstallPurge,
+                        Some(PendingConfirmSnapshot::Uninstall(req)),
+                    ) => self.spawn_uninstall_req(req),
+                    (PendingConfirmation::Uninstall | PendingConfirmation::UninstallPurge, _) => {
                         self.spawn_uninstall(false)
                     }
                 };
             }
-            GuiMsg::ConfirmCancel => self.pending_confirm = None,
+            GuiMsg::ConfirmCancel => {
+                self.pending_confirm = None;
+                self.pending_confirm_snapshot = None;
+            }
             GuiMsg::ClearLogs => self.logs.clear(),
             GuiMsg::Progress(ev) => {
                 self.status_line = format!("[{}] {}", ev.step, ev.message);
@@ -2577,5 +2752,43 @@ mod tests {
         assert_eq!(app.tab, UiTab::Uninstall);
         let _ = app.update(GuiMsg::UninstallStrictSshHostKeyChanged(true));
         assert!(app.uninstall.strict_ssh_host_key);
+
+        // Background deps check rejects stale epoch and DeployMissingServer copies require_pq_ssh
+        let _ = app.update(GuiMsg::PreflightDone(collect_preflight(None)));
+        assert!(!app.busy);
+        assert!(app.deps_checking);
+        let first_epoch = app.deps_check_epoch;
+        let _ = app.update(GuiMsg::DepsCycleRole);
+        assert!(app.deps_check_epoch > first_epoch);
+        assert!(!app.deps_checking);
+        let stale_rep = crate::deps::build_report_from_checks(
+            "linux",
+            "x86_64",
+            crate::deps::PackageManagerKind::Apt,
+            crate::deps::DependencyRole::All,
+            "local",
+            |_| (true, None),
+        );
+        let _ = app.update(GuiMsg::BackgroundDepsCheckDone {
+            epoch: first_epoch,
+            res: Ok(stale_rep),
+        });
+        assert!(app.deps_report.is_none());
+
+        let _ = app.update(GuiMsg::ProbePqSshChanged(false));
+        let _ = app.update(GuiMsg::DeployMissingServer("192.168.10.55".into()));
+        assert!(!app.host.require_pq_ssh);
+
+        // ConfirmProceed preserves pending_confirm while busy and snapshots form inputs
+        app.uninstall.instance_name = "sds-host".into();
+        let _ = app.update(GuiMsg::UninstallRequestRun);
+        assert_eq!(app.pending_confirm, Some(PendingConfirmation::Uninstall));
+        app.uninstall.purge_config = true;
+        app.busy = true;
+        let _ = app.update(GuiMsg::ConfirmProceed);
+        assert_eq!(app.pending_confirm, Some(PendingConfirmation::Uninstall));
+        app.busy = false;
+        let _ = app.update(GuiMsg::ConfirmCancel);
+        assert!(app.pending_confirm.is_none());
     }
 }

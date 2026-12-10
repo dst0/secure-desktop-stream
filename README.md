@@ -9,8 +9,8 @@ Post-quantum hardened remote desktop streaming umbrella monorepo combining a sec
 |      Controller (Client)          | <==============================================> +-----------------------------------+
 |  Moonlight Secure Desktop (Qt6)   |  Control, Capabilities, Clipboard, File Xfer     |     Managed Host (Server)         |
 |  - Strict TLS cert pinning        |                                                  |     Hardened Sunshine             |
-|  - Keychain / OS secret storage   |  48010/tcp (rtspenc://) + 47998-48002/udp        |     - Linux Virtual X11           |
-|  - Hardware Metal / YCoCg-R 4:4:4 | <==============================================> |     - Linux Physical X11          |
+|  - Keychain / OS secret storage   |  48010/tcp (rtspenc://) + 47998-48002/udp        |     - Linux Virtual Wayland       |
+|  - Hardware Metal / YCoCg-R 4:4:4 | <==============================================> |     - Linux Virtual/Physical X11  |
 |  - Mic passthrough (48002/udp)    |  AES-128-GCM Video, Audio, Input, Mic            |     - Windows Host                |
 +-----------------------------------+                                                  +-----------------------------------+
                   |                                                                                      ^

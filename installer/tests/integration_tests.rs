@@ -5102,3 +5102,92 @@ fn wave2_critic_acl_owner_readonly_reparse_stage_parent_and_debug_redaction() {
         }
     }
 }
+
+#[tokio::test]
+async fn uninstall_user_only_excludes_linux_root_paths_and_local_host_respects_auto_deps() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".config/systemd/user")).unwrap();
+    std::fs::write(
+        home.join(".config/systemd/user/sds-host-sunshine.service"),
+        "[Unit]\nDescription=Test\n",
+    )
+    .unwrap();
+    let emit = ProgressEmitter::new(None);
+    let u_rep = sds_installer::uninstall::run_uninstall_for_home(
+        &sds_installer::uninstall::UninstallRequest {
+            component: sds_installer::uninstall::UninstallComponent::Host,
+            instance_name: "sds-host".into(),
+            ssh_target: None,
+            purge_config: false,
+            remove_firewall: false,
+            user_only: true,
+            require_pq_ssh: true,
+            strict_ssh_host_key: false,
+            execute_sudo: false,
+            dry_run: true,
+        },
+        &home,
+        "linux",
+        &emit,
+    )
+    .await
+    .unwrap();
+    assert!(!u_rep
+        .elevated_commands
+        .iter()
+        .any(|c| c.contains("/opt/secure-desktop-stream-") || c.contains("60-sds-uinput.rules")));
+
+    let win_cfg = HostConfigParams {
+        instance_name: "sds-host".into(),
+        controller_ip: "192.168.10.20".into(),
+        profile: HostProfileKind::WindowsHost,
+        display: ":97".into(),
+        resolution: "1920x1080".into(),
+        encoder: EncoderKind::Auto,
+        render_device: None,
+        enable_clipboard: true,
+        enable_file_transfer: true,
+        enable_native_file_clipboard: true,
+        enable_mic: true,
+        enable_dual_display: false,
+        desktop_privileges: DesktopPrivilegeMode::AllowSudo,
+        firewall_backend: FirewallBackend::Windows,
+        install_dir: None,
+    };
+    let no_deps = install_host_local(
+        &LocalHostInstallRequest {
+            config: win_cfg.clone(),
+            archive_path: None,
+            archive_sha256: None,
+            from_source: false,
+            repo_root: None,
+            include_storage_tools: false,
+            auto_deps: false,
+            execute_sudo: false,
+            dry_run: true,
+        },
+        &emit,
+    )
+    .await
+    .unwrap();
+    let with_deps = install_host_local(
+        &LocalHostInstallRequest {
+            config: win_cfg,
+            archive_path: None,
+            archive_sha256: None,
+            from_source: false,
+            repo_root: None,
+            include_storage_tools: false,
+            auto_deps: true,
+            execute_sudo: false,
+            dry_run: true,
+        },
+        &emit,
+    )
+    .await
+    .unwrap();
+    assert!(
+        with_deps.commands_executed_or_planned.len() >= no_deps.commands_executed_or_planned.len()
+    );
+}

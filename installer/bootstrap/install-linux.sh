@@ -234,17 +234,22 @@ ln -s "$target/sds-installer" "$stage/launcher"
 mv -f "$stage/launcher" "$launcher"
 mv -f "$stage/sds-installer.desktop" "$desktop"
 installed=1
+[ -z "$backup" ] || rm -rf "$backup"
 
 printf 'Installed: %s\nLauncher: %s\n' "$target" "$launcher"
 
 if [ "$no_gui" = 0 ]; then
   if [ -n "${SSH_CONNECTION:-}" ] || { [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; }; then
     if [ -t 0 ] && [ -t 1 ]; then
+      cleanup
+      trap - EXIT HUP INT TERM
       exec "$target/sds-installer" tui
     else
       printf '%s\n' "Headless/non-interactive session detected. Run: $target/sds-installer tui"
     fi
   else
+    cleanup
+    trap - EXIT HUP INT TERM
     exec "$target/sds-installer" gui
   fi
 fi

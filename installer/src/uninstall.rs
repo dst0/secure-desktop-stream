@@ -615,8 +615,11 @@ pub async fn run_uninstall_for_home(
                         .join(format!("{inst}-sunshine.service.d")),
                 );
                 candidate_paths.insert(home.join(".local/share/sds-installer-stage").join(inst));
-                candidate_paths.insert(PathBuf::from(format!("/opt/secure-desktop-stream-{inst}")));
-                candidate_paths.insert(PathBuf::from("/etc/udev/rules.d/60-sds-uinput.rules"));
+                if !effective_user_only {
+                    candidate_paths
+                        .insert(PathBuf::from(format!("/opt/secure-desktop-stream-{inst}")));
+                    candidate_paths.insert(PathBuf::from("/etc/udev/rules.d/60-sds-uinput.rules"));
+                }
                 if req.purge_config {
                     candidate_paths.insert(home.join(".config").join(format!("{inst}-sunshine")));
                     candidate_paths.insert(home.join(".config").join(format!("{inst}-desktop")));
@@ -698,7 +701,27 @@ pub async fn run_uninstall_for_home(
             }
             "windows" => {
                 if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-                    candidate_paths.insert(local.join("Programs/SecureDesktopStream/Installer"));
+                    let installer_dir = local.join("Programs/SecureDesktopStream/Installer");
+                    let running_self_inside = env::current_exe()
+                        .ok()
+                        .map(|exe| {
+                            let c_exe = exe.canonicalize().unwrap_or(exe);
+                            let c_dir = installer_dir
+                                .canonicalize()
+                                .unwrap_or_else(|_| installer_dir.clone());
+                            c_exe.starts_with(&c_dir)
+                        })
+                        .unwrap_or(false);
+                    if running_self_inside && !req.dry_run {
+                        emit.emit(
+                            "uninstall",
+                            "warn",
+                            "Skipping in-process deletion of running Installer directory; use uninstall.ps1 -Component installer after exit",
+                        );
+                        candidate_paths.insert(installer_dir); // handled as protected below
+                    } else {
+                        candidate_paths.insert(installer_dir);
+                    }
                     if req.purge_config {
                         candidate_paths.insert(local.join("SecureDesktopStream"));
                     }
@@ -719,6 +742,22 @@ pub async fn run_uninstall_for_home(
     let mut skipped = Vec::new();
 
     for p in candidate_paths {
+        if os == "windows"
+            && !req.dry_run
+            && env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .is_some_and(|local| p == local.join("Programs/SecureDesktopStream/Installer"))
+            && env::current_exe().ok().is_some_and(|exe| {
+                exe.canonicalize()
+                    .unwrap_or(exe)
+                    .starts_with(p.canonicalize().unwrap_or_else(|_| p.clone()))
+            })
+        {
+            if path_exists_or_symlink(&p) {
+                skipped.push(p.display().to_string());
+            }
+            continue;
+        }
         if !is_safe_sds_removal_path(&p, &home, req.purge_config) {
             if path_exists_or_symlink(&p) {
                 skipped.push(p.display().to_string());
@@ -1080,12 +1119,7 @@ async fn run_remote_linux_uninstall(
         ));
     }
 
-    let mut elevated = vec![format!(
-        "sudo rm -rf -- '/opt/secure-desktop-stream-{instance}'"
-    )];
-    if req.remove_firewall {
-        elevated.push("sudo sh -c 'if command -v nft >/dev/null 2>&1; then nft delete table inet sds_filter 2>/dev/null || true; fi; if command -v ufw >/dev/null 2>&1; then for n in $(ufw status numbered | awk \"/sds-(https|rtsp|av|mic|pairing|block-webui)/ && match(\\$0, /^\\[[[:space:]]*[0-9]+\\]/) { s=substr(\\$0, RSTART, RLENGTH); gsub(/[^0-9]/, \\\"\\\", s); print s }\" | sort -rn); do yes | ufw delete \"$n\"; done; fi; if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --list-rich-rules | while IFS= read -r r; do case \"$r\" in *port=\"47984\"*|*port=\"48010\"*|*port=\"47998-48000\"*|*port=\"48002\"*|*port=\"47989\"*|*port=\"47990\"*) firewall-cmd --permanent --remove-rich-rule=\"$r\" || true ;; esac; done && firewall-cmd --reload; fi'".into());
-    }
+    let elevated = build_remote_linux_uninstall_elevated_cmds(instance, req.remove_firewall);
 
     if req.dry_run {
         emit.finish(
@@ -1109,29 +1143,48 @@ async fn run_remote_linux_uninstall(
     let mut args = crate::installer_ops::ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
     args.push("--".into());
     args.push(ssh_target.to_string());
-    let mut full = user_cmds.join(" && ");
-    if req.execute_sudo {
-        let sudo_part = elevated
-            .iter()
-            .map(|c| c.replacen("sudo ", "sudo -n ", 1))
-            .collect::<Vec<_>>()
-            .join(" && ");
-        full = format!("{full} && ({sudo_part})");
-    }
-    args.push(full);
+    args.push(user_cmds.join(" && "));
 
     let mut cmd = Command::new("ssh");
     cmd.args(&args).stdin(Stdio::null());
     crate::platform::configure_tokio_cmd_env(&mut cmd);
-    let out = cmd
-        .output()
+    let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
         .await
+        .map_err(|_| format!("Remote uninstall on {ssh_target} timed out after 60s"))?
         .map_err(|e| format!("ssh uninstall failed: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "Remote uninstall on {ssh_target} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
+    }
+
+    let mut sudo_clean = false;
+    if req.execute_sudo {
+        let mut s_args =
+            crate::installer_ops::ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
+        s_args.push("--".into());
+        s_args.push(ssh_target.to_string());
+        let sudo_part = elevated
+            .iter()
+            .map(|c| c.replacen("sudo ", "sudo -n ", 1))
+            .collect::<Vec<_>>()
+            .join(" && ");
+        s_args.push(sudo_part);
+        let mut s_cmd = Command::new("ssh");
+        s_cmd.args(&s_args).stdin(Stdio::null());
+        crate::platform::configure_tokio_cmd_env(&mut s_cmd);
+        let s_out = tokio::time::timeout(Duration::from_secs(60), s_cmd.output())
+            .await
+            .map_err(|_| format!("Remote elevated uninstall on {ssh_target} timed out after 60s"))?
+            .map_err(|e| format!("ssh elevated uninstall failed: {e}"))?;
+        if !s_out.status.success() {
+            return Err(format!(
+                "User-level units cleaned on {ssh_target}, but sudo -n root cleanup failed: {}",
+                String::from_utf8_lossy(&s_out.stderr).trim()
+            ));
+        }
+        sudo_clean = true;
     }
 
     emit.finish(
@@ -1142,7 +1195,7 @@ async fn run_remote_linux_uninstall(
     Ok(UninstallResult {
         ok: true,
         dry_run: false,
-        verified_clean: req.execute_sudo,
+        verified_clean: sudo_clean,
         removed_paths: vec![format!("{ssh_target}:user-units/{instance}")],
         skipped_or_protected_paths: Vec::new(),
         remaining_artifacts: Vec::new(),
@@ -1150,6 +1203,31 @@ async fn run_remote_linux_uninstall(
         elevated_commands: elevated,
         summary: format!("Remote host '{instance}' uninstalled on {ssh_target}"),
     })
+}
+
+/// Builds elevated remote Linux uninstall commands with valid single-quoted POSIX `sh -c` escaping.
+pub fn build_remote_linux_uninstall_elevated_cmds(
+    instance: &str,
+    remove_firewall: bool,
+) -> Vec<String> {
+    let mut elevated = vec![
+        format!("sudo rm -rf -- '/opt/secure-desktop-stream-{instance}'"),
+        "sudo rm -f -- '/etc/udev/rules.d/60-sds-uinput.rules'".to_string(),
+    ];
+    if remove_firewall {
+        let fw_inner = concat!(
+            "if command -v nft >/dev/null 2>&1; then nft delete table inet sds_filter 2>/dev/null || true; fi; ",
+            "if command -v ufw >/dev/null 2>&1; then ",
+            "for n in $(ufw status numbered | awk '/sds-(https|rtsp|av|mic|pairing|block-webui)/ && match($0, /^\\[[[:space:]]*[0-9]+\\]/) { s=substr($0, RSTART, RLENGTH); gsub(/[^0-9]/, \"\", s); print s }' | sort -rn); ",
+            "do yes | ufw delete \"$n\"; done; fi; ",
+            "if command -v firewall-cmd >/dev/null 2>&1; then ",
+            "firewall-cmd --permanent --list-rich-rules | while IFS= read -r r; do ",
+            "case \"$r\" in *'port=\"47984\"'*|*'port=\"48010\"'*|*'port=\"47998-48000\"'*|*'port=\"48002\"'*|*'port=\"47989\"'*|*'port=\"47990\"'*) ",
+            "firewall-cmd --permanent --remove-rich-rule=\"$r\" || true ;; esac; done && firewall-cmd --reload; fi",
+        );
+        elevated.push(format!("sudo sh -c {}", shell_single_quote(fw_inner)));
+    }
+    elevated
 }
 
 #[cfg(test)]
@@ -1229,5 +1307,82 @@ mod tests {
         assert_eq!(loaded.version, 1);
         assert_eq!(loaded.client_paths.len(), 1);
         assert_eq!(loaded.client_config_paths.len(), 1);
+    }
+
+    #[test]
+    fn remote_linux_uninstall_script_executes_ufw_awk_and_firewalld_cleanly() {
+        let cmds = build_remote_linux_uninstall_elevated_cmds("sds-host", true);
+        assert!(cmds
+            .iter()
+            .any(|c| c.contains("/etc/udev/rules.d/60-sds-uinput.rules")));
+        let fw_cmd = cmds.last().unwrap().trim_start_matches("sudo ");
+        let syn = std::process::Command::new("/bin/sh")
+            .args(["-n", "-c", fw_cmd])
+            .output()
+            .unwrap();
+        assert!(
+            syn.status.success(),
+            "sh -n failed: {}",
+            String::from_utf8_lossy(&syn.stderr)
+        );
+
+        let tmp = tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let log = tmp.path().join("calls.log");
+        let nft_shim = bin.join("nft");
+        let ufw_shim = bin.join("ufw");
+        let fwd_shim = bin.join("firewall-cmd");
+        fs::write(
+            &nft_shim,
+            format!("#!/bin/sh\necho \"nft $*\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        fs::write(
+            &ufw_shim,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"status\" ]; then\nprintf '[ 2] 47984/tcp ALLOW IN 192.168.10.0/24 # sds-https\\n[10] 48010/tcp ALLOW IN 192.168.10.0/24 # sds-rtsp\\n'\nelse\necho \"ufw $*\" >> '{}'\nfi\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &fwd_shim,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" = \"--list-rich-rules\" ]; then\nprintf 'rule family=\"ipv4\" port port=\"47984\" protocol=\"tcp\" accept\\n'\nelse\necho \"fwd $*\" >> '{}'\nfi\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&nft_shim, &ufw_shim, &fwd_shim] {
+                fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let path_env = format!("{}:/usr/bin:/bin", bin.display());
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", fw_cmd])
+            .env("PATH", &path_env)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "fw_cmd execution failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(
+            calls.contains("nft delete table inet sds_filter"),
+            "calls:\n{calls}"
+        );
+        assert!(calls.contains("ufw delete 10"), "calls:\n{calls}");
+        assert!(calls.contains("ufw delete 2"), "calls:\n{calls}");
+        assert!(
+            calls.contains("--remove-rich-rule=rule family=\"ipv4\""),
+            "calls:\n{calls}"
+        );
+        assert!(calls.contains("fwd --reload"), "calls:\n{calls}");
     }
 }

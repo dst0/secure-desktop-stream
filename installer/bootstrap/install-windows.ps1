@@ -244,7 +244,8 @@ try {
             } catch {
                 throw "Failed to fetch release manifest ($manifestUri). If prebuilt releases are not published yet, clone the repo and pass -FromSource -AllowUnsigned. Underlying error: $($_.Exception.Message)"
             }
-            $build = $manifest.builds.$procArch
+            $buildProp = $manifest.builds.PSObject.Properties[$procArch]
+            $build = if ($null -ne $buildProp) { $buildProp.Value } else { $null }
             if (-not $build) { throw "No Windows build for $procArch in manifest." }
             if ($build.file -notmatch '^sds-installer-[A-Za-z0-9._-]+-windows-(x64|arm64)\.zip$') { throw 'Invalid release filename.' }
             $expectedHash = ([string]$build.sha256).ToLowerInvariant()
@@ -319,6 +320,17 @@ try {
         }
     }
 
+function Remove-SafeJunctionOrDir([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return }
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        [System.IO.Directory]::Delete($Path, $false)
+    } else {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
     $nextPath = Join-Path $installRootFull ('.current-' + [Guid]::NewGuid().ToString('N'))
     $oldPath = Join-Path $installRootFull ('.current-old-' + [Guid]::NewGuid().ToString('N'))
     $hadCurrent = Test-Path -LiteralPath $currentPath
@@ -337,10 +349,10 @@ try {
         if ($hadCurrent -and -not (Test-Path -LiteralPath $currentPath) -and (Test-Path -LiteralPath $oldPath)) {
             [IO.Directory]::Move($oldPath, $currentPath)
         }
-        if (Test-Path -LiteralPath $nextPath) { Remove-Item -LiteralPath $nextPath -Force -ErrorAction SilentlyContinue }
+        Remove-SafeJunctionOrDir $nextPath
         throw
     }
-    if (Test-Path -LiteralPath $oldPath) { Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue }
+    Remove-SafeJunctionOrDir $oldPath
 
     $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
     New-Item -ItemType Directory -Path $startMenu -Force | Out-Null

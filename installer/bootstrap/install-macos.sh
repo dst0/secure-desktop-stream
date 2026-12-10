@@ -346,11 +346,15 @@ if [ -n "$backup" ]; then printf 'Previous bundle preserved: %s\n' "$backup"; fi
 if [ "$no_gui" = 0 ]; then
   if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; then
     if [ -t 0 ] && [ -t 1 ]; then
+      cleanup
+      trap - EXIT
       exec "$target/Contents/MacOS/sds-installer" tui
     else
       printf 'SSH/non-interactive session detected. Run: %s tui\n' "$target/Contents/MacOS/sds-installer"
     fi
   else
+    cleanup
+    trap - EXIT
     exec "$target/Contents/MacOS/sds-installer" gui
   fi
 fi

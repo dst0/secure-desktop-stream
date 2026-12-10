@@ -184,6 +184,7 @@ const ALL_SPECS: &[DepSpec] = &[
         os_mask: "all",
         roles: &[
             DependencyRole::Client,
+            DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
             DependencyRole::All,
@@ -266,6 +267,7 @@ const ALL_SPECS: &[DepSpec] = &[
         os_mask: "unix",
         roles: &[
             DependencyRole::Client,
+            DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
             DependencyRole::InstallerBuild,
@@ -288,6 +290,7 @@ const ALL_SPECS: &[DepSpec] = &[
         os_mask: "linux",
         roles: &[
             DependencyRole::Client,
+            DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
             DependencyRole::All,
@@ -624,7 +627,7 @@ const ALL_SPECS: &[DepSpec] = &[
             DependencyRole::All,
         ],
         brew_pkg: None,
-        apt_pkg: Some("dbus-x11"),
+        apt_pkg: Some("dbus-daemon"),
         dnf_pkg: Some("dbus-daemon"),
         pacman_pkg: Some("dbus"),
         zypper_pkg: Some("dbus-1-x11"),
@@ -932,7 +935,7 @@ const ALL_SPECS: &[DepSpec] = &[
         name: "CMake",
         category: "build",
         required: true,
-        os_mask: "windows",
+        os_mask: "all",
         roles: &[
             DependencyRole::InstallerBuild,
             DependencyRole::HostBuild,
@@ -1426,7 +1429,7 @@ pub async fn check_dependencies(
     ))
 }
 
-fn build_report_from_checks<F>(
+pub(crate) fn build_report_from_checks<F>(
     os: &str,
     arch: &str,
     pm: PackageManagerKind,
@@ -1507,13 +1510,9 @@ fn ssh_args(require_pq: bool, strict_host_key: bool) -> Vec<String> {
     crate::installer_ops::ssh_base_args(require_pq, strict_host_key)
 }
 
-async fn check_remote_linux_deps(
-    role: DependencyRole,
-    ssh_target: &str,
-    require_pq_ssh: bool,
-    strict_host_key: bool,
-) -> Result<DependencyCheckReport, String> {
-    let probe_script = r#"
+/// Builds the POSIX `sh -c` probe script executed over SSH so unmatched globs do not abort zsh.
+pub fn build_remote_linux_deps_probe_script() -> String {
+    let inner = r#"
 echo "ARCH=$(uname -m)"
 if command -v apt-get >/dev/null 2>&1; then echo "PM=apt"
 elif command -v dnf >/dev/null 2>&1; then echo "PM=dnf"
@@ -1560,6 +1559,16 @@ has docker docker
 (pkg-config --exists xkbcommon >/dev/null 2>&1) && echo "OK:linux_xkb_dev" || echo "MISS:linux_xkb_dev"
 (pkg-config --exists fontconfig >/dev/null 2>&1) && echo "OK:linux_fontconfig_dev" || echo "MISS:linux_fontconfig_dev"
 "#;
+    format!("sh -c {}", shell_single_quote(inner))
+}
+
+async fn check_remote_linux_deps(
+    role: DependencyRole,
+    ssh_target: &str,
+    require_pq_ssh: bool,
+    strict_host_key: bool,
+) -> Result<DependencyCheckReport, String> {
+    let probe_script = build_remote_linux_deps_probe_script();
     let mut args = ssh_args(require_pq_ssh, strict_host_key);
     args.push("--".into());
     args.push(ssh_target.to_string());
@@ -2051,5 +2060,45 @@ mod tests {
         .unwrap();
         assert!(cmd
             .contains("sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y 'curl' 'xauth'"));
+    }
+
+    #[test]
+    fn remote_linux_deps_probe_executes_under_sh_bash_and_zsh() {
+        let script = build_remote_linux_deps_probe_script();
+        for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let out = std::process::Command::new(shell)
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{shell} probe failed ({:?}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("ARCH="));
+            assert!(stdout.contains(":qt6_wayland"));
+        }
+
+        let wl_rep = build_report_from_checks(
+            "linux",
+            "x86_64",
+            PackageManagerKind::Apt,
+            DependencyRole::HostVirtualWayland,
+            "local",
+            |_| (false, None),
+        );
+        assert!(wl_rep
+            .items
+            .iter()
+            .any(|i| i.id == "ssh" && i.id != "missing"));
+        assert!(wl_rep
+            .items
+            .iter()
+            .any(|i| i.id == "dbus_session" && i.package_name.as_deref() == Some("dbus-daemon")));
     }
 }

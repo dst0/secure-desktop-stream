@@ -181,6 +181,8 @@ pub struct TuiApp {
     pub tab: UiTab,
     pub preflight: PreflightReport,
     pub deps: DepsFormState,
+    pub deps_checking: bool,
+    pub deps_check_epoch: u64,
     pub deps_report: Option<DependencyCheckReport>,
     pub deps_install_res: Option<DependencyInstallResult>,
     pub client: ClientFormState,
@@ -234,6 +236,8 @@ impl TuiApp {
             tab: UiTab::Overview,
             preflight,
             deps: DepsFormState::default(),
+            deps_checking: false,
+            deps_check_epoch: 0,
             deps_report: None,
             deps_install_res: None,
             client,
@@ -897,7 +901,13 @@ impl TuiApp {
 
     fn toggle_row(&mut self, id: RowId) {
         match id {
-            RowId::OverviewDepsRole => self.deps.role = self.deps.role.cycle(),
+            RowId::OverviewDepsRole => {
+                self.deps.role = self.deps.role.cycle();
+                self.deps_check_epoch = self.deps_check_epoch.wrapping_add(1);
+                self.deps_checking = false;
+                self.deps_report = None;
+                self.deps_install_res = None;
+            }
             RowId::OverviewDepsPqSsh => self.deps.require_pq_ssh = !self.deps.require_pq_ssh,
             RowId::OverviewDepsOptional => self.deps.include_optional = !self.deps.include_optional,
             RowId::OverviewDepsSudo => self.deps.execute_sudo = !self.deps.execute_sudo,
@@ -1050,6 +1060,10 @@ impl Drop for TerminalGuard {
 
 enum WorkerMsg {
     Preflight(Box<PreflightReport>),
+    BackgroundDepsCheck {
+        epoch: u64,
+        res: Result<DependencyCheckReport, String>,
+    },
     DepsCheck(Result<DependencyCheckReport, String>),
     DepsInstall(Result<DependencyInstallResult, String>),
     Action(Result<ActionResult, String>),
@@ -1099,7 +1113,7 @@ pub fn run_tui(repo_root: Option<PathBuf>) -> Result<(), String> {
         repo_root,
     };
 
-    dispatch_deps_check(&mut app, &ctx);
+    dispatch_background_deps_check(&mut app, &ctx);
 
     while !app.should_quit {
         drain_worker_messages(&mut app, &mut ctx);
@@ -1137,13 +1151,32 @@ fn drain_worker_messages(app: &mut TuiApp, ctx: &mut WorkerCtx) {
         }
     }
     while let Ok(msg) = ctx.rx.try_recv() {
+        if let WorkerMsg::BackgroundDepsCheck { epoch, res } = msg {
+            if epoch == app.deps_check_epoch {
+                app.deps_checking = false;
+                match res {
+                    Ok(rep) => app.deps_report = Some(rep),
+                    Err(e) => app.push_log(format!("[warn] [deps-bg] {e}")),
+                }
+            }
+            continue;
+        }
         app.busy = false;
         match msg {
             WorkerMsg::Preflight(rep) => {
+                if app.client.repo_root.trim().is_empty() {
+                    if let Some(ref checkout) = rep.repo_checkout {
+                        app.client.repo_root = checkout.root.clone();
+                    }
+                }
+                if rep.os != "macos" {
+                    app.client.local_signing_identity.clear();
+                }
                 app.preflight = *rep;
                 app.status_line = "Preflight refreshed".into();
                 app.push_log("[preflight] Host diagnostics updated".into());
             }
+            WorkerMsg::BackgroundDepsCheck { .. } => unreachable!(),
             WorkerMsg::DepsCheck(Ok(rep)) => {
                 app.status_line = format!(
                     "Deps ({}): satisfied={}, missing={}",
@@ -1490,18 +1523,36 @@ fn handle_key_state(app: &mut TuiApp, key: KeyEvent) -> KeyDispatch {
                 KeyCode::Char('u') | KeyCode::Char('U')
                     if key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
+                    let reset_deps = matches!(row.id, RowId::OverviewDepsSsh);
                     if let Some(buf) = app.text_field_mut(row.id) {
                         crate::elevation::zeroize_string(buf);
                     }
+                    if reset_deps {
+                        app.deps_check_epoch = app.deps_check_epoch.wrapping_add(1);
+                        app.deps_checking = false;
+                        app.deps_report = None;
+                    }
                 }
                 KeyCode::Backspace => {
+                    let reset_deps = matches!(row.id, RowId::OverviewDepsSsh);
                     if let Some(buf) = app.text_field_mut(row.id) {
                         buf.pop();
                     }
+                    if reset_deps {
+                        app.deps_check_epoch = app.deps_check_epoch.wrapping_add(1);
+                        app.deps_checking = false;
+                        app.deps_report = None;
+                    }
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let reset_deps = matches!(row.id, RowId::OverviewDepsSsh);
                     if let Some(buf) = app.text_field_mut(row.id) {
                         buf.push(c);
+                    }
+                    if reset_deps {
+                        app.deps_check_epoch = app.deps_check_epoch.wrapping_add(1);
+                        app.deps_checking = false;
+                        app.deps_report = None;
                     }
                 }
                 _ => {}
@@ -1622,6 +1673,9 @@ fn run_tui_action(app: &mut TuiApp, ctx: &WorkerCtx, action: TuiAction) {
         TuiAction::DepsCheck => dispatch_deps_check(app, ctx),
         TuiAction::DepsDryRun => dispatch_deps_install(app, ctx, true),
         TuiAction::DepsInstall => {
+            if app.busy {
+                return;
+            }
             if let Err(e) = app.deps.to_install_request(false) {
                 app.status_line = e.clone();
                 app.push_log(format!("[validation] {e}"));
@@ -1631,6 +1685,9 @@ fn run_tui_action(app: &mut TuiApp, ctx: &WorkerCtx, action: TuiAction) {
         }
         TuiAction::ClientDryRun => dispatch_client_install(app, ctx, true),
         TuiAction::ClientInstall => {
+            if app.busy {
+                return;
+            }
             if let Err(e) = app.client.to_client_install_request(false) {
                 app.status_line = e.clone();
                 app.push_log(format!("[validation] {e}"));
@@ -1661,25 +1718,30 @@ fn run_tui_action(app: &mut TuiApp, ctx: &WorkerCtx, action: TuiAction) {
             HostDeployMode::Local => dispatch_host_local(app, ctx, true),
             HostDeployMode::Ssh => dispatch_host_ssh(app, ctx, true),
         },
-        TuiAction::HostDeploy => match app.host.deploy_mode {
-            HostDeployMode::Local => {
-                let repo_str = app.resolved_repo_root(ctx.repo_root.as_deref());
-                if let Err(e) = app.host.to_local_host_request(false, repo_str) {
-                    app.status_line = e.clone();
-                    app.push_log(format!("[validation] {e}"));
-                } else {
-                    app.pending_confirm = Some(PendingConfirmation::InstallHostLocal);
+        TuiAction::HostDeploy => {
+            if app.busy {
+                return;
+            }
+            match app.host.deploy_mode {
+                HostDeployMode::Local => {
+                    let repo_str = app.resolved_repo_root(ctx.repo_root.as_deref());
+                    if let Err(e) = app.host.to_local_host_request(false, repo_str) {
+                        app.status_line = e.clone();
+                        app.push_log(format!("[validation] {e}"));
+                    } else {
+                        app.pending_confirm = Some(PendingConfirmation::InstallHostLocal);
+                    }
+                }
+                HostDeployMode::Ssh => {
+                    if let Err(e) = app.host.to_ssh_deploy_request(false) {
+                        app.status_line = e.clone();
+                        app.push_log(format!("[validation] {e}"));
+                    } else {
+                        app.pending_confirm = Some(PendingConfirmation::DeployHostSsh);
+                    }
                 }
             }
-            HostDeployMode::Ssh => {
-                if let Err(e) = app.host.to_ssh_deploy_request(false) {
-                    app.status_line = e.clone();
-                    app.push_log(format!("[validation] {e}"));
-                } else {
-                    app.pending_confirm = Some(PendingConfirmation::DeployHostSsh);
-                }
-            }
-        },
+        }
         TuiAction::ProbeHost => dispatch_probe(app, ctx),
         TuiAction::DeployMissingServer => {
             if !app.probe_pair.host.trim().is_empty() {
@@ -1691,6 +1753,7 @@ fn run_tui_action(app: &mut TuiApp, ctx: &WorkerCtx, action: TuiAction) {
             if !app.probe_pair.controller_ip.trim().is_empty() {
                 app.host.controller_ip = app.probe_pair.controller_ip.clone();
             }
+            app.host.require_pq_ssh = app.probe_pair.require_pq_ssh;
             app.host.strict_ssh_host_key = app.probe_pair.strict_ssh_host_key;
             app.host.deploy_mode = HostDeployMode::Ssh;
             app.tab = UiTab::Host;
@@ -1701,6 +1764,9 @@ fn run_tui_action(app: &mut TuiApp, ctx: &WorkerCtx, action: TuiAction) {
         TuiAction::ClosePairing => dispatch_close_pairing(app, ctx),
         TuiAction::UninstallDryRun => dispatch_uninstall(app, ctx, true),
         TuiAction::UninstallRun => {
+            if app.busy {
+                return;
+            }
             if let Err(e) = app.uninstall.to_uninstall_request(false) {
                 app.status_line = e.clone();
                 app.push_log(format!("[validation] {e}"));
@@ -1716,6 +1782,20 @@ fn run_tui_action(app: &mut TuiApp, ctx: &WorkerCtx, action: TuiAction) {
     }
 }
 
+fn dispatch_background_deps_check(app: &mut TuiApp, ctx: &WorkerCtx) {
+    let Ok(req) = app.deps.to_check_request() else {
+        return;
+    };
+    app.deps_check_epoch = app.deps_check_epoch.wrapping_add(1);
+    let epoch = app.deps_check_epoch;
+    app.deps_checking = true;
+    let tx = ctx.tx.clone();
+    ctx.rt.spawn(async move {
+        let res = check_dependencies(&req).await;
+        let _ = tx.send(WorkerMsg::BackgroundDepsCheck { epoch, res });
+    });
+}
+
 fn dispatch_deps_check(app: &mut TuiApp, ctx: &WorkerCtx) {
     if app.busy {
         return;
@@ -1728,6 +1808,8 @@ fn dispatch_deps_check(app: &mut TuiApp, ctx: &WorkerCtx) {
             return;
         }
     };
+    app.deps_check_epoch = app.deps_check_epoch.wrapping_add(1);
+    app.deps_checking = false;
     app.busy = true;
     app.status_line = "Checking dependencies...".into();
     let tx = ctx.tx.clone();

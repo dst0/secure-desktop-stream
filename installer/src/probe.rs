@@ -417,7 +417,7 @@ async fn run_tls_probe(
     }
 }
 
-fn pq_only_provider() -> Arc<CryptoProvider> {
+pub(crate) fn pq_only_provider() -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
     provider.cipher_suites = vec![

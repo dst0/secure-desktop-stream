@@ -826,7 +826,9 @@ pub fn collect_preflight(explicit_repo_root: Option<&Path>) -> PreflightReport {
         .filter(|(ok, _, _)| *ok)
         .map(|(_, out, _)| out.trim().to_string());
 
-    let repo_checkout = detect_repo_root(explicit_repo_root).map(|r| inspect_repo_checkout(&r));
+    let repo_checkout = crate::fleet::resolve_sds_workspace_root(explicit_repo_root)
+        .or_else(|| detect_repo_root(explicit_repo_root))
+        .map(|r| inspect_repo_checkout(&r));
     let existing_installs = detect_existing_installs(home.as_deref(), &os);
 
     let macos = if os == "macos" {

@@ -28,9 +28,10 @@ use crate::probe::{
 };
 use crate::uninstall::{record_client_install, record_host_install, HostManifestEntry};
 use crate::validation::{
-    constant_time_hex_eq, format_scp_remote, shell_single_quote, validate_https_url,
-    validate_instance_name, validate_ip_or_host, validate_lan_controller_ip, validate_pin,
-    validate_sha256_hex, validate_signing_identity, validate_ssh_target, PQ_SSH_KEX_ALGS,
+    constant_time_hex_eq, format_scp_local, format_scp_remote, shell_single_quote,
+    validate_https_url, validate_instance_name, validate_ip_or_host, validate_lan_controller_ip,
+    validate_pin, validate_sha256_hex, validate_signing_identity, validate_ssh_target,
+    PQ_SSH_KEX_ALGS,
 };
 use base64::Engine;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -3220,20 +3221,28 @@ pub async fn install_host_local_with_auth(
                 }
             }
             if !missing_packages_detected.is_empty() {
-                let pkg_cmds = render_package_install_commands(
-                    deps.distro_family,
-                    &missing_packages_detected,
-                )?;
-                planned.push(format!(
-                    "auto-install missing {} packages: {}",
-                    deps.distro_family.as_str(),
-                    missing_packages_detected.join(", ")
-                ));
-                elevated.extend(pkg_cmds);
+                if req.auto_deps {
+                    let pkg_cmds = render_package_install_commands(
+                        deps.distro_family,
+                        &missing_packages_detected,
+                    )?;
+                    planned.push(format!(
+                        "auto-install missing {} packages: {}",
+                        deps.distro_family.as_str(),
+                        missing_packages_detected.join(", ")
+                    ));
+                    elevated.extend(pkg_cmds);
+                } else {
+                    planned.push(format!(
+                        "missing {} packages (pass --auto-deps to install): {}",
+                        deps.distro_family.as_str(),
+                        missing_packages_detected.join(", ")
+                    ));
+                }
             } else {
                 planned.push("all required Linux host packages already installed".into());
             }
-        } else if req.dry_run {
+        } else if req.dry_run && req.auto_deps {
             planned.push(format!(
                 "auto-detect & install only missing Linux host packages{}",
                 if req.include_storage_tools {
@@ -3242,6 +3251,25 @@ pub async fn install_host_local_with_auth(
                     ""
                 }
             ));
+        }
+    } else if req.auto_deps {
+        let dep_res = install_missing_dependencies(
+            &DependencyInstallRequest {
+                role: DependencyRole::HostWindows,
+                ssh_target: None,
+                require_pq_ssh: true,
+                strict_ssh_host_key: false,
+                include_optional: false,
+                execute_sudo: !req.dry_run,
+                dry_run: req.dry_run,
+            },
+            emit,
+        )
+        .await?;
+        planned.extend(dep_res.commands_executed_or_planned);
+        elevated.extend(dep_res.elevated_commands);
+        if !req.dry_run && !dep_res.ok {
+            return Err(dep_res.summary);
         }
     }
 
@@ -3944,8 +3972,9 @@ pub async fn deploy_host_ssh_with_auth(
             .as_deref()
             .ok_or_else(|| "archive_sha256 required with archive_path".to_string())?;
         validate_sha256_hex(sha).map_err(|e| e.to_string())?;
+        let scp_src = format_scp_local(archive);
         planned.push(format!(
-            "scp{pq_flag} {archive} {} && remote sha256 verify ({sha}) & extract into {remote_stage}/payload",
+            "scp{pq_flag} {scp_src} {} && remote sha256 verify ({sha}) & extract into {remote_stage}/payload",
             format_scp_remote(&ssh_target, &format!("{remote_stage}/payload.archive"))
         ));
     }
@@ -4042,18 +4071,30 @@ pub async fn deploy_host_ssh_with_auth(
     );
     let missing_packages_detected = remote_deps.missing_packages.clone();
     if !missing_packages_detected.is_empty() {
-        let pkg_cmds =
-            render_package_install_commands(remote_deps.distro, &missing_packages_detected)?;
-        emit.emit(
-            "deploy-ssh",
-            "info",
-            format!(
-                "Detected missing remote {} packages (will auto-install): {}",
-                remote_deps.distro.as_str(),
-                missing_packages_detected.join(", ")
-            ),
-        );
-        elevated.splice(0..0, pkg_cmds);
+        if req.auto_deps {
+            let pkg_cmds =
+                render_package_install_commands(remote_deps.distro, &missing_packages_detected)?;
+            emit.emit(
+                "deploy-ssh",
+                "info",
+                format!(
+                    "Detected missing remote {} packages (will auto-install): {}",
+                    remote_deps.distro.as_str(),
+                    missing_packages_detected.join(", ")
+                ),
+            );
+            elevated.splice(0..0, pkg_cmds);
+        } else {
+            emit.emit(
+                "deploy-ssh",
+                "warn",
+                format!(
+                    "Detected missing remote {} packages (auto_deps=false; pass --auto-deps to install): {}",
+                    remote_deps.distro.as_str(),
+                    missing_packages_detected.join(", ")
+                ),
+            );
+        }
     } else if remote_deps.distro != LinuxDistroFamily::Unknown {
         emit.emit(
             "deploy-ssh",
@@ -4151,7 +4192,7 @@ pub async fn deploy_host_ssh_with_auth(
 
         let mut scp_bin = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
         scp_bin.push("--".into());
-        scp_bin.push(archive.clone());
+        scp_bin.push(format_scp_local(archive));
         scp_bin.push(format_scp_remote(
             &ssh_target,
             &format!(
@@ -5099,10 +5140,17 @@ pub async fn submit_pairing_pin(
     )
     .await;
     pin_payload.wipe();
-    csrf_token.wipe();
-    auth_header.wipe();
-    let (pin_status, pin_body) = pin_resp?;
+    let (pin_status, pin_body) = match pin_resp {
+        Ok(v) => v,
+        Err(e) => {
+            csrf_token.wipe();
+            auth_header.wipe();
+            return Err(e);
+        }
+    };
     if pin_status != 200 {
+        csrf_token.wipe();
+        auth_header.wipe();
         return Err(format!("Sunshine /api/pin returned HTTP {pin_status}"));
     }
     let pin_json: serde_json::Value = serde_json::from_str(&pin_body).map_err(|e| e.to_string())?;
@@ -5443,5 +5491,114 @@ mod tests {
             "systemctl failure should be tolerated: {}",
             String::from_utf8_lossy(&out_ok.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn submit_pairing_pin_preserves_auth_and_csrf_for_client_permissions() {
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let cert_sha = sha256_der_hex(cert_der.as_ref());
+        let server_cfg =
+            rustls::ServerConfig::builder_with_provider(crate::probe::pq_only_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert_der],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(key_der),
+                )
+                .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("admin:secret")
+        );
+        let server_task = tokio::spawn(async move {
+            for idx in 0..5 {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(sock).await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut tls, &mut buf)
+                    .await
+                    .unwrap();
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let auth_ok = req_str
+                    .lines()
+                    .any(|l| l.trim() == format!("Authorization: {expected_auth}"));
+                assert!(
+                    auth_ok,
+                    "step {idx} missing Authorization header: {req_str}"
+                );
+
+                let body = if req_str.starts_with("GET /api/csrf-token ") {
+                    r#"{"csrf_token":"csrf-123"}"#
+                } else if req_str.starts_with("GET /api/pin ") {
+                    r#"{"pairings":[{"id":"pair-1","name":"Mac"}]}"#
+                } else if req_str.starts_with("POST /api/pin ") {
+                    assert!(req_str.contains("X-CSRF-Token: csrf-123"));
+                    r#"{"status":true}"#
+                } else if req_str.starts_with("GET /api/clients/list ") {
+                    r#"{"named_certs":[{"name":"Mac","uuid":"uuid-mac-1"}]}"#
+                } else if req_str.starts_with("POST /api/clients/permissions ") {
+                    assert!(req_str.contains("X-CSRF-Token: csrf-123"));
+                    r#"{"status":true,"permissions":["clipboard_read","mic"]}"#
+                } else {
+                    panic!("unexpected request {idx}: {req_str}");
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                tokio::io::AsyncWriteExt::write_all(&mut tls, resp.as_bytes())
+                    .await
+                    .unwrap();
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls).await;
+            }
+        });
+
+        let mgr = PairingManager::new();
+        {
+            let mut guard = mgr.sessions.lock().unwrap();
+            guard.insert(
+                "sess-1".into(),
+                ActivePairingSession {
+                    host: "127.0.0.1".into(),
+                    ssh_target: "user@192.168.10.50".into(),
+                    require_pq_ssh: true,
+                    strict_ssh_host_key: false,
+                    local_port: port,
+                    cert_sha256_hex: cert_sha,
+                    close_cmds: Vec::new(),
+                    tunnel_child: None,
+                },
+            );
+        }
+
+        let emit = ProgressEmitter::new(None);
+        let res = submit_pairing_pin(
+            &mgr,
+            &SubmitPairingPinRequest {
+                session_id: "sess-1".into(),
+                pin: "1234".into(),
+                client_name: "Mac".into(),
+                pairing_id: None,
+                admin_user: "admin".into(),
+                admin_pass: "secret".into(),
+                permissions: vec!["clipboard_read".into(), "mic".into()],
+            },
+            &emit,
+        )
+        .await
+        .unwrap();
+
+        assert!(res.paired);
+        assert_eq!(res.client_uuid.as_deref(), Some("uuid-mac-1"));
+        assert_eq!(res.applied_permissions, vec!["clipboard_read", "mic"]);
+        server_task.await.unwrap();
     }
 }
