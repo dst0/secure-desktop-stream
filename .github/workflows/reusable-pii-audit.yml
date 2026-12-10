@@ -45,7 +45,7 @@ jobs:
           rm -rf "${RUNNER_TEMP}/sds-pii-auditor"
           git clone --depth=1 --filter=blob:none --sparse \
             https://github.com/dst0/secure-desktop-stream.git "${RUNNER_TEMP}/sds-pii-auditor"
-          git -C "${RUNNER_TEMP}/sds-pii-auditor" sparse-checkout set tools/audit-pii.py
+          git -C "${RUNNER_TEMP}/sds-pii-auditor" sparse-checkout set --no-cone tools/audit-pii.py
 
       - name: Run zero-disclosure PII and metadata audit
         shell: bash
