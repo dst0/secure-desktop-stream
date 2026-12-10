@@ -28,4 +28,4 @@ Thank you for contributing to **Secure Desktop Stream**!
      python3 tools/audit-pii.py --strict --check-git-history
      ```
 4. **Pure Native Rust UI Hygiene:**
-   - `sds-installer` uses `floem` (`FLOEM_FORCE_TINY_SKIA=1`) and `ratatui`/`crossterm` without any HTML/JS/WebView or local HTTP server. Keep all UI logic and validation cleanly separated in `installer/src/ui_state.rs` so headless tests can verify all state transitions and inputs.
+   - `sds-installer` uses `iced` (`0.13.1`, `tiny-skia` + `softbuffer` pure CPU software rendering) and `ratatui`/`crossterm` without any `wgpu`/HTML/JS/WebView or local HTTP server. Keep all UI logic and validation cleanly separated in `installer/src/ui_state.rs` so headless tests can verify all state transitions and inputs.

@@ -50,6 +50,9 @@ def stamp(source, bundle, require_clean=False):
                  SDSSourceDirty=state["client_dirty"] or state["protocol_dirty"])
     with plist_path.open("wb") as file:
         plistlib.dump(plist, file)
+    client_version = str(plist.get("CFBundleShortVersionString", "")).strip()
+    if client_version:
+        state["client_version"] = client_version
     state.update(minimum_macos=minimum, macho_requirements=requirements)
     resources = bundle / "Contents/Resources"
     resources.mkdir(exist_ok=True)

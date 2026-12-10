@@ -17,6 +17,7 @@ use tokio::process::Command;
 pub enum DependencyRole {
     Client,
     ClientBuild,
+    HostVirtualWayland,
     HostVirtual,
     HostPhysical,
     HostWindows,
@@ -30,6 +31,7 @@ impl DependencyRole {
         match self {
             Self::Client => "client",
             Self::ClientBuild => "client-build",
+            Self::HostVirtualWayland => "host-virtual-wayland",
             Self::HostVirtual => "host-virtual",
             Self::HostPhysical => "host-physical",
             Self::HostWindows => "host-windows",
@@ -43,7 +45,8 @@ impl DependencyRole {
         match self {
             Self::All => Self::Client,
             Self::Client => Self::ClientBuild,
-            Self::ClientBuild => Self::HostVirtual,
+            Self::ClientBuild => Self::HostVirtualWayland,
+            Self::HostVirtualWayland => Self::HostVirtual,
             Self::HostVirtual => Self::HostPhysical,
             Self::HostPhysical => Self::HostBuild,
             Self::HostBuild => Self::InstallerBuild,
@@ -575,7 +578,11 @@ const ALL_SPECS: &[DepSpec] = &[
         category: "runtime",
         required: true,
         os_mask: "linux",
-        roles: &[DependencyRole::HostVirtual, DependencyRole::All],
+        roles: &[
+            DependencyRole::HostVirtualWayland,
+            DependencyRole::HostVirtual,
+            DependencyRole::All,
+        ],
         brew_pkg: None,
         apt_pkg: Some("pcmanfm-qt"),
         dnf_pkg: Some("pcmanfm-qt"),
@@ -591,7 +598,11 @@ const ALL_SPECS: &[DepSpec] = &[
         category: "runtime",
         required: true,
         os_mask: "linux",
-        roles: &[DependencyRole::HostVirtual, DependencyRole::All],
+        roles: &[
+            DependencyRole::HostVirtualWayland,
+            DependencyRole::HostVirtual,
+            DependencyRole::All,
+        ],
         brew_pkg: None,
         apt_pkg: Some("lxqt-panel"),
         dnf_pkg: Some("lxqt-panel"),
@@ -607,7 +618,11 @@ const ALL_SPECS: &[DepSpec] = &[
         category: "runtime",
         required: true,
         os_mask: "linux",
-        roles: &[DependencyRole::HostVirtual, DependencyRole::All],
+        roles: &[
+            DependencyRole::HostVirtualWayland,
+            DependencyRole::HostVirtual,
+            DependencyRole::All,
+        ],
         brew_pkg: None,
         apt_pkg: Some("dbus-x11"),
         dnf_pkg: Some("dbus-daemon"),
@@ -624,6 +639,7 @@ const ALL_SPECS: &[DepSpec] = &[
         required: true,
         os_mask: "linux",
         roles: &[
+            DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
             DependencyRole::All,
@@ -644,6 +660,7 @@ const ALL_SPECS: &[DepSpec] = &[
         required: true,
         os_mask: "linux",
         roles: &[
+            DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
             DependencyRole::All,
@@ -664,6 +681,7 @@ const ALL_SPECS: &[DepSpec] = &[
         required: true,
         os_mask: "linux",
         roles: &[
+            DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
             DependencyRole::All,
@@ -684,6 +702,7 @@ const ALL_SPECS: &[DepSpec] = &[
         required: false,
         os_mask: "linux",
         roles: &[
+            DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
             DependencyRole::All,
@@ -698,12 +717,61 @@ const ALL_SPECS: &[DepSpec] = &[
         manual_hint: "Install mesa-va-drivers for hardware AMD/Intel VAAPI encoding",
     },
     DepSpec {
+        id: "labwc",
+        name: "labwc Headless Wayland Compositor",
+        category: "runtime",
+        required: true,
+        os_mask: "linux",
+        roles: &[DependencyRole::HostVirtualWayland, DependencyRole::All],
+        brew_pkg: None,
+        apt_pkg: Some("labwc"),
+        dnf_pkg: Some("labwc"),
+        pacman_pkg: Some("labwc"),
+        zypper_pkg: Some("labwc"),
+        winget_id: None,
+        choco_pkg: None,
+        manual_hint: "Install labwc for headless Wayland virtual desktop",
+    },
+    DepSpec {
+        id: "wlr_randr",
+        name: "wlr-randr (Wayland output resolution tool)",
+        category: "runtime",
+        required: true,
+        os_mask: "linux",
+        roles: &[DependencyRole::HostVirtualWayland, DependencyRole::All],
+        brew_pkg: None,
+        apt_pkg: Some("wlr-randr"),
+        dnf_pkg: Some("wlr-randr"),
+        pacman_pkg: Some("wlr-randr"),
+        zypper_pkg: Some("wlr-randr"),
+        winget_id: None,
+        choco_pkg: None,
+        manual_hint: "Install wlr-randr",
+    },
+    DepSpec {
+        id: "qt6_wayland",
+        name: "Qt6 Wayland QPA Plugin",
+        category: "runtime",
+        required: true,
+        os_mask: "linux",
+        roles: &[DependencyRole::HostVirtualWayland, DependencyRole::All],
+        brew_pkg: None,
+        apt_pkg: Some("qt6-wayland"),
+        dnf_pkg: Some("qt6-qtwayland"),
+        pacman_pkg: Some("qt6-wayland"),
+        zypper_pkg: Some("qt6-wayland"),
+        winget_id: None,
+        choco_pkg: None,
+        manual_hint: "Install qt6-wayland / qt6-qtwayland",
+    },
+    DepSpec {
         id: "firewall_linux",
         name: "Host Firewall (ufw / firewalld / nftables)",
         category: "runtime",
         required: true,
         os_mask: "linux",
         roles: &[
+            DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
             DependencyRole::All,
@@ -752,7 +820,7 @@ const ALL_SPECS: &[DepSpec] = &[
     },
     DepSpec {
         id: "linux_installer_gui_build",
-        name: "CMake + X11/XKB/Fontconfig/Wayland Dev Headers (Floem + aws-lc-rs)",
+        name: "CMake + X11/XKB/Fontconfig/Wayland Dev Headers (iced + aws-lc-rs)",
         category: "build",
         required: true,
         os_mask: "linux",
@@ -1079,7 +1147,7 @@ fn check_local_spec(id: &str, os: &str) -> (bool, Option<String>) {
                 },
             );
             let pq = run_cmd_timeout(&path, &["-Q", "kex"], Duration::from_secs(2)).is_some_and(
-                |(ok, out, _)| ok && out.lines().any(|l| l.trim() == "mlkem768x25519-sha256"),
+                |(ok, out, _)| ok && crate::platform::ssh_kex_output_supports_pq(&out),
             );
             let label = match ver {
                 Some(v) => Some(format!("{v} (pq_kex={pq})")),
@@ -1189,6 +1257,21 @@ fn check_local_spec(id: &str, os: &str) -> (bool, Option<String>) {
             None,
         ),
         "openbox" => check_cmd_ver("openbox", &["--version"]),
+        "labwc" => check_cmd_ver("labwc", &["--version"]),
+        "wlr_randr" => (command_exists("wlr-randr").is_some(), None),
+        "qt6_wayland" => {
+            let has_qt_wl = [
+                "/usr/lib/x86_64-linux-gnu/qt6/plugins/platforms/libqwayland-generic.so",
+                "/usr/lib/aarch64-linux-gnu/qt6/plugins/platforms/libqwayland-generic.so",
+                "/usr/lib64/qt6/plugins/platforms/libqwayland-generic.so",
+                "/usr/lib/qt6/plugins/platforms/libqwayland-generic.so",
+                "/usr/lib/x86_64-linux-gnu/qt6/plugins/platforms/libqwayland.so",
+                "/usr/lib64/qt6/plugins/platforms/libqwayland.so",
+            ]
+            .into_iter()
+            .any(|p| Path::new(p).exists());
+            (has_qt_wl, has_qt_wl.then(|| "qt6-wayland".into()))
+        }
         "lxqt_desktop" => (command_exists("pcmanfm-qt").is_some(), None),
         "lxqt_panel" => (command_exists("lxqt-panel").is_some(), None),
         "dbus_session" => (command_exists("dbus-run-session").is_some(), None),
@@ -1320,6 +1403,7 @@ pub async fn check_dependencies(
         let trimmed = raw_ssh.trim();
         if !trimmed.is_empty() {
             let ssh = validate_ssh_target(trimmed).map_err(|e| e.to_string())?;
+            crate::fleet::verify_ssh_target_is_lan(&ssh).await?;
             return check_remote_linux_deps(
                 req.role,
                 &ssh,
@@ -1420,22 +1504,7 @@ where
 }
 
 fn ssh_args(require_pq: bool, strict_host_key: bool) -> Vec<String> {
-    let mut args = vec![
-        "-o".to_string(),
-        "BatchMode=yes".to_string(),
-        "-o".to_string(),
-        "ConnectTimeout=10".to_string(),
-        "-o".to_string(),
-        format!(
-            "StrictHostKeyChecking={}",
-            if strict_host_key { "yes" } else { "accept-new" }
-        ),
-    ];
-    if require_pq {
-        args.push("-o".into());
-        args.push("KexAlgorithms=mlkem768x25519-sha256".into());
-    }
-    args
+    crate::installer_ops::ssh_base_args(require_pq, strict_host_key)
 }
 
 async fn check_remote_linux_deps(
@@ -1465,6 +1534,13 @@ has pkg-config pkg_config
 (command -v xdpyinfo >/dev/null 2>&1 && command -v xprop >/dev/null 2>&1 && command -v xwininfo >/dev/null 2>&1) && echo "OK:x11_query_tools" || echo "MISS:x11_query_tools"
 (command -v xauth >/dev/null 2>&1 && command -v mcookie >/dev/null 2>&1) && echo "OK:xauth" || echo "MISS:xauth"
 has openbox openbox
+has labwc labwc
+has wlr-randr wlr_randr
+qwl_ok=0
+for f in /usr/lib/x86_64-linux-gnu/qt6/plugins/platforms/libqwayland*.so /usr/lib/aarch64-linux-gnu/qt6/plugins/platforms/libqwayland*.so /usr/lib64/qt6/plugins/platforms/libqwayland*.so /usr/lib/qt6/plugins/platforms/libqwayland*.so; do
+  [ -e "$f" ] && qwl_ok=1 && break
+done
+[ "$qwl_ok" = 1 ] && echo "OK:qt6_wayland" || echo "MISS:qt6_wayland"
 has pcmanfm-qt lxqt_desktop
 has lxqt-panel lxqt_panel
 has dbus-run-session dbus_session
@@ -1489,16 +1565,13 @@ has docker docker
     args.push(ssh_target.to_string());
     args.push(probe_script.to_string());
 
-    let out = tokio::time::timeout(
-        Duration::from_secs(20),
-        Command::new("ssh")
-            .args(&args)
-            .stdin(Stdio::null())
-            .output(),
-    )
-    .await
-    .map_err(|_| "Remote dependency check SSH timed out".to_string())?
-    .map_err(|e| format!("Failed to spawn ssh: {e}"))?;
+    let mut cmd = Command::new("ssh");
+    cmd.args(&args).stdin(Stdio::null());
+    crate::platform::configure_tokio_cmd_env(&mut cmd);
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| "Remote dependency check SSH timed out".to_string())?
+        .map_err(|e| format!("Failed to spawn ssh: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "Remote dependency check failed on {ssh_target}: {}",
@@ -1633,6 +1706,7 @@ pub async fn install_missing_dependencies(
         let trimmed = raw_ssh.trim();
         if !trimmed.is_empty() {
             let ssh = validate_ssh_target(trimmed).map_err(|e| e.to_string())?;
+            crate::fleet::verify_ssh_target_is_lan(&ssh).await?;
             if !packages.is_empty() && req.execute_sudo {
                 emit.emit(
                     "deps",
@@ -1647,9 +1721,10 @@ pub async fn install_missing_dependencies(
                 args.push("--".into());
                 args.push(ssh.clone());
                 args.push(remote_cmd);
-                let out = Command::new("ssh")
-                    .args(&args)
-                    .stdin(Stdio::null())
+                let mut cmd = Command::new("ssh");
+                cmd.args(&args).stdin(Stdio::null());
+                crate::platform::configure_tokio_cmd_env(&mut cmd);
+                let out = cmd
                     .output()
                     .await
                     .map_err(|e| format!("ssh install failed: {e}"))?;

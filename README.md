@@ -33,9 +33,10 @@ Post-quantum hardened remote desktop streaming umbrella monorepo combining a sec
   - Bidirectional text & PNG clipboard (`CLIPBOARD`), chunked inbox/outbox file transfer, unified lazy file clipboard (`Cmd/Ctrl+C/V`) + X11 `XDND` drag-and-drop, and encrypted UDP microphone passthrough (`48002/udp`).
   - Default paired client permissions are **empty**; grant `clipboard_read`, `clipboard_write`, `file_upload`, `file_download`, and `mic` explicitly per paired client.
 - **Hardened Host Profiles (`profiles/`):**
-  - **Linux Virtual X11:** Rootless `Xorg + dummy` + Openbox + LXQt (`QuickExec=true`) + private PipeWire/WirePlumber graph. Keeps `NoNewPrivileges=true` on Sunshine & PipeWire services while omitting it on the display service so interactive `sudo` works inside the streamed desktop.
+  - **Linux Virtual Wayland (Default Virtual Linux):** Headless `labwc` + `wlr-randr` + LXQt (`GVFS_DISABLE_FUSE=1`) + zero-copy `wlr` DMA-BUF capture (`SDLL`/`SDCU`) + private `zwlr_virtual_pointer_v1`/`zwp_virtual_keyboard_v1` input (no `/dev/uinput`) + private PipeWire/WirePlumber graph, with optional dual Wayland+X11 switching (`--dual-display`) and configurable `--desktop-privileges`.
+  - **Linux Virtual X11:** Rootless `Xorg + dummy` + Openbox + LXQt (`QuickExec=true`) + private PipeWire/WirePlumber graph. Keeps `NoNewPrivileges=true` on Sunshine & PipeWire services while omitting it on the display service by default so interactive `sudo` works inside the streamed desktop.
   - **Linux Physical X11:** Captures the active X11 display with `/dev/uinput` udev rules and `picom` configured on `backend = "xrender"` (avoiding `glx` compositor freezes under `x11grab`).
-  - **Windows Host:** Protected SDDL DACLs on staging/config directories and `RemoteAddress`-scoped Windows Defender Firewall rules.
+  - **Windows Host:** Protected SDDL DACLs on staging/config directories and `RemoteAddress`-scoped Windows Defender Firewall rules (with `-TargetUserSid`/`-TargetUserProfile`, `-OpenPairing`/`-ClosePairing`, and `-Uninstall`).
 
 ## Repository Layout
 
@@ -44,10 +45,10 @@ Post-quantum hardened remote desktop streaming umbrella monorepo combining a sec
 | `sunshine/` | Public Sunshine fork submodule (`dst0/Sunshine`) |
 | `moonlight-qt/` | Public Moonlight desktop client submodule (`dst0/moonlight-qt`) |
 | `moonlight-common-c/` | Public protocol library submodule (`dst0/moonlight-common-c`) |
-| `installer/` | Cross-platform pure native Rust GUI (`floem` software renderer) + `ratatui` TUI + CLI installer, dependency checker/auto-installer, PQ probe, SSH fleet deployer, and clean uninstaller |
-| `profiles/` | Generic, parameterized configuration & systemd/PowerShell templates for all 3 host profiles |
-| `tools/` | Client/host build helpers (macOS, Linux, Docker Linux/Windows Sunshine builders), PII auditor, fork sync helper, and test fixtures |
-| `docs/` | Protocol contract ([DESIGN.md](docs/DESIGN.md)), file clipboard spec, transport budget, architecture/profiles guide, and branch sync instructions |
+| `installer/` | Cross-platform pure-CPU native Rust GUI (`iced 0.13` + `tiny-skia` + `softbuffer`) + `ratatui` TUI + CLI installer, dependency checker/auto-installer (`deps`), PQ probe, SSH fleet deployer & signed `1 -> N` updater (`fleet-*`), and manifest-backed uninstaller (`uninstall`) |
+| `profiles/` | Generic, parameterized configuration & systemd/PowerShell templates for all 4 host profiles (`linux-virtual-wayland`, `linux-virtual-x11`, `linux-physical-x11`, `windows-host`) |
+| `tools/` | Single-pass `batch-verify.sh`, hardened macOS/Linux client builders (`bundle-sdl-runtime.py` + tests), Docker Linux/Windows Sunshine builders (`remote_source_prune.py` + tests), PII auditor (`audit-pii.py`), fork sync helper (`sync-forks.sh`), and acceptance fixtures |
+| `docs/` | System architecture ([ARCHITECTURE.md](docs/ARCHITECTURE.md)), protocol contract ([DESIGN.md](docs/DESIGN.md)), file clipboard spec, transport budget, and branch sync instructions |
 | `tests/` | Automated PII audit regression tests and UDP relay tests |
 
 ## Quick Start
@@ -128,7 +129,10 @@ bash tests/test-bootstraps.sh
 
 # Repository-wide PII, path, IP, and secret audit + Python tests
 cd ..
-python3 tools/audit-pii.py --strict --check-git-history
+python3 tools/audit-pii.py --strict --check-git-history --check-submodule-deltas
 python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tools -p 'test_*.py' -v
 python3 -m unittest discover -s tools/builder-sunshine-windows -p 'test_*.py' -v
+# Or run integrated verification across submodules & installer in one pass:
+bash tools/batch-verify.sh --fast
 ```

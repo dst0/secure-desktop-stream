@@ -19,7 +19,7 @@ Run it from an elevated PowerShell as the user Sunshine runs as (the DACL owner 
 # One or more LAN controllers (comma-separated also works with -File)
 powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ControllerIp 192.168.1.10,192.168.1.11
 powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ControllerIp 192.168.1.10 -OpenPairing
-powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ControllerIp 192.168.1.10 -ClosePairing
+powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ClosePairing
 powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -Uninstall
 ```
 

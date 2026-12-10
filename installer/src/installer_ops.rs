@@ -2,15 +2,25 @@
 //! and guided pairing + firewall lockdown over loopback PQ TLS 1.3.
 
 use crate::archive::{
-    compute_file_sha256, detect_archive_kind, download_https_verified, extract_tar_gz_safe,
-    extract_zip_safe, inspect_binary_header, verify_archive_file, write_atomic, ArchiveKind,
-    BinaryFormat, ExtractionLimits, InstallReceipt, MAX_ARCHIVE_BYTES,
+    compute_file_sha256, download_https_verified, extract_archive_auto, inspect_binary_header,
+    verify_archive_file, write_atomic, BinaryFormat, ExtractionLimits, InstallReceipt,
+    MAX_ARCHIVE_BYTES,
 };
-use crate::config_gen::{generate_host_bundle, HostConfigParams, HostProfileKind};
+use crate::config_gen::{
+    generate_host_bundle, DesktopPrivilegeMode, GeneratedBundle, HostConfigParams, HostProfileKind,
+};
 use crate::deps::{
     check_dependencies, install_missing_dependencies, DependencyCheckRequest,
     DependencyInstallRequest, DependencyRole,
 };
+use crate::elevation::{
+    execute_local_linux_root_script, execute_macos_admin_bundle_swap,
+    execute_remote_ssh_root_script, execute_remote_ssh_sudo, execute_windows_uac_script,
+    render_local_terminal_launcher, render_remote_ssh_terminal_launcher, render_root_apply_script,
+    render_windows_local_terminal_launcher, terminal_launcher_filename, ElevationOutcome,
+    SudoSecret,
+};
+use crate::host_deps::{render_package_install_commands, LinuxDistroFamily};
 use crate::platform::{current_arch, current_os, detect_repo_root, run_cmd_timeout};
 use crate::probe::{
     probe_host, sha256_der_hex, HostProbeReport, HostProbeRequest, HostProbeVerdict,
@@ -18,9 +28,9 @@ use crate::probe::{
 };
 use crate::uninstall::{record_client_install, record_host_install, HostManifestEntry};
 use crate::validation::{
-    constant_time_hex_eq, shell_single_quote, validate_https_url, validate_ip_or_host,
-    validate_lan_controller_ip, validate_pin, validate_sha256_hex, validate_signing_identity,
-    validate_ssh_target,
+    constant_time_hex_eq, format_scp_remote, shell_single_quote, validate_https_url,
+    validate_instance_name, validate_ip_or_host, validate_lan_controller_ip, validate_pin,
+    validate_sha256_hex, validate_signing_identity, validate_ssh_target, PQ_SSH_KEX_ALGS,
 };
 use base64::Engine;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -114,7 +124,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ActionResult {
     pub ok: bool,
     pub dry_run: bool,
@@ -124,6 +134,20 @@ pub struct ActionResult {
     pub elevated_commands: Vec<String>,
     pub logs: Vec<String>,
     pub probe_report: Option<HostProbeReport>,
+    #[serde(default)]
+    pub missing_packages_detected: Vec<String>,
+    #[serde(default)]
+    pub elevated_applied: bool,
+    #[serde(default)]
+    pub needs_sudo_prompt: bool,
+    #[serde(default)]
+    pub auth_error: Option<String>,
+    #[serde(default)]
+    pub sudo_target_label: Option<String>,
+    #[serde(default)]
+    pub elevation_script_path: Option<String>,
+    #[serde(default)]
+    pub terminal_launcher_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,7 +205,11 @@ pub struct LocalHostInstallRequest {
     #[serde(default)]
     pub repo_root: Option<String>,
     #[serde(default)]
+    pub include_storage_tools: bool,
+    #[serde(default)]
     pub auto_deps: bool,
+    #[serde(default)]
+    pub execute_sudo: bool,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -200,9 +228,11 @@ pub struct SshDeployRequest {
     #[serde(default)]
     pub archive_sha256: Option<String>,
     #[serde(default)]
-    pub execute_sudo: bool,
+    pub include_storage_tools: bool,
     #[serde(default)]
     pub auto_deps: bool,
+    #[serde(default)]
+    pub execute_sudo: bool,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -244,6 +274,12 @@ pub struct OpenPairingResponse {
     pub firewall_opened_automatically: bool,
     pub dry_run: bool,
     pub pending_pairings: Vec<PendingPairingEntry>,
+    #[serde(default)]
+    pub needs_sudo_prompt: bool,
+    #[serde(default)]
+    pub auth_error: Option<String>,
+    #[serde(default)]
+    pub terminal_launcher_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,7 +289,7 @@ pub struct PendingPairingEntry {
     pub address: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SubmitPairingPinRequest {
     pub session_id: String,
     pub pin: String,
@@ -264,6 +300,33 @@ pub struct SubmitPairingPinRequest {
     pub admin_pass: String,
     #[serde(default)]
     pub permissions: Vec<String>,
+}
+
+impl std::fmt::Debug for SubmitPairingPinRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubmitPairingPinRequest")
+            .field("session_id", &self.session_id)
+            .field("pin", &"[REDACTED]")
+            .field("client_name", &self.client_name)
+            .field("pairing_id", &self.pairing_id)
+            .field("admin_user", &self.admin_user)
+            .field("admin_pass", &"[REDACTED]")
+            .field("permissions", &self.permissions)
+            .finish()
+    }
+}
+
+impl SubmitPairingPinRequest {
+    pub fn clear_secrets(&mut self) {
+        crate::elevation::zeroize_string(&mut self.pin);
+        crate::elevation::zeroize_string(&mut self.admin_pass);
+    }
+}
+
+impl Drop for SubmitPairingPinRequest {
+    fn drop(&mut self) {
+        self.clear_secrets();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +352,12 @@ pub struct ClosePairingResponse {
     pub close_firewall_commands: Vec<String>,
     pub firewall_closed_automatically: bool,
     pub post_lockdown_probe: Option<HostProbeReport>,
+    #[serde(default)]
+    pub needs_sudo_prompt: bool,
+    #[serde(default)]
+    pub auth_error: Option<String>,
+    #[serde(default)]
+    pub terminal_launcher_path: Option<String>,
 }
 
 struct ActivePairingSession {
@@ -298,7 +367,6 @@ struct ActivePairingSession {
     strict_ssh_host_key: bool,
     local_port: u16,
     cert_sha256_hex: String,
-    open_cmds: Vec<String>,
     close_cmds: Vec<String>,
     tunnel_child: Option<Child>,
 }
@@ -341,25 +409,281 @@ fn user_home() -> Result<PathBuf, String> {
         .ok_or_else(|| "HOME / USERPROFILE is not set".to_string())
 }
 
-fn expand_tilde(hint: &str, home: &Path) -> PathBuf {
+fn expand_tilde(hint: &str, home: &Path) -> Result<PathBuf, String> {
     if let Some(rest) = hint.strip_prefix("~/") {
-        home.join(rest)
+        let mut out = home.to_path_buf();
+        push_normalized_rel(&mut out, rest, hint)?;
+        Ok(out)
     } else if hint == "~" {
-        home.to_path_buf()
+        Ok(home.to_path_buf())
     } else {
-        PathBuf::from(hint)
+        Ok(PathBuf::from(hint))
     }
 }
 
-fn set_dir_private(path: &Path) -> Result<(), String> {
+fn push_normalized_rel(base: &mut PathBuf, rel: &str, hint: &str) -> Result<(), String> {
+    for part in rel.split(['\\', '/']) {
+        if part == ".." {
+            return Err(format!(
+                "Path traversal '..' is not allowed in target path '{hint}'"
+            ));
+        }
+        if part.contains(':') {
+            return Err(format!(
+                "Colon ':' is not allowed in relative path segment '{part}' of '{hint}'"
+            ));
+        }
+        if !part.is_empty() && part != "." {
+            base.push(part);
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_parent_dir(path: &Path, hint: &str) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    if raw.contains('\0')
+        || raw.split(['/', '\\']).any(|seg| seg == "..")
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "Refusing path traversal '..' in target path '{hint}'"
+        ));
+    }
+    Ok(())
+}
+
+/// Expands `~/`, `%LOCALAPPDATA%`, `%USERPROFILE%`, `%APPDATA%`, `%PROGRAMFILES%`, and environment
+/// variable tokens inside a generated `target_hint` or `install_dir`.
+pub fn expand_target_hint(hint: &str, home: &Path) -> Result<PathBuf, String> {
+    let trimmed = hint.trim();
+    if trimmed.contains('\0')
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+        || Path::new(trimmed)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "Refusing path traversal '..' in target path '{hint}'"
+        ));
+    }
+    if trimmed.starts_with("~/") || trimmed == "~" {
+        let out = expand_tilde(trimmed, home)?;
+        ensure_no_parent_dir(&out, hint)?;
+        return Ok(out);
+    }
+    if let Some(rest) = trimmed.strip_prefix('%') {
+        if let Some((var_name, tail)) = rest.split_once('%') {
+            if tail.contains('%') {
+                return Err(format!(
+                    "Unresolved environment variable token in target path '{hint}'"
+                ));
+            }
+            let home_matches_live = env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .is_some_and(|v| Path::new(&v) == home)
+                || env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .is_some_and(|v| Path::new(&v) == home);
+            let upper = var_name.to_ascii_uppercase();
+            let mut base = match upper.as_str() {
+                "LOCALAPPDATA" => {
+                    if home_matches_live {
+                        env::var_os("LOCALAPPDATA")
+                            .filter(|v| !v.is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| home.join("AppData").join("Local"))
+                    } else {
+                        home.join("AppData").join("Local")
+                    }
+                }
+                "USERPROFILE" => {
+                    if home_matches_live {
+                        env::var_os("USERPROFILE")
+                            .filter(|v| !v.is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| home.to_path_buf())
+                    } else {
+                        home.to_path_buf()
+                    }
+                }
+                "APPDATA" => {
+                    if home_matches_live {
+                        env::var_os("APPDATA")
+                            .filter(|v| !v.is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+                    } else {
+                        home.join("AppData").join("Roaming")
+                    }
+                }
+                "PROGRAMFILES" => env::var_os("ProgramFiles")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| env::var_os("PROGRAMFILES").filter(|v| !v.is_empty()))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Program Files")),
+                _ => env::var_os(var_name)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .ok_or_else(|| {
+                        format!("Unresolved environment variable '%{var_name}%' in path '{hint}'")
+                    })?,
+            };
+            push_normalized_rel(&mut base, tail, hint)?;
+            ensure_no_parent_dir(&base, hint)?;
+            return Ok(base);
+        }
+    }
+
+    if trimmed.contains('%') {
+        return Err(format!(
+            "Unresolved environment variable token in target path '{hint}'"
+        ));
+    }
+    let out = PathBuf::from(trimmed);
+    ensure_no_parent_dir(&out, hint)?;
+    Ok(out)
+}
+
+/// Validates a Windows security identifier string (`^S-1-\d+(-\d+)+$`).
+pub fn is_valid_windows_sid(sid: &str) -> bool {
+    if sid.len() > 128 {
+        return false;
+    }
+    let Some(rest) = sid.strip_prefix("S-1-") else {
+        return false;
+    };
+    let mut count = 0usize;
+    for part in rest.split('-') {
+        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+/// Renders a PowerShell snippet applying a protected private DACL
+/// (`P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;<sid>)`) to `path` after rejecting reparse points.
+pub fn render_windows_private_dir_acl_script(
+    path: &Path,
+    explicit_sid: Option<&str>,
+) -> Result<String, String> {
+    let path_q = ps_single_quote(path)?;
+    let sid_expr = match explicit_sid {
+        Some(sid) => {
+            if !is_valid_windows_sid(sid) {
+                return Err(format!("Invalid Windows SID '{sid}'"));
+            }
+            format!("'{sid}'")
+        }
+        None => "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value".to_string(),
+    };
+    Ok(format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $p = {path_q}; \
+         $item = Get-Item -LiteralPath $p -Force; \
+         if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{ throw \"Refusing reparse point: $p\" }}; \
+         $sid = {sid_expr}; \
+         $owner = (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]); \
+         if ($null -eq $owner -or $owner.Value -notin @($sid, 'S-1-5-18', 'S-1-5-32-544')) {{ \
+             $ownerVal = if ($null -eq $owner) {{ '<null>' }} else {{ $owner.Value }}; \
+             throw \"Untrusted directory owner ($ownerVal) on private path: $p\" \
+         }}; \
+         $acl = New-Object System.Security.AccessControl.DirectorySecurity; \
+         $acl.SetSecurityDescriptorSddlForm(\"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sid)\"); \
+         Set-Acl -LiteralPath $p -AclObject $acl"
+    ))
+}
+
+#[cfg(windows)]
+fn current_windows_user_sid() -> Option<String> {
+    static SID_CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SID_CACHE
+        .get_or_init(|| {
+            let ps_bin = crate::platform::command_exists("pwsh")
+                .or_else(|| crate::platform::command_exists("powershell"))?;
+            let (ok, out, _) = run_cmd_timeout(
+                &ps_bin,
+                &[
+                    "-NoProfile",
+                    "-Command",
+                    "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+                ],
+                Duration::from_secs(5),
+            )?;
+            let sid = out.trim().to_string();
+            (ok && is_valid_windows_sid(&sid)).then_some(sid)
+        })
+        .clone()
+}
+
+#[cfg(not(windows))]
+fn current_windows_user_sid() -> Option<String> {
+    None
+}
+
+fn set_dir_private_single(path: &Path) -> Result<(), String> {
+    assert_not_reparse_point(path)?;
     fs::create_dir_all(path).map_err(|e| format!("create dir {}: {e}", path.display()))?;
+    assert_not_reparse_point(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("chmod 0700 {}: {e}", path.display()))?;
     }
+    #[cfg(windows)]
+    {
+        let ps_bin = crate::platform::command_exists("pwsh")
+            .or_else(|| crate::platform::command_exists("powershell"))
+            .unwrap_or_else(|| "powershell.exe".to_string());
+        let script =
+            render_windows_private_dir_acl_script(path, current_windows_user_sid().as_deref())?;
+        let (ok, _, err) = run_cmd_timeout(
+            &ps_bin,
+            &["-NoProfile", "-Command", &script],
+            Duration::from_secs(15),
+        )
+        .ok_or_else(|| {
+            format!(
+                "Timed out setting private Windows DACL on {}",
+                path.display()
+            )
+        })?;
+        if !ok {
+            return Err(format!(
+                "Failed setting private Windows DACL on {}: {}",
+                path.display(),
+                err.trim()
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Creates `path` with mode `0700` on Unix or a protected private SDDL DACL on Windows,
+/// also hardening any enclosing `sds-installer-stage` parent directory chain so staged scripts
+/// are never left inside a parent directory with inherited ACLs.
+pub fn set_dir_private(path: &Path) -> Result<(), String> {
+    let mut chain = Vec::new();
+    let mut saw_stage_parent = false;
+    for anc in path.ancestors() {
+        chain.push(anc.to_path_buf());
+        if anc.file_name() == Some(std::ffi::OsStr::new("sds-installer-stage")) {
+            saw_stage_parent = true;
+            break;
+        }
+    }
+    if saw_stage_parent {
+        for dir in chain.into_iter().rev() {
+            set_dir_private_single(&dir)?;
+        }
+        return Ok(());
+    }
+    set_dir_private_single(path)
 }
 
 /// Installs or builds the Moonlight Secure Desktop client cleanly on macOS, Linux, or Windows.
@@ -534,7 +858,7 @@ pub async fn install_client(
             commands_executed_or_planned: planned,
             elevated_commands: elevated,
             logs: emit.snapshot_logs(),
-            probe_report: None,
+            ..Default::default()
         });
     }
 
@@ -542,6 +866,8 @@ pub async fn install_client(
         .prefix("sds-client-inst-")
         .tempdir()
         .map_err(|e| format!("create temp dir: {e}"))?;
+
+    let mut built_from_source_with_sign_id = false;
 
     // Resolve the payload source into either an extracted directory or a built macOS .app bundle.
     let (staged_source_path, archive_digest) = match &req.source {
@@ -592,13 +918,19 @@ pub async fn install_client(
                     "info",
                     "Building Moonlight Secure Desktop.app from source (tools/build-client-mac.sh)...",
                 );
-                run_streaming_command(
+                let mut build_envs: Vec<(&str, &str)> = Vec::new();
+                if let Some(ref id) = validated_signing_id {
+                    build_envs.push(("MAC_CODESIGN_IDENTITY", id.as_str()));
+                    built_from_source_with_sign_id = true;
+                }
+                run_streaming_command_env(
                     "bash",
                     &[
                         builder.to_str().ok_or("non-utf8 path")?,
                         mq_src.to_str().ok_or("non-utf8 path")?,
                     ],
                     Some(&root),
+                    &build_envs,
                     emit,
                     "build-client-mac",
                 )
@@ -659,10 +991,15 @@ pub async fn install_client(
     let installed = match os {
         "macos" => {
             let source_app = locate_macos_app(&staged_source_path)?;
+            let resign_id = if built_from_source_with_sign_id {
+                None
+            } else {
+                validated_signing_id.as_deref()
+            };
             let installed_path = install_macos_client_bundle(
                 &source_app,
                 &destination,
-                validated_signing_id.as_deref(),
+                resign_id,
                 req.allow_unnotarized,
                 &archive_digest,
                 &home,
@@ -734,11 +1071,13 @@ pub async fn install_client(
         commands_executed_or_planned: planned,
         elevated_commands: elevated,
         logs: emit.snapshot_logs(),
-        probe_report: None,
+        elevated_applied: true,
+        ..Default::default()
     })
 }
 
-fn extract_any_client_archive(
+/// Detects archive format by magic bytes (gzip/zip, falling back to extension) and extracts safely.
+pub fn extract_any_client_archive(
     archive: &Path,
     dest: &Path,
     allow_bundle_symlinks: bool,
@@ -747,69 +1086,154 @@ fn extract_any_client_archive(
         allow_bundle_internal_symlinks: allow_bundle_symlinks,
         ..ExtractionLimits::default()
     };
-    match detect_archive_kind(archive).map_err(|e| e.to_string())? {
-        ArchiveKind::TarGz => {
-            extract_tar_gz_safe(archive, dest, limits).map_err(|e| e.to_string())?;
+    extract_archive_auto(archive, dest, limits).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn collect_macos_sign_targets(contents_dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(contents_dir)
+        .map_err(|e| format!("read dir {}: {e}", contents_dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            continue;
         }
-        ArchiveKind::Zip => {
-            extract_zip_safe(archive, dest, limits).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            collect_macos_sign_targets(&p, out)?;
+            let is_bundle = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "framework" | "app" | "xpc" | "plugin" | "bundle"));
+            if is_bundle {
+                out.push(p);
+            }
+        } else if meta.is_file() {
+            let is_main = p.file_name().and_then(|n| n.to_str()) == Some("Moonlight")
+                && p.parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("MacOS");
+            if is_main {
+                continue;
+            }
+            if inspect_binary_header(&p).is_ok_and(|i| i.format == BinaryFormat::MachO) {
+                out.push(p);
+            }
         }
     }
     Ok(())
 }
 
-fn update_windows_junction(link: &Path, target: &Path) -> Result<PathBuf, String> {
-    #[cfg(windows)]
-    {
-        let link_esc = link.display().to_string().replace('\'', "''");
-        let target_esc = target.display().to_string().replace('\'', "''");
-        let script = format!(
-            "$ErrorActionPreference = 'Stop'; \
-             $l = '{link_esc}'; $t = '{target_esc}'; \
-             if (Test-Path -LiteralPath $l) {{ [System.IO.Directory]::Delete($l, $false) }}; \
-             New-Item -ItemType Junction -Path $l -Target $t | Out-Null"
-        );
-        let (ok, _, err) = run_cmd_timeout(
-            "powershell",
-            &["-NoProfile", "-Command", &script],
-            Duration::from_secs(15),
-        )
-        .ok_or_else(|| "PowerShell timed out updating Windows junction".to_string())?;
-        if !ok {
-            return Err(format!("Failed updating Windows current junction: {err}"));
-        }
-        Ok(link.to_path_buf())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = link;
-        Ok(target.to_path_buf())
-    }
-}
+fn resign_macos_bundle_inside_out(
+    staged_app: &Path,
+    staging_dir: &Path,
+    id: &str,
+) -> Result<(), String> {
+    let app_str = staged_app.to_str().ok_or("non-utf8 path")?;
+    let ent_file = staging_dir.join("Moonlight.entitlements.plist");
+    let ent_out = run_cmd_timeout(
+        "/usr/bin/codesign",
+        &["-d", "--entitlements", ":-", app_str],
+        Duration::from_secs(10),
+    );
+    let ent_bytes = match ent_out {
+        Some((true, stdout, _)) if stdout.contains("<plist") => stdout.into_bytes(),
+        _ => b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>\n".to_vec(),
+    };
+    write_atomic(&ent_file, &ent_bytes, false).map_err(|e| e.to_string())?;
+    let ent_str = ent_file.to_str().ok_or("non-utf8 path")?;
 
-fn find_binary_recursive(dir: &Path, names: &[&str]) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
+    let mut targets = Vec::new();
+    let contents_dir = staged_app.join("Contents");
+    if contents_dir.is_dir() {
+        collect_macos_sign_targets(&contents_dir, &mut targets)?;
+    }
+    targets.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+
+    for item in targets {
+        let item_str = item.to_str().ok_or("non-utf8 path")?;
+        let (ok, _, err) = run_cmd_timeout(
+            "/usr/bin/codesign",
+            &["--force", "--options", "runtime", "-s", id, item_str],
+            Duration::from_secs(30),
+        )
+        .ok_or_else(|| format!("codesign timed out on {item_str}"))?;
+        if !ok {
+            return Err(format!("Local codesign failed on {item_str}: {err}"));
         }
-        if meta.is_file() {
-            if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
-                if names.contains(&fname) {
-                    return Some(path);
-                }
+    }
+
+    let (ok, _, err) = run_cmd_timeout(
+        "/usr/bin/codesign",
+        &[
+            "--force",
+            "--options",
+            "runtime",
+            "--entitlements",
+            ent_str,
+            "-s",
+            id,
+            app_str,
+        ],
+        Duration::from_secs(60),
+    )
+    .ok_or_else(|| "codesign timed out on outer bundle".to_string())?;
+    if !ok {
+        return Err(format!("Local codesign failed: {err}"));
+    }
+
+    // Local self-signed certs carry no Apple Team ID; keep Hardened Runtime working with bundled Qt/Homebrew dylibs.
+    if let Some((_, dv_out, dv_err)) = run_cmd_timeout(
+        "/usr/bin/codesign",
+        &["-dv", app_str],
+        Duration::from_secs(10),
+    ) {
+        if dv_out.contains("TeamIdentifier=not set") || dv_err.contains("TeamIdentifier=not set") {
+            let (p_ok, _, p_err) = run_cmd_timeout(
+                "/usr/bin/plutil",
+                &[
+                    "-replace",
+                    "com.apple.security.cs.disable-library-validation",
+                    "-bool",
+                    "YES",
+                    ent_str,
+                ],
+                Duration::from_secs(10),
+            )
+            .ok_or_else(|| "plutil timed out updating entitlements".to_string())?;
+            if !p_ok {
+                return Err(format!("Failed updating bundle entitlements: {p_err}"));
             }
-        } else if meta.is_dir() {
-            if let Some(found) = find_binary_recursive(&path, names) {
-                return Some(found);
+            let (ok2, _, err2) = run_cmd_timeout(
+                "/usr/bin/codesign",
+                &[
+                    "--force",
+                    "--options",
+                    "runtime",
+                    "--entitlements",
+                    ent_str,
+                    "-s",
+                    id,
+                    app_str,
+                ],
+                Duration::from_secs(60),
+            )
+            .ok_or_else(|| "codesign timed out on re-signing outer bundle".to_string())?;
+            if !ok2 {
+                return Err(format!(
+                    "Local codesign failed after entitlement update: {err2}"
+                ));
             }
         }
     }
-    None
+    Ok(())
 }
 
 fn locate_macos_app(root: &Path) -> Result<PathBuf, String> {
@@ -897,10 +1321,22 @@ fn install_macos_client_bundle(
         ),
     );
 
-    let staging_dir = tempfile::Builder::new()
+    let staging_dir = match tempfile::Builder::new()
         .prefix(".sds-client-stage-")
         .tempdir_in(dest_parent)
-        .map_err(|e| format!("create same-fs staging in {}: {e}", dest_parent.display()))?;
+    {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => tempfile::Builder::new()
+            .prefix(".sds-client-stage-")
+            .tempdir()
+            .map_err(|e2| format!("create temp staging dir: {e2}"))?,
+        Err(e) => {
+            return Err(format!(
+                "create same-fs staging in {}: {e}",
+                dest_parent.display()
+            ))
+        }
+    };
     let staged_app = staging_dir.path().join("Moonlight Secure Desktop.app");
 
     let (ditto_ok, _, ditto_err) = run_cmd_timeout(
@@ -920,25 +1356,9 @@ fn install_macos_client_bundle(
         emit.emit(
             "install-client",
             "info",
-            format!("Re-signing bundle with identity {id}"),
+            format!("Re-signing bundle inside-out with identity {id}"),
         );
-        let (ok, _, err) = run_cmd_timeout(
-            "/usr/bin/codesign",
-            &[
-                "--force",
-                "--deep",
-                "--options",
-                "runtime",
-                "-s",
-                id,
-                staged_app.to_str().ok_or("non-utf8 path")?,
-            ],
-            Duration::from_secs(60),
-        )
-        .ok_or_else(|| "codesign timed out".to_string())?;
-        if !ok {
-            return Err(format!("Local codesign failed: {err}"));
-        }
+        resign_macos_bundle_inside_out(&staged_app, staging_dir.path(), id)?;
     }
 
     let (verify_ok, _, verify_err) = run_cmd_timeout(
@@ -975,24 +1395,56 @@ fn install_macos_client_bundle(
         );
     }
 
-    // Atomic swap with rollback backup
-    let backup = if destination.exists() {
-        let bak = dest_parent.join(format!(
+    // Atomic swap with rollback backup (falling back to macOS admin dialog if System /Applications requires auth)
+    let backup = destination.exists().then(|| {
+        dest_parent.join(format!(
             "Moonlight Secure Desktop.previous.{}.{}.app",
             now_unix(),
             std::process::id()
-        ));
-        fs::rename(destination, &bak).map_err(|e| format!("move previous app to backup: {e}"))?;
-        Some(bak)
-    } else {
-        None
-    };
-
-    if let Err(e) = fs::rename(&staged_app, destination) {
-        if let Some(ref bak) = backup {
-            let _ = fs::rename(bak, destination);
+        ))
+    });
+    let mut backup_moved = false;
+    let mut needs_admin_swap = false;
+    if let Some(ref bak) = backup {
+        match fs::rename(destination, bak) {
+            Ok(()) => backup_moved = true,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                needs_admin_swap = true;
+            }
+            Err(e) => return Err(format!("move previous app to backup: {e}")),
         }
-        return Err(format!("atomic install swap failed: {e}"));
+    }
+    if !needs_admin_swap {
+        match fs::rename(&staged_app, destination) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                needs_admin_swap = true;
+            }
+            Err(e) => {
+                if backup_moved {
+                    if let Some(ref bak) = backup {
+                        let _ = fs::rename(bak, destination);
+                    }
+                }
+                return Err(format!("atomic install swap failed: {e}"));
+            }
+        }
+    }
+    if needs_admin_swap {
+        emit.emit(
+            "install-client",
+            "info",
+            format!(
+                "Requesting macOS administrator authorization for {}",
+                destination.display()
+            ),
+        );
+        let admin_bak = if backup_moved {
+            None
+        } else {
+            backup.as_deref()
+        };
+        execute_macos_admin_bundle_swap(&staged_app, destination, admin_bak)?;
     }
 
     let exe_sha = compute_file_sha256(&destination.join("Contents/MacOS/Moonlight"))
@@ -1134,6 +1586,59 @@ fn install_linux_client_dir(
     Ok(destination.to_path_buf())
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks `path` and every existing ancestor component from filesystem root downward
+/// (prepending `env::current_dir()` for relative paths and skipping macOS OS-level `/var`, `/tmp`,
+/// `/etc` system symlinks) for symlinks or Windows reparse points.
+pub fn assert_not_reparse_point(path: &Path) -> Result<(), String> {
+    let resolved_rel;
+    let check_path = if path.is_relative() {
+        resolved_rel = env::current_dir()
+            .map_err(|e| format!("resolve current_dir for {}: {e}", path.display()))?
+            .join(path);
+        resolved_rel.as_path()
+    } else {
+        path
+    };
+    let mut ancestors: Vec<&Path> = check_path
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    ancestors.reverse();
+    for ancestor in ancestors {
+        #[cfg(target_os = "macos")]
+        if ancestor == Path::new("/var")
+            || ancestor == Path::new("/tmp")
+            || ancestor == Path::new("/etc")
+        {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(ancestor) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "Refusing symlink/reparse point: {}",
+                    ancestor.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn install_windows_client_dir(
     source_dir: &Path,
     install_root: &Path,
@@ -1146,7 +1651,11 @@ fn install_windows_client_dir(
     if info.format != BinaryFormat::Pe {
         return Err("Windows client Moonlight.exe is not a valid PE binary".into());
     }
-    let version_dir = install_root.join("versions").join(&archive_digest[..16]);
+    assert_not_reparse_point(install_root)?;
+    let versions_root = install_root.join("versions");
+    assert_not_reparse_point(&versions_root)?;
+    let version_dir = versions_root.join(&archive_digest[..16]);
+    assert_not_reparse_point(&version_dir)?;
     fs::create_dir_all(&version_dir).map_err(|e| format!("create version dir: {e}"))?;
     copy_dir_recursive_no_symlinks(source_dir, &version_dir)?;
 
@@ -1170,6 +1679,11 @@ fn install_windows_client_dir(
         );
     }
 
+    let exe_sha =
+        compute_file_sha256(&version_dir.join("Moonlight.exe")).map_err(|e| e.to_string())?;
+    let mut files = BTreeMap::new();
+    files.insert("Moonlight.exe".into(), exe_sha);
+
     let receipt = InstallReceipt {
         version: 1,
         component: "client".into(),
@@ -1178,7 +1692,7 @@ fn install_windows_client_dir(
         arch: current_arch().into(),
         installed_at_unix: now_unix(),
         archive_sha256: archive_digest.to_string(),
-        files: BTreeMap::new(),
+        files,
     };
     let receipt_bytes = serde_json::to_vec_pretty(&receipt).map_err(|e| e.to_string())?;
     write_atomic(
@@ -1187,7 +1701,50 @@ fn install_windows_client_dir(
         false,
     )
     .map_err(|e| e.to_string())?;
-    update_windows_junction(&install_root.join("current"), &version_dir)
+
+    // Swap `current` directory junction atomically on Windows with rollback backup so preflight & shortcuts find current\Moonlight.exe.
+    if current_os() == "windows" {
+        let current_link = install_root.join("current");
+        let cur_q = current_link.display().to_string().replace('\'', "''");
+        let ver_q = version_dir.display().to_string().replace('\'', "''");
+        let pid = std::process::id();
+        let next_link = install_root.join(format!(".current-next-{pid}"));
+        let old_link = install_root.join(format!(".current-old-{pid}"));
+        let next_q = next_link.display().to_string().replace('\'', "''");
+        let old_q = old_link.display().to_string().replace('\'', "''");
+        let ps = format!(
+            "$ErrorActionPreference='Stop'; \
+             $hadCur = Test-Path -LiteralPath '{cur_q}'; \
+             if ($hadCur) {{ \
+                 $it = Get-Item -LiteralPath '{cur_q}' -Force; \
+                 if (($it.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {{ throw 'Refusing non-junction current dir' }}; \
+             }}; \
+             New-Item -ItemType Junction -Path '{next_q}' -Target '{ver_q}' | Out-Null; \
+             try {{ \
+                 if ($hadCur) {{ [IO.Directory]::Move('{cur_q}', '{old_q}') }}; \
+                 [IO.Directory]::Move('{next_q}', '{cur_q}'); \
+             }} catch {{ \
+                 if ($hadCur -and -not (Test-Path -LiteralPath '{cur_q}') -and (Test-Path -LiteralPath '{old_q}')) {{ \
+                     [IO.Directory]::Move('{old_q}', '{cur_q}'); \
+                 }}; \
+                 if (Test-Path -LiteralPath '{next_q}') {{ Remove-Item -LiteralPath '{next_q}' -Force -ErrorAction SilentlyContinue }}; \
+                 throw; \
+             }}; \
+             if (Test-Path -LiteralPath '{old_q}') {{ Remove-Item -LiteralPath '{old_q}' -Force -ErrorAction SilentlyContinue }}"
+        );
+        let (ok, _, err) = run_cmd_timeout(
+            "powershell",
+            &["-NoProfile", "-Command", &ps],
+            Duration::from_secs(15),
+        )
+        .ok_or_else(|| "Timed out updating Windows current junction".to_string())?;
+        if !ok {
+            return Err(format!("Failed updating Windows current junction: {err}"));
+        }
+        return Ok(current_link);
+    }
+
+    Ok(version_dir)
 }
 
 fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1196,8 +1753,11 @@ fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> 
         let entry = entry.map_err(|e| e.to_string())?;
         let p = entry.path();
         let meta = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
-        if meta.file_type().is_symlink() {
-            return Err(format!("Refusing symlink in payload: {}", p.display()));
+        if is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "Refusing symlink/reparse point in payload: {}",
+                p.display()
+            ));
         }
         let target = dst.join(entry.file_name());
         if meta.is_dir() {
@@ -1215,34 +1775,1288 @@ fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), String> 
     Ok(())
 }
 
-fn host_dep_roles(profile: HostProfileKind, from_source: bool) -> Vec<DependencyRole> {
-    let mut roles = vec![match profile {
-        HostProfileKind::LinuxVirtualX11 => DependencyRole::HostVirtual,
-        HostProfileKind::LinuxPhysicalX11 => DependencyRole::HostPhysical,
-        HostProfileKind::WindowsHost => DependencyRole::HostWindows,
-    }];
-    if from_source && profile != HostProfileKind::WindowsHost {
-        roles.push(DependencyRole::HostBuild);
+/// Removes a stale manual `50-no-new-privileges.conf` drop-in from virtual display service drop-in dirs
+/// (`<instance>-display.service.d` and `<instance>-wayland.service.d`) when `allow-sudo` is selected,
+/// refusing to follow symlinked drop-in directories.
+pub fn remove_stale_nnp_dropin(
+    home: &Path,
+    instance_name: &str,
+    emit: &ProgressEmitter,
+) -> Result<bool, String> {
+    let instance = validate_instance_name(instance_name).map_err(|e| e.to_string())?;
+    let mut removed_any = false;
+    for suffix in ["display", "wayland"] {
+        let dropin_dir = home
+            .join(".config/systemd/user")
+            .join(format!("{instance}-{suffix}.service.d"));
+        match fs::symlink_metadata(&dropin_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing symlinked systemd drop-in directory at {}",
+                        dropin_dir.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("inspect drop-in dir {}: {e}", dropin_dir.display())),
+        }
+
+        let dropin_file = dropin_dir.join("50-no-new-privileges.conf");
+        match fs::symlink_metadata(&dropin_file) {
+            Ok(_) => {
+                fs::remove_file(&dropin_file)
+                    .map_err(|e| format!("remove stale drop-in {}: {e}", dropin_file.display()))?;
+                emit.emit(
+                    "install-host",
+                    "info",
+                    format!(
+                        "Removed stale NoNewPrivileges drop-in {}",
+                        dropin_file.display()
+                    ),
+                );
+                removed_any = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("inspect drop-in {}: {e}", dropin_file.display())),
+        }
     }
-    roles
+    Ok(removed_any)
+}
+
+const MANAGEABLE_SUNSHINE_DISPLAY_DROPINS: &[&str] = &[
+    "30-private-x11-input.conf",
+    "35-private-wayland-input.conf",
+    "36-dual-display-default.conf",
+    "36-dual-display-wayland-default.conf",
+];
+
+/// Returns filenames of obsolete Sunshine display/input drop-ins under
+/// `<instance>-sunshine.service.d/` that are not part of `bundle`.
+pub fn stale_sunshine_display_dropins(bundle: &GeneratedBundle) -> Vec<&'static str> {
+    if bundle.profile == HostProfileKind::WindowsHost {
+        return Vec::new();
+    }
+    let dropin_suffix_prefix = format!("/{}-sunshine.service.d/", bundle.instance_name);
+    MANAGEABLE_SUNSHINE_DISPLAY_DROPINS
+        .iter()
+        .copied()
+        .filter(|name| {
+            let suffix = format!("{dropin_suffix_prefix}{name}");
+            !bundle
+                .files
+                .values()
+                .any(|f| f.target_hint.ends_with(&suffix))
+        })
+        .collect()
+}
+
+/// Removes obsolete Sunshine display/input drop-ins from `<instance>-sunshine.service.d/`
+/// when switching profiles or disabling dual-display, refusing symlinked drop-in directories.
+pub fn remove_stale_sunshine_dropins(
+    home: &Path,
+    bundle: &GeneratedBundle,
+    emit: &ProgressEmitter,
+) -> Result<Vec<String>, String> {
+    let stale = stale_sunshine_display_dropins(bundle);
+    if stale.is_empty() {
+        return Ok(Vec::new());
+    }
+    let instance = validate_instance_name(&bundle.instance_name).map_err(|e| e.to_string())?;
+    let dropin_dir = home
+        .join(".config/systemd/user")
+        .join(format!("{instance}-sunshine.service.d"));
+    match fs::symlink_metadata(&dropin_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing symlinked systemd drop-in directory at {}",
+                    dropin_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("inspect drop-in dir {}: {e}", dropin_dir.display())),
+    }
+
+    let mut removed = Vec::new();
+    for name in stale {
+        let dropin_file = dropin_dir.join(name);
+        match fs::symlink_metadata(&dropin_file) {
+            Ok(_) => {
+                fs::remove_file(&dropin_file)
+                    .map_err(|e| format!("remove stale drop-in {}: {e}", dropin_file.display()))?;
+                emit.emit(
+                    "install-host",
+                    "info",
+                    format!(
+                        "Removed obsolete Sunshine drop-in {}",
+                        dropin_file.display()
+                    ),
+                );
+                removed.push(name.to_string());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("inspect drop-in {}: {e}", dropin_file.display())),
+        }
+    }
+    Ok(removed)
+}
+
+fn copy_linux_build_assets(
+    build_assets: &Path,
+    shaders_fallback: &Path,
+    dst: &Path,
+) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(build_assets)
+        .map_err(|e| format!("read dir {}: {e}", build_assets.display()))?
+    {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        let name = entry.file_name();
+        let meta = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+        let target = dst.join(&name);
+        if meta.file_type().is_symlink() {
+            if name == "shaders" && shaders_fallback.is_dir() {
+                copy_dir_recursive_no_symlinks(shaders_fallback, &target)?;
+                continue;
+            }
+            return Err(format!(
+                "Refusing unexpected symlink in build assets: {}",
+                p.display()
+            ));
+        }
+        if meta.is_dir() {
+            copy_linux_build_assets(&p, shaders_fallback, &target)?;
+        } else if meta.is_file() {
+            fs::copy(&p, &target).map_err(|e| format!("copy {}: {e}", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates and stages the compiled Linux `sunshine` ELF binary and `assets/` from a
+/// `--from-source` build tree into `stage_dir`, failing if `build/sunshine` was not produced.
+pub fn stage_linux_source_build_payload(
+    sunshine_src: &Path,
+    stage_dir: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let built_bin = sunshine_src.join("build/sunshine");
+    if !built_bin.is_file() {
+        return Err(format!(
+            "Docker Sunshine build completed without producing binary at {}",
+            built_bin.display()
+        ));
+    }
+    let info = inspect_binary_header(&built_bin).map_err(|e| e.to_string())?;
+    if info.format != BinaryFormat::Elf {
+        return Err(format!(
+            "Built Sunshine binary {} has unexpected format {:?} (expected Elf)",
+            built_bin.display(),
+            info.format
+        ));
+    }
+
+    if stage_dir.exists() {
+        fs::remove_dir_all(stage_dir)
+            .map_err(|e| format!("clean source payload stage {}: {e}", stage_dir.display()))?;
+    }
+    set_dir_private(stage_dir)?;
+    let staged_bin = stage_dir.join("sunshine");
+    fs::copy(&built_bin, &staged_bin).map_err(|e| format!("stage built sunshine binary: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod staged sunshine: {e}"))?;
+    }
+
+    let staged_assets = stage_dir.join("assets");
+    let cpack_share = sunshine_src
+        .join("build/cpack_artifacts/_CPack_Packages/Linux/DEB/sunshine/usr/share/sunshine");
+    let build_assets = sunshine_src.join("build/assets");
+    let shaders_fallback = sunshine_src.join("src_assets/linux/assets/shaders");
+    let has_assets = if cpack_share.is_dir() {
+        copy_dir_recursive_no_symlinks(&cpack_share, &staged_assets)?;
+        true
+    } else if build_assets.is_dir() {
+        copy_linux_build_assets(&build_assets, &shaders_fallback, &staged_assets)?;
+        true
+    } else {
+        false
+    };
+
+    Ok((staged_bin, has_assets.then_some(staged_assets)))
+}
+
+fn build_linux_host_payload_install_cmds(
+    install_dir: &str,
+    bin_path: &Path,
+    assets_opt: Option<&Path>,
+) -> Vec<String> {
+    let install_bin = format!("{install_dir}/sunshine");
+    let install_assets = format!("{install_dir}/assets");
+    let mut cmds = vec![
+        format!(
+            "sudo install -d -m 0755 {}",
+            shell_single_quote(install_dir)
+        ),
+        format!(
+            "sudo install -D -m 0755 {} {}",
+            shell_single_quote(&bin_path.display().to_string()),
+            shell_single_quote(&install_bin)
+        ),
+    ];
+    if let Some(assets_dir) = assets_opt {
+        cmds.push(format!(
+            "sudo rm -rf -- {} && sudo cp -R -- {} {}",
+            shell_single_quote(&install_assets),
+            shell_single_quote(&assets_dir.display().to_string()),
+            shell_single_quote(&install_assets)
+        ));
+    }
+    cmds
+}
+
+/// Discovered host binary and sibling runtime artifacts from an extracted payload.
+#[derive(Debug, Clone)]
+pub struct LocatedHostPayload {
+    pub bin_path: PathBuf,
+    pub assets_dir: Option<PathBuf>,
+    pub extra_dlls: Vec<PathBuf>,
+    pub tools_dir: Option<PathBuf>,
+    pub scripts_dir: Option<PathBuf>,
+}
+
+fn collect_sibling_dlls(parent: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    let Some(dir) = parent else {
+        return Ok(Vec::new());
+    };
+    assert_not_reparse_point(dir)?;
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("read payload dir {}: {e}", dir.display())),
+    };
+    let mut dlls = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read payload entry in {}: {e}", dir.display()))?;
+        let cand = entry.path();
+        let is_dll_ext = cand
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+        if !is_dll_ext {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&cand)
+            .map_err(|e| format!("inspect sibling DLL {}: {e}", cand.display()))?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "Refusing symlink/reparse point in payload: {}",
+                cand.display()
+            ));
+        }
+        assert_not_reparse_point(&cand)?;
+        if meta.is_file() {
+            dlls.push(cand);
+        }
+    }
+    dlls.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(dlls)
+}
+
+fn checked_sibling_dir(parent: Option<&Path>, name: &str) -> Result<Option<PathBuf>, String> {
+    let Some(dir) = parent else {
+        return Ok(None);
+    };
+    let cand = dir.join(name);
+    if fs::symlink_metadata(&cand).is_err() {
+        return Ok(None);
+    }
+    assert_not_reparse_point(&cand)?;
+    if cand.is_dir() {
+        Ok(Some(cand))
+    } else {
+        Ok(None)
+    }
+}
+
+struct StagedTargetSwap {
+    dest: PathBuf,
+    bak: Option<PathBuf>,
+    is_dir: bool,
+}
+
+#[derive(Debug)]
+enum PayloadInstallError {
+    PermissionDenied(String),
+    Other(String),
+}
+
+impl PayloadInstallError {
+    fn from_io(context: String, err: std::io::Error) -> Self {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            Self::PermissionDenied(format!("{context}: {err}"))
+        } else {
+            Self::Other(format!("{context}: {err}"))
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::PermissionDenied(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+fn rollback_windows_staged_swaps(swaps: Vec<StagedTargetSwap>) {
+    for swap in swaps.into_iter().rev() {
+        if let Ok(meta) = fs::symlink_metadata(&swap.dest) {
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(&swap.dest);
+            } else {
+                let _ = fs::remove_file(&swap.dest);
+            }
+        }
+        if let Some(bak) = swap.bak {
+            let _ = fs::rename(&bak, &swap.dest);
+        }
+    }
+}
+
+fn cleanup_windows_staged_backups(swaps: Vec<StagedTargetSwap>) {
+    for swap in swaps {
+        if let Some(bak) = swap.bak {
+            if swap.is_dir {
+                let _ = fs::remove_dir_all(&bak);
+            } else {
+                let _ = fs::remove_file(&bak);
+            }
+        }
+    }
+}
+
+fn remove_existing_path(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn copy_dir_recursive_no_symlinks_typed(src: &Path, dst: &Path) -> Result<(), PayloadInstallError> {
+    fs::create_dir_all(dst)
+        .map_err(|e| PayloadInstallError::from_io(format!("create dir {}", dst.display()), e))?;
+    for entry in fs::read_dir(src)
+        .map_err(|e| PayloadInstallError::Other(format!("read dir {}: {e}", src.display())))?
+    {
+        let entry = entry.map_err(|e| PayloadInstallError::Other(e.to_string()))?;
+        let p = entry.path();
+        let meta =
+            fs::symlink_metadata(&p).map_err(|e| PayloadInstallError::Other(e.to_string()))?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(PayloadInstallError::Other(format!(
+                "Refusing symlink/reparse point in payload: {}",
+                p.display()
+            )));
+        }
+        let target = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive_no_symlinks_typed(&p, &target)?;
+        } else if meta.is_file() {
+            fs::copy(&p, &target)
+                .map_err(|e| PayloadInstallError::from_io(format!("copy {}", p.display()), e))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o755;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn install_windows_staged_file(
+    src_file: &Path,
+    dest_file: &Path,
+    label: &str,
+    emit: &ProgressEmitter,
+) -> Result<StagedTargetSwap, PayloadInstallError> {
+    assert_not_reparse_point(src_file).map_err(PayloadInstallError::Other)?;
+    assert_not_reparse_point(dest_file).map_err(PayloadInstallError::Other)?;
+    let parent = dest_file.parent().ok_or_else(|| {
+        PayloadInstallError::Other(format!("missing parent dir for {}", dest_file.display()))
+    })?;
+    let pid = std::process::id();
+    let tmp_file = parent.join(format!(".{label}.tmp.{pid}"));
+    assert_not_reparse_point(&tmp_file).map_err(PayloadInstallError::Other)?;
+    remove_existing_path(&tmp_file);
+    fs::copy(src_file, &tmp_file).map_err(|e| {
+        PayloadInstallError::from_io(format!("copy {label} to {}", tmp_file.display()), e)
+    })?;
+    let existing_meta = fs::symlink_metadata(dest_file).ok();
+    let prev_is_dir = existing_meta.as_ref().is_some_and(|m| m.is_dir());
+    let bak = if existing_meta.is_some() {
+        let bak_file = parent.join(format!(".{label}.bak.{pid}"));
+        assert_not_reparse_point(&bak_file).map_err(PayloadInstallError::Other)?;
+        remove_existing_path(&bak_file);
+        if let Err(e) = fs::rename(dest_file, &bak_file) {
+            let _ = fs::remove_file(&tmp_file);
+            return Err(PayloadInstallError::from_io(
+                format!("backup existing {label}"),
+                e,
+            ));
+        }
+        if let Err(e) = fs::rename(&tmp_file, dest_file) {
+            let _ = fs::rename(&bak_file, dest_file);
+            let _ = fs::remove_file(&tmp_file);
+            return Err(PayloadInstallError::from_io(
+                format!("install {label} to {}", dest_file.display()),
+                e,
+            ));
+        }
+        Some(bak_file)
+    } else {
+        if let Err(e) = fs::rename(&tmp_file, dest_file) {
+            let _ = fs::remove_file(&tmp_file);
+            return Err(PayloadInstallError::from_io(
+                format!("install {label} to {}", dest_file.display()),
+                e,
+            ));
+        }
+        None
+    };
+    emit.emit(
+        "install-host",
+        "info",
+        format!("Installed Windows host {label} {}", dest_file.display()),
+    );
+    Ok(StagedTargetSwap {
+        dest: dest_file.to_path_buf(),
+        bak,
+        is_dir: prev_is_dir,
+    })
+}
+
+fn install_windows_staged_dir(
+    src_dir: &Path,
+    dest_dir: &Path,
+    label: &str,
+    emit: &ProgressEmitter,
+) -> Result<StagedTargetSwap, PayloadInstallError> {
+    assert_not_reparse_point(src_dir).map_err(PayloadInstallError::Other)?;
+    assert_not_reparse_point(dest_dir).map_err(PayloadInstallError::Other)?;
+    let parent = dest_dir.parent().ok_or_else(|| {
+        PayloadInstallError::Other(format!("missing parent dir for {}", dest_dir.display()))
+    })?;
+    let pid = std::process::id();
+    let staging_dir = parent.join(format!(".{label}.tmp.{pid}"));
+    assert_not_reparse_point(&staging_dir).map_err(PayloadInstallError::Other)?;
+    remove_existing_path(&staging_dir);
+    if let Err(e) = copy_dir_recursive_no_symlinks_typed(src_dir, &staging_dir) {
+        if assert_not_reparse_point(&staging_dir).is_ok() {
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
+        return Err(e);
+    }
+    let existing_meta = fs::symlink_metadata(dest_dir).ok();
+    let prev_is_dir = existing_meta.as_ref().map(|m| m.is_dir()).unwrap_or(true);
+    let bak = if existing_meta.is_some() {
+        let backup_dir = parent.join(format!(".{label}.bak.{pid}"));
+        assert_not_reparse_point(&backup_dir).map_err(PayloadInstallError::Other)?;
+        remove_existing_path(&backup_dir);
+        if let Err(e) = fs::rename(dest_dir, &backup_dir) {
+            if assert_not_reparse_point(&staging_dir).is_ok() {
+                let _ = fs::remove_dir_all(&staging_dir);
+            }
+            return Err(PayloadInstallError::from_io(
+                format!("backup existing {label}"),
+                e,
+            ));
+        }
+        if let Err(e) = fs::rename(&staging_dir, dest_dir) {
+            let _ = fs::rename(&backup_dir, dest_dir);
+            if assert_not_reparse_point(&staging_dir).is_ok() {
+                let _ = fs::remove_dir_all(&staging_dir);
+            }
+            return Err(PayloadInstallError::from_io(
+                format!("install {label} to {}", dest_dir.display()),
+                e,
+            ));
+        }
+        Some(backup_dir)
+    } else {
+        if let Err(e) = fs::rename(&staging_dir, dest_dir) {
+            if assert_not_reparse_point(&staging_dir).is_ok() {
+                let _ = fs::remove_dir_all(&staging_dir);
+            }
+            return Err(PayloadInstallError::from_io(
+                format!("install {label} to {}", dest_dir.display()),
+                e,
+            ));
+        }
+        None
+    };
+    emit.emit(
+        "install-host",
+        "info",
+        format!("Installed Windows host {label} {}", dest_dir.display()),
+    );
+    Ok(StagedTargetSwap {
+        dest: dest_dir.to_path_buf(),
+        bak,
+        is_dir: prev_is_dir,
+    })
+}
+
+fn validate_safe_dll_filename(dll_path: &Path) -> Result<String, String> {
+    let name = dll_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Non-UTF-8 DLL filename {}", dll_path.display()))?;
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':', '\0', '\r', '\n'])
+        || !Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+    {
+        return Err(format!("Unsafe sibling DLL filename '{name}'"));
+    }
+    Ok(name.to_string())
+}
+
+fn try_install_windows_host_payload_bundle(
+    payload: &LocatedHostPayload,
+    install_dir: &Path,
+    emit: &ProgressEmitter,
+) -> Result<(), PayloadInstallError> {
+    assert_not_reparse_point(install_dir).map_err(PayloadInstallError::Other)?;
+    fs::create_dir_all(install_dir).map_err(|e| {
+        PayloadInstallError::from_io(
+            format!("create Windows host install dir {}", install_dir.display()),
+            e,
+        )
+    })?;
+    assert_not_reparse_point(install_dir).map_err(PayloadInstallError::Other)?;
+    let mut swaps = Vec::new();
+    let mut run = || -> Result<(), PayloadInstallError> {
+        swaps.push(install_windows_staged_file(
+            &payload.bin_path,
+            &install_dir.join("sunshine.exe"),
+            "sunshine.exe",
+            emit,
+        )?);
+        for dll in &payload.extra_dlls {
+            let dll_name = validate_safe_dll_filename(dll).map_err(PayloadInstallError::Other)?;
+            swaps.push(install_windows_staged_file(
+                dll,
+                &install_dir.join(&dll_name),
+                &dll_name,
+                emit,
+            )?);
+        }
+        for (label, src_opt) in [
+            ("assets", payload.assets_dir.as_deref()),
+            ("tools", payload.tools_dir.as_deref()),
+            ("scripts", payload.scripts_dir.as_deref()),
+        ] {
+            if let Some(src_dir) = src_opt {
+                swaps.push(install_windows_staged_dir(
+                    src_dir,
+                    &install_dir.join(label),
+                    label,
+                    emit,
+                )?);
+            }
+        }
+        Ok(())
+    };
+    if let Err(err) = run() {
+        rollback_windows_staged_swaps(swaps);
+        return Err(err);
+    }
+    cleanup_windows_staged_backups(swaps);
+    Ok(())
+}
+
+/// Installs verified Windows `sunshine.exe` and sibling runtime artifacts (`*.dll`,
+/// `assets/`, `tools/`, `scripts/`) into `install_dir` with symlink/reparse checks and rollback.
+pub fn install_windows_host_payload_bundle(
+    payload: &LocatedHostPayload,
+    install_dir: &Path,
+    emit: &ProgressEmitter,
+) -> Result<(), String> {
+    try_install_windows_host_payload_bundle(payload, install_dir, emit)
+        .map_err(PayloadInstallError::into_message)
+}
+
+/// Staged Windows host payload bundle whose final swap into `dest_install_dir` requires UAC elevation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredWindowsPayload {
+    pub staged_dir: PathBuf,
+    pub dest_install_dir: PathBuf,
+    pub dll_names: Vec<String>,
+    pub has_assets: bool,
+    pub has_tools: bool,
+    pub has_scripts: bool,
+}
+
+/// Invoking unprivileged Windows user context passed through UAC (`-InstallDir`, `-TargetUserProfile`, `-TargetUserSid`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsTargetUserContext {
+    pub expanded_install_dir: PathBuf,
+    pub user_profile: PathBuf,
+    pub user_sid: Option<String>,
+}
+
+/// Attempts direct Windows payload bundle installation into `install_dir`; when blocked by
+/// `io::ErrorKind::PermissionDenied` (e.g. `%PROGRAMFILES%\Sunshine`), stages the verified
+/// symlink-free bundle under `stage_root/payload-stage` for atomic UAC installation.
+pub fn install_windows_host_payload_bundle_or_defer(
+    payload: &LocatedHostPayload,
+    install_dir: &Path,
+    stage_root: &Path,
+    emit: &ProgressEmitter,
+) -> Result<Option<DeferredWindowsPayload>, String> {
+    match try_install_windows_host_payload_bundle(payload, install_dir, emit) {
+        Ok(()) => Ok(None),
+        Err(PayloadInstallError::Other(err)) => Err(err),
+        Err(PayloadInstallError::PermissionDenied(err)) => {
+            emit.emit(
+                "install-host",
+                "warn",
+                format!(
+                    "Deferring Windows payload bundle install into {} until UAC elevation: {err}",
+                    install_dir.display()
+                ),
+            );
+            let payload_stage = stage_root.join("payload-stage");
+            assert_not_reparse_point(&payload_stage)?;
+            if payload_stage.exists() {
+                fs::remove_dir_all(&payload_stage).map_err(|e| {
+                    format!(
+                        "clean deferred payload stage {}: {e}",
+                        payload_stage.display()
+                    )
+                })?;
+            }
+            set_dir_private(&payload_stage)?;
+
+            assert_not_reparse_point(&payload.bin_path)?;
+            let bin_meta = fs::symlink_metadata(&payload.bin_path)
+                .map_err(|e| format!("inspect {}: {e}", payload.bin_path.display()))?;
+            if is_symlink_or_reparse(&bin_meta) {
+                return Err(format!(
+                    "Refusing symlink/reparse point in payload: {}",
+                    payload.bin_path.display()
+                ));
+            }
+            fs::copy(&payload.bin_path, payload_stage.join("sunshine.exe"))
+                .map_err(|e| format!("stage sunshine.exe: {e}"))?;
+
+            let mut dll_names = Vec::new();
+            for dll in &payload.extra_dlls {
+                assert_not_reparse_point(dll)?;
+                let meta = fs::symlink_metadata(dll)
+                    .map_err(|e| format!("inspect {}: {e}", dll.display()))?;
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!(
+                        "Refusing symlink/reparse point in payload: {}",
+                        dll.display()
+                    ));
+                }
+                let dll_name = validate_safe_dll_filename(dll)?;
+                fs::copy(dll, payload_stage.join(&dll_name))
+                    .map_err(|e| format!("stage {dll_name}: {e}"))?;
+                dll_names.push(dll_name);
+            }
+
+            let mut has_assets = false;
+            let mut has_tools = false;
+            let mut has_scripts = false;
+            for (label, src_opt, flag) in [
+                ("assets", payload.assets_dir.as_deref(), &mut has_assets),
+                ("tools", payload.tools_dir.as_deref(), &mut has_tools),
+                ("scripts", payload.scripts_dir.as_deref(), &mut has_scripts),
+            ] {
+                if let Some(src_dir) = src_opt {
+                    assert_not_reparse_point(src_dir)?;
+                    copy_dir_recursive_no_symlinks(src_dir, &payload_stage.join(label))?;
+                    *flag = true;
+                }
+            }
+
+            Ok(Some(DeferredWindowsPayload {
+                staged_dir: payload_stage,
+                dest_install_dir: install_dir.to_path_buf(),
+                dll_names,
+                has_assets,
+                has_tools,
+                has_scripts,
+            }))
+        }
+    }
+}
+
+/// Installs verified Windows `sunshine.exe`, optional `assets/`, and any sibling runtime
+/// artifacts (`*.dll`, `tools/`, `scripts/`) into `install_dir`.
+pub fn install_windows_host_payload(
+    bin_path: &Path,
+    assets_opt: Option<&Path>,
+    install_dir: &Path,
+    emit: &ProgressEmitter,
+) -> Result<(), String> {
+    let parent = bin_path.parent();
+    let payload = LocatedHostPayload {
+        bin_path: bin_path.to_path_buf(),
+        assets_dir: assets_opt.map(Path::to_path_buf),
+        extra_dlls: collect_sibling_dlls(parent)?,
+        tools_dir: checked_sibling_dir(parent, "tools")?,
+        scripts_dir: checked_sibling_dir(parent, "scripts")?,
+    };
+    install_windows_host_payload_bundle(&payload, install_dir, emit)
+}
+
+/// Locates the host executable and sibling runtime artifacts (`assets/`, `*.dll`, `tools/`, `scripts/`).
+pub fn locate_host_payload_paths(
+    root: &Path,
+    exe_name: &str,
+    expected_format: &BinaryFormat,
+) -> Result<LocatedHostPayload, String> {
+    let mut candidates = vec![root.join(exe_name)];
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let sub = entry.path();
+            if sub.is_dir() && !fs::symlink_metadata(&sub).is_ok_and(|m| is_symlink_or_reparse(&m))
+            {
+                candidates.push(sub.join(exe_name));
+            }
+        }
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            assert_not_reparse_point(&cand)?;
+            let info = inspect_binary_header(&cand).map_err(|e| e.to_string())?;
+            if info.format != *expected_format {
+                return Err(format!(
+                    "Host payload {} has unexpected binary format {:?} (expected {:?})",
+                    cand.display(),
+                    info.format,
+                    expected_format
+                ));
+            }
+            let parent = cand.parent();
+            return Ok(LocatedHostPayload {
+                assets_dir: checked_sibling_dir(parent, "assets")?,
+                extra_dlls: collect_sibling_dlls(parent)?,
+                tools_dir: checked_sibling_dir(parent, "tools")?,
+                scripts_dir: checked_sibling_dir(parent, "scripts")?,
+                bin_path: cand,
+            });
+        }
+    }
+    Err(format!(
+        "Host payload missing '{exe_name}' executable under {}",
+        root.display()
+    ))
+}
+
+/// Staged generated file whose final destination write requires Windows UAC elevation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredGeneratedFile {
+    pub staged_path: PathBuf,
+    pub dest_path: PathBuf,
+    pub preserve_if_exists: bool,
+}
+
+fn ps_single_quote_str(raw: &str) -> Result<String, String> {
+    if raw.contains(['\0', '\r', '\n']) {
+        return Err(format!("Control characters not allowed in value {raw}"));
+    }
+    Ok(format!("'{}'", raw.replace('\'', "''")))
+}
+
+fn ps_single_quote(path: &Path) -> Result<String, String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("Non-UTF-8 path {}", path.display()))?;
+    ps_single_quote_str(raw)
+}
+
+/// Renders an elevated PowerShell wrapper (`run-windows-elevated-install.ps1`) that atomically
+/// installs a deferred payload bundle (with bundle-level `.bak` rollback and reparse checks) and
+/// deferred generated files (using `[IO.Directory]::CreateDirectory`, never `New-Item -Path`)
+/// before invoking `configure_script` with optional over-the-shoulder target user arguments.
+pub fn render_windows_elevated_install_script(
+    deferred_payload: Option<&DeferredWindowsPayload>,
+    deferred: &[DeferredGeneratedFile],
+    configure_script: &Path,
+    target_user: Option<&WindowsTargetUserContext>,
+) -> Result<String, String> {
+    let mut ps = String::from(
+        "$ErrorActionPreference = 'Stop'\n\
+         Set-StrictMode -Version Latest\n\n\
+         function Assert-NotReparsePoint([string]$TargetPath) {\n\
+         \x20   $cur = [System.IO.Path]::GetFullPath($TargetPath)\n\
+         \x20   while (-not [string]::IsNullOrEmpty($cur)) {\n\
+         \x20       $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue\n\
+         \x20       if ($null -ne $item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {\n\
+         \x20           throw \"Refusing Windows reparse point: $cur\"\n\
+         \x20       }\n\
+         \x20       $parent = Split-Path -Parent $cur\n\
+         \x20       if ($parent -eq $cur) { break }\n\
+         \x20       $cur = $parent\n\
+         \x20   }\n\
+         }\n\n\
+         function Clear-ReadOnlyAndRemoveReparseLinks([string]$DirPath) {\n\
+         \x20   foreach ($child in @(Get-ChildItem -LiteralPath $DirPath -Force)) {\n\
+         \x20       if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {\n\
+         \x20           if ($child.PSIsContainer) {\n\
+         \x20               [IO.Directory]::Delete($child.FullName, $false)\n\
+         \x20           } else {\n\
+         \x20               [IO.File]::Delete($child.FullName)\n\
+         \x20           }\n\
+         \x20           continue\n\
+         \x20       }\n\
+         \x20       if ($child.PSIsContainer) {\n\
+         \x20           Clear-ReadOnlyAndRemoveReparseLinks $child.FullName\n\
+         \x20       }\n\
+         \x20       if (($child.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {\n\
+         \x20           $child.Attributes = ($child.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly))\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n\n\
+         function Remove-LiteralTarget([string]$PathToRemove) {\n\
+         \x20   $item = Get-Item -LiteralPath $PathToRemove -Force -ErrorAction SilentlyContinue\n\
+         \x20   if ($null -eq $item) { return }\n\
+         \x20   if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {\n\
+         \x20       if ($item.PSIsContainer) {\n\
+         \x20           [IO.Directory]::Delete($item.FullName, $false)\n\
+         \x20       } else {\n\
+         \x20           [IO.File]::Delete($item.FullName)\n\
+         \x20       }\n\
+         \x20       return\n\
+         \x20   }\n\
+         \x20   if ($item.PSIsContainer) {\n\
+         \x20       Clear-ReadOnlyAndRemoveReparseLinks $item.FullName\n\
+         \x20       if (($item.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {\n\
+         \x20           $item.Attributes = ($item.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly))\n\
+         \x20       }\n\
+         \x20       [IO.Directory]::Delete($item.FullName, $true)\n\
+         \x20   } else {\n\
+         \x20       if (($item.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {\n\
+         \x20           $item.Attributes = ($item.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly))\n\
+         \x20       }\n\
+         \x20       [IO.File]::Delete($item.FullName)\n\
+         \x20   }\n\
+         }\n\n\
+         function Copy-TreeNoReparse([string]$SrcDir, [string]$DstDir) {\n\
+         \x20   Assert-NotReparsePoint $SrcDir\n\
+         \x20   [IO.Directory]::CreateDirectory($DstDir) | Out-Null\n\
+         \x20   Assert-NotReparsePoint $DstDir\n\
+         \x20   foreach ($child in @(Get-ChildItem -LiteralPath $SrcDir -Force)) {\n\
+         \x20       if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {\n\
+         \x20           throw \"Refusing Windows reparse point in staged payload: $($child.FullName)\"\n\
+         \x20       }\n\
+         \x20       $target = Join-Path $DstDir $child.Name\n\
+         \x20       if ($child.PSIsContainer) {\n\
+         \x20           Copy-TreeNoReparse $child.FullName $target\n\
+         \x20       } else {\n\
+         \x20           [IO.File]::Copy($child.FullName, $target, $true)\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n\n\
+         function Install-DeferredPayloadBundle([string]$StagedDir, [string]$InstallDir, [string[]]$PayloadFiles, [string[]]$PayloadDirs) {\n\
+         \x20   Assert-NotReparsePoint $StagedDir\n\
+         \x20   Assert-NotReparsePoint $InstallDir\n\
+         \x20   foreach ($entry in @(Get-ChildItem -LiteralPath $StagedDir -Force -Recurse)) {\n\
+         \x20       if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {\n\
+         \x20           throw \"Refusing Windows reparse point in staged payload: $($entry.FullName)\"\n\
+         \x20       }\n\
+         \x20   }\n\
+         \x20   [IO.Directory]::CreateDirectory($InstallDir) | Out-Null\n\
+         \x20   Assert-NotReparsePoint $InstallDir\n\
+         \x20   $swaps = New-Object 'System.Collections.Generic.List[hashtable]'\n\
+         \x20   try {\n\
+         \x20       foreach ($name in $PayloadFiles) {\n\
+         \x20           $src = Join-Path $StagedDir $name\n\
+         \x20           $dest = Join-Path $InstallDir $name\n\
+         \x20           Assert-NotReparsePoint $src\n\
+         \x20           Assert-NotReparsePoint $dest\n\
+         \x20           $tmp = Join-Path $InstallDir ('.' + $name + '.tmp.' + $PID)\n\
+         \x20           Assert-NotReparsePoint $tmp\n\
+         \x20           Remove-LiteralTarget $tmp\n\
+         \x20           [IO.File]::Copy($src, $tmp, $true)\n\
+         \x20           if (Test-Path -LiteralPath $dest) {\n\
+         \x20               $bak = Join-Path $InstallDir ('.' + $name + '.bak.' + $PID)\n\
+         \x20               Assert-NotReparsePoint $bak\n\
+         \x20               $prevIsDir = Test-Path -LiteralPath $dest -PathType Container\n\
+         \x20               Remove-LiteralTarget $bak\n\
+         \x20               if ($prevIsDir) { [IO.Directory]::Move($dest, $bak) } else { [IO.File]::Move($dest, $bak) }\n\
+         \x20               try {\n\
+         \x20                   [IO.File]::Move($tmp, $dest)\n\
+         \x20               } catch {\n\
+         \x20                   if ($prevIsDir) { [IO.Directory]::Move($bak, $dest) } else { [IO.File]::Move($bak, $dest) }\n\
+         \x20                   Remove-LiteralTarget $tmp\n\
+         \x20                   throw\n\
+         \x20               }\n\
+         \x20               $swaps.Add(@{ Dest = $dest; Bak = $bak; BakIsDir = $prevIsDir })\n\
+         \x20           } else {\n\
+         \x20               try {\n\
+         \x20                   [IO.File]::Move($tmp, $dest)\n\
+         \x20               } catch {\n\
+         \x20                   Remove-LiteralTarget $tmp\n\
+         \x20                   throw\n\
+         \x20               }\n\
+         \x20               $swaps.Add(@{ Dest = $dest; Bak = ''; BakIsDir = $false })\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20       foreach ($name in $PayloadDirs) {\n\
+         \x20           $src = Join-Path $StagedDir $name\n\
+         \x20           $dest = Join-Path $InstallDir $name\n\
+         \x20           Assert-NotReparsePoint $src\n\
+         \x20           Assert-NotReparsePoint $dest\n\
+         \x20           $tmp = Join-Path $InstallDir ('.' + $name + '.tmp.' + $PID)\n\
+         \x20           Assert-NotReparsePoint $tmp\n\
+         \x20           Remove-LiteralTarget $tmp\n\
+         \x20           try {\n\
+         \x20               Copy-TreeNoReparse $src $tmp\n\
+         \x20           } catch {\n\
+         \x20               Remove-LiteralTarget $tmp\n\
+         \x20               throw\n\
+         \x20           }\n\
+         \x20           if (Test-Path -LiteralPath $dest) {\n\
+         \x20               $bak = Join-Path $InstallDir ('.' + $name + '.bak.' + $PID)\n\
+         \x20               Assert-NotReparsePoint $bak\n\
+         \x20               $prevIsDir = Test-Path -LiteralPath $dest -PathType Container\n\
+         \x20               Remove-LiteralTarget $bak\n\
+         \x20               if ($prevIsDir) { [IO.Directory]::Move($dest, $bak) } else { [IO.File]::Move($dest, $bak) }\n\
+         \x20               try {\n\
+         \x20                   [IO.Directory]::Move($tmp, $dest)\n\
+         \x20               } catch {\n\
+         \x20                   if ($prevIsDir) { [IO.Directory]::Move($bak, $dest) } else { [IO.File]::Move($bak, $dest) }\n\
+         \x20                   Remove-LiteralTarget $tmp\n\
+         \x20                   throw\n\
+         \x20               }\n\
+         \x20               $swaps.Add(@{ Dest = $dest; Bak = $bak; BakIsDir = $prevIsDir })\n\
+         \x20           } else {\n\
+         \x20               try {\n\
+         \x20                   [IO.Directory]::Move($tmp, $dest)\n\
+         \x20               } catch {\n\
+         \x20                   Remove-LiteralTarget $tmp\n\
+         \x20                   throw\n\
+         \x20               }\n\
+         \x20               $swaps.Add(@{ Dest = $dest; Bak = ''; BakIsDir = $false })\n\
+         \x20           }\n\
+         \x20       }\n\
+         \x20   } catch {\n\
+         \x20       for ($idx = $swaps.Count - 1; $idx -ge 0; $idx--) {\n\
+         \x20           try {\n\
+         \x20               $s = $swaps[$idx]\n\
+         \x20               Remove-LiteralTarget $s.Dest\n\
+         \x20               if ($s.Bak -and (Test-Path -LiteralPath $s.Bak)) {\n\
+         \x20                   if ($s.BakIsDir) { [IO.Directory]::Move($s.Bak, $s.Dest) } else { [IO.File]::Move($s.Bak, $s.Dest) }\n\
+         \x20               }\n\
+         \x20           } catch {}\n\
+         \x20       }\n\
+         \x20       throw\n\
+         \x20   }\n\
+         \x20   foreach ($s in $swaps) {\n\
+         \x20       if ($s.Bak) {\n\
+         \x20           try { Remove-LiteralTarget $s.Bak } catch {}\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n\n\
+         function Install-DeferredFile([string]$Src, [string]$Dest, [bool]$PreserveIfExists) {\n\
+         \x20   Assert-NotReparsePoint $Src\n\
+         \x20   Assert-NotReparsePoint $Dest\n\
+         \x20   $parent = Split-Path -Parent $Dest\n\
+         \x20   if (-not [string]::IsNullOrEmpty($parent)) {\n\
+         \x20       Assert-NotReparsePoint $parent\n\
+         \x20       if (-not (Test-Path -LiteralPath $parent)) {\n\
+         \x20           [IO.Directory]::CreateDirectory($parent) | Out-Null\n\
+         \x20       }\n\
+         \x20       Assert-NotReparsePoint $parent\n\
+         \x20   }\n\
+         \x20   if ($PreserveIfExists -and (Test-Path -LiteralPath $Dest)) {\n\
+         \x20       return\n\
+         \x20   }\n\
+         \x20   if (([IO.Path]::GetFileName($Dest) -eq 'sunshine.conf') -and (Test-Path -LiteralPath $Dest)) {\n\
+         \x20       $bakConf = '{0}.bak.{1}' -f $Dest, [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()\n\
+         \x20       Assert-NotReparsePoint $bakConf\n\
+         \x20       [IO.File]::Copy($Dest, $bakConf, $true)\n\
+         \x20   }\n\
+         \x20   $tmp = Join-Path $parent ('.' + [IO.Path]::GetFileName($Dest) + '.tmp.' + $PID)\n\
+         \x20   Assert-NotReparsePoint $tmp\n\
+         \x20   Remove-LiteralTarget $tmp\n\
+         \x20   [IO.File]::Copy($Src, $tmp, $true)\n\
+         \x20   try {\n\
+         \x20       if (Test-Path -LiteralPath $Dest) {\n\
+         \x20           $bak = Join-Path $parent ('.' + [IO.Path]::GetFileName($Dest) + '.bak.' + $PID)\n\
+         \x20           Assert-NotReparsePoint $bak\n\
+         \x20           $prevIsDir = Test-Path -LiteralPath $Dest -PathType Container\n\
+         \x20           Remove-LiteralTarget $bak\n\
+         \x20           if ($prevIsDir) { [IO.Directory]::Move($Dest, $bak) } else { [IO.File]::Move($Dest, $bak) }\n\
+         \x20           try {\n\
+         \x20               [IO.File]::Move($tmp, $Dest)\n\
+         \x20           } catch {\n\
+         \x20               if ($prevIsDir) { [IO.Directory]::Move($bak, $Dest) } else { [IO.File]::Move($bak, $Dest) }\n\
+         \x20               throw\n\
+         \x20           }\n\
+         \x20           try { Remove-LiteralTarget $bak } catch {}\n\
+         \x20       } else {\n\
+         \x20           [IO.File]::Move($tmp, $Dest)\n\
+         \x20       }\n\
+         \x20   } catch {\n\
+         \x20       try { Remove-LiteralTarget $tmp } catch {}\n\
+         \x20       throw\n\
+         \x20   }\n\
+         }\n\n",
+    );
+
+    if let Some(payload) = deferred_payload {
+        let stage_q = ps_single_quote(&payload.staged_dir)?;
+        let dest_q = ps_single_quote(&payload.dest_install_dir)?;
+        let mut files_ps = vec!["'sunshine.exe'".to_string()];
+        for dll in &payload.dll_names {
+            if dll.is_empty()
+                || dll.contains(['/', '\\', ':', '\0', '\r', '\n'])
+                || !Path::new(dll)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            {
+                return Err(format!("Unsafe deferred DLL name '{dll}'"));
+            }
+            files_ps.push(ps_single_quote_str(dll)?);
+        }
+        let mut dirs_ps = Vec::new();
+        if payload.has_assets {
+            dirs_ps.push("'assets'");
+        }
+        if payload.has_tools {
+            dirs_ps.push("'tools'");
+        }
+        if payload.has_scripts {
+            dirs_ps.push("'scripts'");
+        }
+        ps.push_str(&format!(
+            "Install-DeferredPayloadBundle -StagedDir {stage_q} -InstallDir {dest_q} -PayloadFiles @({}) -PayloadDirs @({})\n",
+            files_ps.join(", "),
+            dirs_ps.join(", ")
+        ));
+    }
+
+    for item in deferred {
+        let src_q = ps_single_quote(&item.staged_path)?;
+        let dst_q = ps_single_quote(&item.dest_path)?;
+        let preserve = if item.preserve_if_exists {
+            "$true"
+        } else {
+            "$false"
+        };
+        ps.push_str(&format!(
+            "Install-DeferredFile -Src {src_q} -Dest {dst_q} -PreserveIfExists {preserve}\n"
+        ));
+    }
+
+    let cfg_q = ps_single_quote(configure_script)?;
+    let mut cfg_args = String::new();
+    if let Some(ctx) = target_user {
+        let inst_q = ps_single_quote(&ctx.expanded_install_dir)?;
+        let prof_q = ps_single_quote(&ctx.user_profile)?;
+        cfg_args.push_str(&format!(
+            " -InstallDir {inst_q} -TargetUserProfile {prof_q}"
+        ));
+        if let Some(ref sid) = ctx.user_sid {
+            if !is_valid_windows_sid(sid) {
+                return Err(format!("Invalid target user Windows SID '{sid}'"));
+            }
+            cfg_args.push_str(&format!(" -TargetUserSid '{sid}'"));
+        }
+    }
+    ps.push_str(&format!(
+        "\nAssert-NotReparsePoint {cfg_q}\n\
+         & {cfg_q}{cfg_args}\n\
+         if ((Test-Path variable:LASTEXITCODE) -and $null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+    ));
+    Ok(ps)
+}
+
+/// Resolves the Windows UAC elevation script path: writes `stage_root/run-windows-elevated-install.ps1`
+/// when a payload bundle or generated file was deferred due to `PermissionDenied` or when target-user
+/// context is bound, otherwise preserves direct `configure-windows-host.ps1` targeting.
+pub fn prepare_windows_elevation_target(
+    stage_root: &Path,
+    install_dir: &str,
+    home: &Path,
+    deferred_payload: Option<&DeferredWindowsPayload>,
+    deferred_files: &[DeferredGeneratedFile],
+    target_user: Option<&WindowsTargetUserContext>,
+) -> Result<Option<PathBuf>, String> {
+    let wrapper_path = stage_root.join("run-windows-elevated-install.ps1");
+    let staged_configure = stage_root.join("configure-windows-host.ps1");
+    if deferred_payload.is_some() || !deferred_files.is_empty() || target_user.is_some() {
+        let body = render_windows_elevated_install_script(
+            deferred_payload,
+            deferred_files,
+            &staged_configure,
+            target_user,
+        )?;
+        write_atomic(&wrapper_path, body.as_bytes(), false).map_err(|e| e.to_string())?;
+        return Ok(Some(wrapper_path));
+    }
+    if fs::symlink_metadata(&wrapper_path).is_ok() {
+        let _ = fs::remove_file(&wrapper_path);
+    }
+    let install_ps_script = expand_target_hint(install_dir, home)
+        .ok()
+        .map(|d| d.join("configure-windows-host.ps1"))
+        .filter(|p| p.is_file());
+    let ps_script = install_ps_script.unwrap_or(staged_configure);
+    Ok(ps_script.is_file().then_some(ps_script))
+}
+
+/// Writes `stage_root/run-elevated-in-terminal.ps1` launching `ps_script` with `-Verb RunAs -Wait -PassThru`
+/// and keeping the terminal window open with `Read-Host 'Press Enter to close'`.
+pub fn write_windows_terminal_launcher(
+    stage_root: &Path,
+    ps_script: &Path,
+) -> Result<PathBuf, String> {
+    let ps_bin = crate::platform::command_exists("pwsh")
+        .or_else(|| crate::platform::command_exists("powershell"))
+        .unwrap_or_else(|| "powershell.exe".to_string());
+    let launcher_path = stage_root.join("run-elevated-in-terminal.ps1");
+    let body = render_windows_local_terminal_launcher(&ps_bin, ps_script)?;
+    write_atomic(&launcher_path, body.as_bytes(), false).map_err(|e| e.to_string())?;
+    Ok(launcher_path)
+}
+
+/// Installs a generated host configuration file to its expanded `target_hint` when user-writable
+/// (including Windows `configure-windows-host.ps1` into `<install_dir>`), returning
+/// `Ok(Some(DeferredGeneratedFile))` if a Windows/root-targeted write fails with `PermissionDenied`.
+pub fn install_local_generated_file_or_defer(
+    file: &crate::config_gen::GeneratedFile,
+    staged_path: &Path,
+    home: &Path,
+    allow_windows_script_direct: bool,
+    emit: &ProgressEmitter,
+) -> Result<Option<DeferredGeneratedFile>, String> {
+    if file.requires_root
+        && !(allow_windows_script_direct && file.rel_path == "configure-windows-host.ps1")
+    {
+        return Ok(None);
+    }
+    let dest = expand_target_hint(&file.target_hint, home)?;
+    if let Some(parent) = dest.parent() {
+        assert_not_reparse_point(parent)?;
+    }
+    assert_not_reparse_point(&dest)?;
+    if file.preserve_if_exists && fs::symlink_metadata(&dest).is_ok() {
+        emit.emit(
+            "install-host",
+            "info",
+            format!("Preserved existing user config {}", dest.display()),
+        );
+        return Ok(None);
+    }
+    let allow_defer =
+        current_os() == "windows" || allow_windows_script_direct || file.requires_root;
+    // Preserve existing sunshine_state/credentials; if sunshine.conf exists, back it up.
+    if dest.file_name().and_then(|n| n.to_str()) == Some("sunshine.conf") && dest.exists() {
+        let bak = dest.with_extension(format!("conf.bak.{}", now_unix()));
+        match fs::copy(&dest, &bak) {
+            Ok(_) => {}
+            Err(e) if allow_defer && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                emit.emit(
+                    "install-host",
+                    "warn",
+                    format!(
+                        "Deferring write of {} until UAC elevation: {e}",
+                        dest.display()
+                    ),
+                );
+                return Ok(Some(DeferredGeneratedFile {
+                    staged_path: staged_path.to_path_buf(),
+                    dest_path: dest,
+                    preserve_if_exists: file.preserve_if_exists,
+                }));
+            }
+            Err(e) => return Err(format!("backup sunshine.conf: {e}")),
+        }
+    }
+    let exec = file.mode == "0755";
+    match write_atomic(&dest, file.content.as_bytes(), exec) {
+        Ok(()) => {
+            emit.emit("install-host", "info", format!("Wrote {}", dest.display()));
+            Ok(None)
+        }
+        Err(crate::archive::ArchiveError::Io(ref io_err))
+            if allow_defer && io_err.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            emit.emit(
+                "install-host",
+                "warn",
+                format!(
+                    "Deferring write of {} until UAC elevation: {io_err}",
+                    dest.display()
+                ),
+            );
+            Ok(Some(DeferredGeneratedFile {
+                staged_path: staged_path.to_path_buf(),
+                dest_path: dest,
+                preserve_if_exists: file.preserve_if_exists,
+            }))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Installs a generated host configuration file to its expanded `target_hint` when user-writable
+/// (including Windows `configure-windows-host.ps1` into `<install_dir>`), checking ancestor reparse
+/// points and returning `Err` if the write required elevation (`PermissionDenied`).
+pub fn install_local_generated_file(
+    file: &crate::config_gen::GeneratedFile,
+    home: &Path,
+    allow_windows_script_direct: bool,
+    emit: &ProgressEmitter,
+) -> Result<(), String> {
+    if let Some(deferred) = install_local_generated_file_or_defer(
+        file,
+        Path::new(&file.rel_path),
+        home,
+        allow_windows_script_direct,
+        emit,
+    )? {
+        return Err(format!(
+            "Writing {} requires elevation (PermissionDenied)",
+            deferred.dest_path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn build_host_manifest_entry(
     profile: HostProfileKind,
     firewall_backend: crate::config_gen::FirewallBackend,
-    bundle: &crate::config_gen::GeneratedBundle,
+    bundle: &GeneratedBundle,
     stage_root: &Path,
     home: &Path,
-) -> HostManifestEntry {
+) -> Result<HostManifestEntry, String> {
     let install_dir = if profile == HostProfileKind::WindowsHost {
-        env::var("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| home.join("AppData/Local"))
-            .join("Programs/SecureDesktopStream/Sunshine")
+        expand_target_hint(&bundle.install_dir, home)?
             .display()
             .to_string()
     } else {
-        format!("/opt/secure-desktop-stream-{}", bundle.instance_name)
+        bundle.install_dir.clone()
     };
     let mut systemd_units = Vec::new();
     let mut paths = vec![stage_root.display().to_string(), install_dir.clone()];
@@ -1250,118 +3064,121 @@ fn build_host_manifest_entry(
         if let Some(unit) = file.target_hint.strip_prefix("~/.config/systemd/user/") {
             if unit.ends_with(".service") {
                 systemd_units.push(unit.to_string());
+                if unit.ends_with("-display.service")
+                    || unit.ends_with("-wayland.service")
+                    || unit.ends_with("-sunshine.service")
+                {
+                    paths.push(
+                        home.join(".config/systemd/user")
+                            .join(format!("{unit}.d"))
+                            .display()
+                            .to_string(),
+                    );
+                }
             }
         }
-        if file.target_hint.starts_with("~/") {
-            let expanded = expand_tilde(&file.target_hint, home);
-            paths.push(expanded.display().to_string());
+        if file.target_hint.starts_with("~/") || file.target_hint.starts_with('%') {
+            if let Ok(expanded) = expand_target_hint(&file.target_hint, home) {
+                paths.push(expanded.display().to_string());
+            }
         } else if file.target_hint.starts_with('/') {
             paths.push(file.target_hint.clone());
         }
     }
-    if profile == HostProfileKind::LinuxVirtualX11 {
-        paths.push(
-            home.join(".config/systemd/user")
-                .join(format!("{}-display.service.d", bundle.instance_name))
+    let config_paths = if profile == HostProfileKind::WindowsHost {
+        let win_dir = PathBuf::from(&install_dir);
+        vec![win_dir.join("config").display().to_string()]
+    } else {
+        vec![
+            home.join(".config")
+                .join(format!("{}-sunshine", bundle.instance_name))
                 .display()
                 .to_string(),
-        );
-        paths.push(
-            home.join(".config/systemd/user")
-                .join(format!("{}-sunshine.service.d", bundle.instance_name))
+            home.join(".config")
+                .join(format!("{}-desktop", bundle.instance_name))
                 .display()
                 .to_string(),
-        );
-    } else if profile == HostProfileKind::LinuxPhysicalX11 {
-        paths.push(
-            home.join(".config/systemd/user")
-                .join(format!("{}-sunshine.service.d", bundle.instance_name))
+            home.join(".local/share")
+                .join(format!("{}-sunshine", bundle.instance_name))
                 .display()
                 .to_string(),
-        );
-    }
-    let config_paths = vec![
-        home.join(".config")
-            .join(format!("{}-sunshine", bundle.instance_name))
-            .display()
-            .to_string(),
-        home.join(".config")
-            .join(format!("{}-desktop", bundle.instance_name))
-            .display()
-            .to_string(),
-        home.join(".local/share")
-            .join(format!("{}-sunshine", bundle.instance_name))
-            .display()
-            .to_string(),
-        home.join(".local/share")
-            .join(format!("{}-desktop", bundle.instance_name))
-            .display()
-            .to_string(),
-        home.join(".local/state")
-            .join(format!("{}-audio", bundle.instance_name))
-            .display()
-            .to_string(),
-    ];
-    HostManifestEntry {
+            home.join(".local/share")
+                .join(format!("{}-desktop", bundle.instance_name))
+                .display()
+                .to_string(),
+            home.join(".local/state")
+                .join(format!("{}-sunshine", bundle.instance_name))
+                .display()
+                .to_string(),
+            home.join(".local/state")
+                .join(format!("{}-audio", bundle.instance_name))
+                .display()
+                .to_string(),
+            home.join(".cache")
+                .join(format!("{}-sunshine", bundle.instance_name))
+                .display()
+                .to_string(),
+            home.join(".cache")
+                .join(format!("{}-desktop", bundle.instance_name))
+                .display()
+                .to_string(),
+        ]
+    };
+    Ok(HostManifestEntry {
         instance_name: bundle.instance_name.clone(),
         install_dir,
         systemd_units,
         firewall_backend: Some(firewall_backend),
         paths,
         config_paths,
-    }
+    })
 }
 
-fn expand_target_hint(hint: &str, home: &Path) -> Option<PathBuf> {
-    if hint.starts_with("~/") || hint == "~" {
-        Some(expand_tilde(hint, home))
-    } else if let Some(rest) = hint.strip_prefix("%LOCALAPPDATA%") {
-        let local = env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppData/Local"));
-        let trimmed = rest.trim_start_matches(['\\', '/']);
-        Some(if trimmed.is_empty() {
-            local
-        } else {
-            local.join(trimmed.replace('\\', "/"))
-        })
-    } else {
-        None
-    }
-}
-
-fn install_windows_host_binary(
-    bin_path: &Path,
-    install_root: &Path,
-    digest: &str,
-    emit: &ProgressEmitter,
-) -> Result<PathBuf, String> {
-    let info = inspect_binary_header(bin_path).map_err(|e| e.to_string())?;
-    if info.format != BinaryFormat::Pe {
-        return Err("Windows host sunshine.exe is not a valid PE binary".into());
-    }
-    let src_dir = bin_path
-        .parent()
-        .ok_or_else(|| "sunshine.exe has no parent directory".to_string())?;
-    let version_dir = install_root.join("versions").join(&digest[..16]);
-    fs::create_dir_all(&version_dir).map_err(|e| format!("create version dir: {e}"))?;
-    copy_dir_recursive_no_symlinks(src_dir, &version_dir)?;
-    emit.emit(
-        "install-host",
-        "info",
-        format!(
-            "Installed Sunshine PE payload into {}",
-            version_dir.display()
-        ),
-    );
-    update_windows_junction(&install_root.join("current"), &version_dir)
-}
-
-/// Generates and applies local host configs/units safely, returning explicit sudo/admin steps.
+/// Generates and applies local host configs/units safely, attempting zero-copy-paste elevation when enabled.
 pub async fn install_host_local(
     req: &LocalHostInstallRequest,
     emit: &ProgressEmitter,
 ) -> Result<ActionResult, String> {
+    install_host_local_with_auth(req, None, emit).await
+}
+
+/// Generates and applies local host configs/units safely, optionally consuming an ephemeral `sudo -S` secret.
+pub async fn install_host_local_with_auth(
+    req: &LocalHostInstallRequest,
+    sudo_pw: Option<SudoSecret>,
+    emit: &ProgressEmitter,
+) -> Result<ActionResult, String> {
+    if req.from_source && req.config.profile == HostProfileKind::WindowsHost {
+        return Err(
+            "Windows host --from-source build is cross-compiled inside Docker via tools/builder-sunshine-windows/remote-build-windows.sh; pass the built Windows Sunshine archive via --archive + --sha256."
+                .into(),
+        );
+    }
+    if req.from_source && req.archive_path.is_some() {
+        return Err("Specify either --from-source or --archive, not both".into());
+    }
+    let host_os = current_os();
+    if !req.dry_run {
+        match req.config.profile {
+            HostProfileKind::LinuxVirtualWayland
+            | HostProfileKind::LinuxVirtualX11
+            | HostProfileKind::LinuxPhysicalX11
+                if host_os != "linux" =>
+            {
+                return Err(format!(
+                    "Cannot install Linux host profile '{}' locally on '{host_os}'; use `deploy-ssh` for remote Linux deployment or `gen-config` for offline generation.",
+                    req.config.profile.as_str()
+                ));
+            }
+            HostProfileKind::WindowsHost if host_os != "windows" => {
+                return Err(format!(
+                    "Cannot install Windows host profile locally on '{host_os}'; run `gen-config --profile windows-host` or execute configure-windows-host.ps1 on the Windows host."
+                ));
+            }
+            _ => {}
+        }
+    }
+
     let mut cfg = req.config.clone();
     if cfg.profile != HostProfileKind::WindowsHost
         && cfg.firewall_backend == crate::config_gen::FirewallBackend::Auto
@@ -1381,6 +3198,52 @@ pub async fn install_host_local(
         .join(&bundle.instance_name);
     let mut elevated = Vec::new();
     let mut planned = Vec::new();
+    let mut missing_packages_detected = Vec::new();
+
+    if cfg.profile != HostProfileKind::WindowsHost {
+        if host_os == "linux" {
+            let deps = crate::host_deps::detect_local_linux_deps_with_dual(
+                cfg.profile,
+                cfg.firewall_backend,
+                cfg.enable_dual_display,
+            );
+            for p in deps.missing_host_packages {
+                if !missing_packages_detected.contains(&p) {
+                    missing_packages_detected.push(p);
+                }
+            }
+            if req.include_storage_tools {
+                for p in deps.missing_storage_packages {
+                    if !missing_packages_detected.contains(&p) {
+                        missing_packages_detected.push(p);
+                    }
+                }
+            }
+            if !missing_packages_detected.is_empty() {
+                let pkg_cmds = render_package_install_commands(
+                    deps.distro_family,
+                    &missing_packages_detected,
+                )?;
+                planned.push(format!(
+                    "auto-install missing {} packages: {}",
+                    deps.distro_family.as_str(),
+                    missing_packages_detected.join(", ")
+                ));
+                elevated.extend(pkg_cmds);
+            } else {
+                planned.push("all required Linux host packages already installed".into());
+            }
+        } else if req.dry_run {
+            planned.push(format!(
+                "auto-detect & install only missing Linux host packages{}",
+                if req.include_storage_tools {
+                    " (+ smartmontools/nvme-cli)"
+                } else {
+                    ""
+                }
+            ));
+        }
+    }
 
     for file in bundle.files.values() {
         planned.push(format!("write {} (mode {})", file.target_hint, file.mode));
@@ -1398,46 +3261,13 @@ pub async fn install_host_local(
     }
     if cfg.profile != HostProfileKind::WindowsHost {
         elevated.push("sudo loginctl enable-linger \"$USER\"".into());
-    }
-    elevated.extend(bundle.firewall.setup_streaming.clone());
-
-    if let Some(ref archive) = req.archive_path {
-        let expected = req.archive_sha256.as_deref().ok_or_else(|| {
-            "archive_sha256 is required when archive_path is specified".to_string()
-        })?;
-        validate_sha256_hex(expected).map_err(|e| e.to_string())?;
-        planned.push(format!("verify host archive {archive} against {expected}"));
-    }
-    let build_repo_root = if req.from_source {
-        let root = detect_repo_root(req.repo_root.as_deref().map(Path::new))
-            .ok_or_else(|| "Repo root not found for --from-source host build".to_string())?;
-        if cfg.profile == HostProfileKind::WindowsHost || current_os() == "windows" {
-            planned.push(
-                "cross-build Windows Sunshine via tools/builder-sunshine-windows/build-sunshine-windows.sh"
-                    .into(),
-            );
-        } else {
-            planned.push(format!(
-                "bash {}/tools/builder-sunshine-linux.sh {}/sunshine <cpus>",
-                root.display(),
-                root.display()
-            ));
-        }
-        Some(root)
-    } else {
-        None
-    };
-
-    let os = current_os();
-    let dep_roles = host_dep_roles(cfg.profile, req.from_source);
-    if req.auto_deps {
-        let can_sudo = os != "linux"
-            || run_cmd_timeout("sudo", &["-n", "true"], Duration::from_secs(2))
-                .is_some_and(|o| o.0);
-        for role in dep_roles {
-            let dep_res = install_missing_dependencies(
+        if req.from_source && req.auto_deps {
+            let can_sudo = host_os != "linux"
+                || run_cmd_timeout("sudo", &["-n", "true"], Duration::from_secs(2))
+                    .is_some_and(|o| o.0);
+            let build_deps = install_missing_dependencies(
                 &DependencyInstallRequest {
-                    role,
+                    role: DependencyRole::HostBuild,
                     ssh_target: None,
                     require_pq_ssh: true,
                     strict_ssh_host_key: false,
@@ -1448,40 +3278,100 @@ pub async fn install_host_local(
                 emit,
             )
             .await?;
-            planned.extend(dep_res.commands_executed_or_planned);
-            for cmd in dep_res.elevated_commands {
+            planned.extend(build_deps.commands_executed_or_planned);
+            for cmd in build_deps.elevated_commands {
                 if !elevated.contains(&cmd) {
                     elevated.push(cmd);
                 }
             }
-            if role == DependencyRole::HostBuild && !req.dry_run && !dep_res.ok {
-                return Err(dep_res.summary);
+            if !req.dry_run && !build_deps.ok {
+                return Err(build_deps.summary);
             }
         }
-    } else if !req.dry_run {
-        for role in dep_roles {
-            if let Ok(rep) = check_dependencies(&DependencyCheckRequest {
-                role,
-                ssh_target: None,
-                require_pq_ssh: true,
-                strict_ssh_host_key: false,
-            })
-            .await
-            {
-                if !rep.all_satisfied {
-                    emit.emit(
-                        "install-host",
-                        "warn",
-                        format!(
-                            "Missing host dependencies for {}: {} (pass --auto-deps or run: sds-installer deps install --role {})",
-                            role.as_str(),
-                            rep.missing_required.join(", "),
-                            role.as_str()
-                        ),
-                    );
-                }
+    }
+
+    let mut source_build_info: Option<(PathBuf, PathBuf, PathBuf, String, String)> = None;
+    if req.from_source {
+        let root = detect_repo_root(req.repo_root.as_deref().map(Path::new))
+            .ok_or_else(|| "Repo root not found for --from-source host build".to_string())?;
+        let builder = root.join("tools/builder-sunshine-linux.sh");
+        let sunshine_src = root.join("sunshine");
+        if !builder.is_file() || !sunshine_src.join("CMakeLists.txt").is_file() {
+            return Err(format!(
+                "Expected tools/builder-sunshine-linux.sh and sunshine/CMakeLists.txt under {}",
+                root.display()
+            ));
+        }
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 4))
+            .unwrap_or(2)
+            .to_string();
+        let container_name = format!("sds-build-sunshine-{}", std::process::id());
+        planned.push(format!(
+            "NAME={container_name} bash {} {} {cpus} && wait for container exit 0",
+            builder.display(),
+            sunshine_src.display()
+        ));
+        planned.push(format!(
+            "install built sunshine + assets into {}",
+            bundle.install_dir
+        ));
+        if req.dry_run {
+            let source_payload = stage_root.join("source-payload");
+            let payload_cmds = build_linux_host_payload_install_cmds(
+                &bundle.install_dir,
+                &source_payload.join("sunshine"),
+                Some(&source_payload.join("assets")),
+            );
+            elevated.extend(payload_cmds);
+        }
+        source_build_info = Some((root, builder, sunshine_src, cpus, container_name));
+    }
+
+    if let Some(ref archive) = req.archive_path {
+        let expected = req.archive_sha256.as_deref().ok_or_else(|| {
+            "archive_sha256 is required when archive_path is specified".to_string()
+        })?;
+        validate_sha256_hex(expected).map_err(|e| e.to_string())?;
+        planned.push(format!("verify host archive {archive} against {expected}"));
+        if req.config.profile == HostProfileKind::WindowsHost {
+            let expanded_install = expand_target_hint(&bundle.install_dir, &home)?;
+            planned.push(format!(
+                "install verified payload into {}",
+                expanded_install.display()
+            ));
+        } else {
+            let staged_payload = stage_root.join("payload");
+            planned.push(format!(
+                "install verified payload into {}",
+                bundle.install_dir
+            ));
+            if req.dry_run {
+                elevated.extend(build_linux_host_payload_install_cmds(
+                    &bundle.install_dir,
+                    &staged_payload.join("sunshine"),
+                    Some(&staged_payload.join("assets")),
+                ));
             }
         }
+    }
+    elevated.extend(bundle.firewall.setup_streaming.clone());
+
+    if req.config.profile.is_virtual_linux()
+        && req.config.desktop_privileges == DesktopPrivilegeMode::AllowSudo
+    {
+        planned.push(format!(
+            "remove stale drop-ins ~/.config/systemd/user/{}-{{display,wayland}}.service.d/50-no-new-privileges.conf (if present)",
+            bundle.instance_name
+        ));
+    }
+    let stale_sunshine_planned = stale_sunshine_display_dropins(&bundle);
+    if !stale_sunshine_planned.is_empty() {
+        planned.push(format!(
+            "remove obsolete Sunshine drop-ins ~/.config/systemd/user/{}-sunshine.service.d/{{{}}} (if present)",
+            bundle.instance_name,
+            stale_sunshine_planned.join(",")
+        ));
     }
 
     if req.dry_run {
@@ -1489,190 +3379,229 @@ pub async fn install_host_local(
             "install-host",
             true,
             format!(
-                "Dry-run host configuration verified ({} files, {} firewall rules)",
+                "Dry-run host configuration verified ({} files, {} firewall rules, {} missing pkgs)",
                 bundle.files.len(),
-                bundle.firewall.setup_streaming.len()
+                bundle.firewall.setup_streaming.len(),
+                missing_packages_detected.len()
             ),
         );
         return Ok(ActionResult {
             ok: true,
             dry_run: true,
-            summary: format!("Dry-run validated host profile '{}'", cfg.profile.as_str()),
+            summary: format!(
+                "Dry-run validated host profile '{}'",
+                req.config.profile.as_str()
+            ),
             installed_path: Some(stage_root.display().to_string()),
             commands_executed_or_planned: planned,
             elevated_commands: elevated,
             logs: emit.snapshot_logs(),
-            probe_report: None,
+            missing_packages_detected,
+            ..Default::default()
         });
     }
 
-    if let Some(ref root) = build_repo_root {
-        if cfg.profile == HostProfileKind::WindowsHost || os == "windows" {
-            return Err(
-                "Windows Sunshine must be cross-compiled on a Linux host via tools/builder-sunshine-windows/build-sunshine-windows.sh and passed via --archive <zip> --sha256 <hex>."
-                    .into(),
-            );
-        }
-        if os != "linux" {
-            return Err(format!(
-                "Local host build is only supported on Linux; deploy to Linux over PQ SSH or cross-build instead (os={os})."
-            ));
-        }
-        if crate::platform::command_exists("docker").is_none() {
-            return Err(
-                "Docker is required for --from-source Linux host builds (or pass a verified --archive)."
-                    .into(),
-            );
-        }
-        let sunshine_dir = root.join("sunshine");
-        if !sunshine_dir.join("CMakeLists.txt").is_file() {
-            return Err("sunshine submodule checkout missing (sunshine/CMakeLists.txt)".into());
-        }
-        let builder = root.join("tools/builder-sunshine-linux.sh");
-        if !builder.is_file() {
-            return Err("tools/builder-sunshine-linux.sh missing".into());
-        }
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get().max(1))
-            .unwrap_or(2)
-            .to_string();
+    set_dir_private(&stage_root)?;
+    let inbox = home.join("Downloads").join("Moonlight");
+    let outbox = inbox.join("Outbox");
+    set_dir_private(&inbox)?;
+    set_dir_private(&outbox)?;
+    if req.config.profile.is_virtual_linux() {
+        let desktop_dir = home
+            .join(".local/share")
+            .join(format!("{}-desktop", bundle.instance_name))
+            .join("Desktop");
+        set_dir_private(&desktop_dir)?;
+    }
+
+    if let Some((root, builder, sunshine_src, cpus, container_name)) = source_build_info {
         emit.emit(
             "install-host",
             "info",
             format!(
-                "Building Sunshine via {} ({cpus} CPUs)...",
+                "Building Sunshine host in Docker via {} (container {container_name})...",
                 builder.display()
             ),
         );
-        run_streaming_command(
+        run_streaming_command_env(
             "bash",
             &[
-                builder.to_str().ok_or("non-utf8 path")?,
-                sunshine_dir.to_str().ok_or("non-utf8 path")?,
+                builder.to_str().ok_or("non-utf8 builder path")?,
+                sunshine_src.to_str().ok_or("non-utf8 sunshine path")?,
                 &cpus,
             ],
-            Some(root),
+            Some(&root),
+            &[("NAME", &container_name)],
             emit,
-            "build-sunshine-linux",
+            "build-sunshine",
         )
         .await?;
-        let container_name = env::var("NAME").unwrap_or_else(|_| "sds-build-sunshine".into());
+
         let _ = run_streaming_command(
             "docker",
             &["logs", "-f", &container_name],
-            Some(root),
+            Some(&root),
             emit,
-            "build-sunshine-docker",
+            "build-sunshine",
         )
         .await;
-        let wait_out = Command::new("docker")
+
+        let wait_res = Command::new("docker")
             .args(["wait", &container_name])
             .stdin(Stdio::null())
             .output()
-            .await
-            .map_err(|e| format!("docker wait failed: {e}"))?;
-        let exit_code = String::from_utf8_lossy(&wait_out.stdout).trim().to_string();
-        if !wait_out.status.success() || exit_code != "0" {
+            .await;
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &container_name])
+            .stdin(Stdio::null())
+            .output()
+            .await;
+
+        let wait_out = wait_res.map_err(|e| format!("docker wait failed: {e}"))?;
+        let exit_str = String::from_utf8_lossy(&wait_out.stdout).trim().to_string();
+        if !wait_out.status.success() || exit_str != "0" {
             return Err(format!(
-                "Sunshine Docker build container '{container_name}' exited with status '{exit_code}'"
+                "Docker Sunshine build container {container_name} failed (exit='{exit_str}'): {}",
+                String::from_utf8_lossy(&wait_out.stderr).trim()
             ));
         }
+
+        let source_payload_dir = stage_root.join("source-payload");
+        let (built_bin, built_assets) =
+            stage_linux_source_build_payload(&sunshine_src, &source_payload_dir)?;
+        let payload_cmds = build_linux_host_payload_install_cmds(
+            &bundle.install_dir,
+            &built_bin,
+            built_assets.as_deref(),
+        );
+        let fw_pos = elevated
+            .len()
+            .saturating_sub(bundle.firewall.setup_streaming.len());
+        elevated.splice(fw_pos..fw_pos, payload_cmds);
     }
 
-    set_dir_private(&stage_root)?;
-    let inbox = home.join("Downloads/Moonlight");
-    let outbox = inbox.join("Outbox");
-    set_dir_private(&inbox)?;
-    set_dir_private(&outbox)?;
-
+    let mut deferred_windows_payload: Option<DeferredWindowsPayload> = None;
     if let Some(ref archive) = req.archive_path {
         let expected = req.archive_sha256.as_deref().unwrap_or("");
         let ap = Path::new(archive);
         verify_archive_file(ap, expected, MAX_ARCHIVE_BYTES).map_err(|e| e.to_string())?;
         let bin_stage = stage_root.join("payload");
         extract_any_client_archive(ap, &bin_stage, false)?;
-        if cfg.profile == HostProfileKind::WindowsHost || os == "windows" {
-            let exe = find_binary_recursive(&bin_stage, &["sunshine.exe"])
-                .ok_or_else(|| "sunshine.exe not found inside verified host archive".to_string())?;
-            let install_root =
-                expand_target_hint(&bundle.install_dir, &home).unwrap_or_else(|| {
-                    home.join("AppData/Local/Programs/SecureDesktopStream/Sunshine")
-                });
-            install_windows_host_binary(&exe, &install_root, expected, emit)?;
+
+        let (exe_name, expected_fmt) = if req.config.profile == HostProfileKind::WindowsHost {
+            ("sunshine.exe", BinaryFormat::Pe)
         } else {
-            let bin = find_binary_recursive(&bin_stage, &["sunshine"]).ok_or_else(|| {
-                "sunshine binary not found inside verified host archive".to_string()
-            })?;
-            let b_info = inspect_binary_header(&bin).map_err(|e| e.to_string())?;
-            if b_info.format != BinaryFormat::Elf {
-                return Err("Host sunshine binary in archive is not an ELF executable".into());
-            }
-            let target_bin = format!("{}/sunshine", bundle.install_dir);
-            elevated.push(format!(
-                "sudo install -D -m 0755 {} {}",
-                shell_single_quote(&bin.display().to_string()),
-                shell_single_quote(&target_bin)
-            ));
-            if let Some(assets_dir) = bin.parent().map(|p| p.join("assets")) {
-                if assets_dir.is_dir() {
-                    let target_assets = format!("{}/assets", bundle.install_dir);
-                    elevated.push(format!(
-                        "sudo install -d -m 0755 {} && sudo cp -a {}/. {}/",
-                        shell_single_quote(&target_assets),
-                        shell_single_quote(&assets_dir.display().to_string()),
-                        shell_single_quote(&target_assets)
-                    ));
-                }
-            }
-        }
+            ("sunshine", BinaryFormat::Elf)
+        };
+        let located = locate_host_payload_paths(&bin_stage, exe_name, &expected_fmt)?;
         emit.emit(
             "install-host",
             "info",
             format!(
-                "Verified and staged host payload in {}",
-                bin_stage.display()
+                "Verified {:?} host payload binary at {}",
+                expected_fmt,
+                located.bin_path.display()
             ),
         );
-    } else if let Some(ref root) = build_repo_root {
-        let built_bin = root.join("sunshine/build/sunshine");
-        if built_bin.is_file() {
-            let target_bin = format!("{}/sunshine", bundle.install_dir);
-            elevated.push(format!(
-                "sudo install -D -m 0755 {} {}",
-                shell_single_quote(&built_bin.display().to_string()),
-                shell_single_quote(&target_bin)
-            ));
-            let built_assets = root.join("sunshine/build/assets");
-            if built_assets.is_dir() {
-                let target_assets = format!("{}/assets", bundle.install_dir);
-                elevated.push(format!(
-                    "sudo install -d -m 0755 {} && sudo cp -a {}/. {}/",
-                    shell_single_quote(&target_assets),
-                    shell_single_quote(&built_assets.display().to_string()),
-                    shell_single_quote(&target_assets)
-                ));
-            }
+        if req.config.profile == HostProfileKind::WindowsHost {
+            let expanded_install = expand_target_hint(&bundle.install_dir, &home)?;
+            deferred_windows_payload = install_windows_host_payload_bundle_or_defer(
+                &located,
+                &expanded_install,
+                &stage_root,
+                emit,
+            )?;
+        } else {
+            let payload_cmds = build_linux_host_payload_install_cmds(
+                &bundle.install_dir,
+                &located.bin_path,
+                located.assets_dir.as_deref(),
+            );
+            let fw_pos = elevated
+                .len()
+                .saturating_sub(bundle.firewall.setup_streaming.len());
+            elevated.splice(fw_pos..fw_pos, payload_cmds);
         }
     }
 
+    let mut deferred_windows_files = Vec::new();
     for file in bundle.files.values() {
         let staged_path = stage_root.join(&file.rel_path);
         let exec = file.mode == "0755";
         write_atomic(&staged_path, file.content.as_bytes(), exec).map_err(|e| e.to_string())?;
 
-        if !file.requires_root {
-            if let Some(dest) = expand_target_hint(&file.target_hint, &home) {
-                // Preserve existing sunshine_state/credentials; if sunshine.conf exists, back it up.
-                if dest.file_name().and_then(|n| n.to_str()) == Some("sunshine.conf")
-                    && dest.exists()
-                {
-                    let bak = dest.with_extension(format!("conf.bak.{}", now_unix()));
-                    fs::copy(&dest, &bak).map_err(|e| format!("backup sunshine.conf: {e}"))?;
+        if let Some(deferred) = install_local_generated_file_or_defer(
+            file,
+            &staged_path,
+            &home,
+            req.config.profile == HostProfileKind::WindowsHost,
+            emit,
+        )? {
+            deferred_windows_files.push(deferred);
+        }
+    }
+
+    if req.config.profile.is_virtual_linux()
+        && req.config.desktop_privileges == DesktopPrivilegeMode::AllowSudo
+    {
+        remove_stale_nnp_dropin(&home, &bundle.instance_name, emit)?;
+    }
+    remove_stale_sunshine_dropins(&home, &bundle, emit)?;
+
+    // Write 1-click root apply script + Terminal launcher cleanly into private staging dir
+    let mut elevation_script_path = None;
+    let mut terminal_launcher_path = None;
+    let mut outcome = ElevationOutcome {
+        applied: false,
+        needs_sudo_prompt: false,
+        auth_error: None,
+    };
+
+    if !elevated.is_empty()
+        || !deferred_windows_files.is_empty()
+        || deferred_windows_payload.is_some()
+    {
+        if host_os == "windows" {
+            let expanded_install = expand_target_hint(&bundle.install_dir, &home)?;
+            let target_user = WindowsTargetUserContext {
+                expanded_install_dir: expanded_install,
+                user_profile: home.clone(),
+                user_sid: current_windows_user_sid(),
+            };
+            if let Some(ps_script) = prepare_windows_elevation_target(
+                &stage_root,
+                &bundle.install_dir,
+                &home,
+                deferred_windows_payload.as_ref(),
+                &deferred_windows_files,
+                Some(&target_user),
+            )? {
+                let launcher = write_windows_terminal_launcher(&stage_root, &ps_script)?;
+                elevation_script_path = Some(ps_script.display().to_string());
+                terminal_launcher_path = Some(launcher.display().to_string());
+                if req.execute_sudo {
+                    outcome = execute_windows_uac_script(&ps_script, emit);
                 }
-                write_atomic(&dest, file.content.as_bytes(), exec).map_err(|e| e.to_string())?;
-                emit.emit("install-host", "info", format!("Wrote {}", dest.display()));
+            }
+        } else if host_os == "linux" {
+            let root_script = stage_root.join("apply-root.sh");
+            let current_user = env::var("USER").ok();
+            let root_body =
+                render_root_apply_script(current_user.as_deref(), home.to_str(), &elevated);
+            write_atomic(&root_script, root_body.as_bytes(), true).map_err(|e| e.to_string())?;
+            elevation_script_path = Some(root_script.display().to_string());
+
+            let launcher = stage_root.join(terminal_launcher_filename("run-root-in-terminal"));
+            let launcher_body = render_local_terminal_launcher(&root_script);
+            write_atomic(&launcher, launcher_body.as_bytes(), true).map_err(|e| e.to_string())?;
+            terminal_launcher_path = Some(launcher.display().to_string());
+
+            if req.execute_sudo {
+                outcome = execute_local_linux_root_script(&root_script, sudo_pw, emit);
             }
         }
+    } else {
+        outcome.applied = true;
     }
 
     if current_os() == "linux" {
@@ -1683,44 +3612,174 @@ pub async fn install_host_local(
         );
     }
 
-    let manifest_entry = build_host_manifest_entry(
+    if let Ok(manifest_entry) = build_host_manifest_entry(
         cfg.profile,
         cfg.firewall_backend,
         &bundle,
         &stage_root,
         &home,
-    );
-    let _ = record_host_install(&home, current_os(), manifest_entry);
+    ) {
+        let _ = record_host_install(&home, current_os(), manifest_entry);
+    }
 
-    emit.finish(
-        "install-host",
-        true,
+    let summary = if outcome.applied {
         format!(
-            "User configs written and privileged files staged at {}",
-            stage_root.display()
-        ),
-    );
+            "Host profile '{}' installed and elevated setup applied cleanly",
+            req.config.profile.as_str()
+        )
+    } else if let Some(ref err) = outcome.auth_error {
+        format!(
+            "User configs staged for '{}', but elevated setup failed: {err}",
+            req.config.profile.as_str()
+        )
+    } else if outcome.needs_sudo_prompt {
+        format!(
+            "User configs written; awaiting sudo authorization for {}",
+            bundle.instance_name
+        )
+    } else {
+        format!(
+            "Host profile '{}' prepared; click Run with sudo / Terminal to apply root setup",
+            req.config.profile.as_str()
+        )
+    };
+    let step_ok = outcome.applied || (!req.execute_sudo && outcome.auth_error.is_none());
+    emit.finish("install-host", step_ok, &summary);
     Ok(ActionResult {
         ok: true,
         dry_run: false,
-        summary: format!(
-            "Host profile '{}' prepared; review elevated commands to finalize /opt and firewall",
-            cfg.profile.as_str()
-        ),
+        summary,
         installed_path: Some(stage_root.display().to_string()),
         commands_executed_or_planned: planned,
         elevated_commands: elevated,
         logs: emit.snapshot_logs(),
-        probe_report: None,
+        missing_packages_detected,
+        elevated_applied: outcome.applied,
+        needs_sudo_prompt: outcome.needs_sudo_prompt,
+        auth_error: outcome.auth_error,
+        sudo_target_label: outcome.needs_sudo_prompt.then(|| "localhost".to_string()),
+        elevation_script_path,
+        terminal_launcher_path,
+        ..Default::default()
     })
 }
 
-fn ssh_base_args(require_pq_ssh: bool, strict_host_key: bool) -> Vec<String> {
+/// Executes the already-staged local root script (`apply-root.sh` / `configure-windows-host.ps1`)
+/// with an ephemeral `sudo -S` password or native UAC/pkexec prompt, without re-building or overwriting configs.
+pub async fn apply_staged_elevated_local(
+    instance_name: &str,
+    profile: HostProfileKind,
+    sudo_pw: Option<SudoSecret>,
+    emit: &ProgressEmitter,
+) -> Result<ActionResult, String> {
+    let instance = validate_instance_name(instance_name).map_err(|e| e.to_string())?;
+    let home = user_home()?;
+    let stage_root = home
+        .join(".local/share/sds-installer-stage")
+        .join(&instance);
+    assert_not_reparse_point(&stage_root)?;
+
+    if profile == HostProfileKind::WindowsHost {
+        let wrapper_script = stage_root.join("run-windows-elevated-install.ps1");
+        let ps_script = if fs::symlink_metadata(&wrapper_script).is_ok() {
+            wrapper_script
+        } else {
+            stage_root.join("configure-windows-host.ps1")
+        };
+        assert_not_reparse_point(&ps_script)?;
+        if !ps_script.is_file() {
+            return Err(format!("Staged script missing: {}", ps_script.display()));
+        }
+        let launcher = write_windows_terminal_launcher(&stage_root, &ps_script)?;
+        let outcome = execute_windows_uac_script(&ps_script, emit);
+        let summary = if outcome.applied {
+            "Elevated Windows host configuration applied cleanly".to_string()
+        } else if let Some(ref err) = outcome.auth_error {
+            format!("Windows UAC elevation did not complete: {err}")
+        } else {
+            "Windows UAC elevation did not complete".to_string()
+        };
+        emit.finish("sudo-local", outcome.applied, &summary);
+        return Ok(ActionResult {
+            ok: true,
+            summary,
+            installed_path: Some(stage_root.display().to_string()),
+            logs: emit.snapshot_logs(),
+            elevated_applied: outcome.applied,
+            needs_sudo_prompt: outcome.needs_sudo_prompt,
+            auth_error: outcome.auth_error,
+            sudo_target_label: outcome.needs_sudo_prompt.then(|| "localhost".to_string()),
+            elevation_script_path: Some(ps_script.display().to_string()),
+            terminal_launcher_path: Some(launcher.display().to_string()),
+            ..Default::default()
+        });
+    }
+
+    let root_script = stage_root.join("apply-root.sh");
+    assert_not_reparse_point(&root_script)?;
+    if !root_script.is_file() {
+        return Err(format!(
+            "Staged root script missing at {}; run Apply/Deploy first.",
+            root_script.display()
+        ));
+    }
+    let launcher = stage_root.join(terminal_launcher_filename("run-root-in-terminal"));
+    let outcome = execute_local_linux_root_script(&root_script, sudo_pw, emit);
+    if outcome.applied && current_os() == "linux" {
+        let _ = run_cmd_timeout(
+            "systemctl",
+            &["--user", "daemon-reload"],
+            Duration::from_secs(5),
+        );
+    }
+    let summary = if outcome.applied {
+        format!("Applied staged root setup for '{instance}' cleanly")
+    } else {
+        "Local sudo authorization required or failed".to_string()
+    };
+    emit.finish("sudo-local", outcome.applied, &summary);
+    Ok(ActionResult {
+        ok: true,
+        summary,
+        installed_path: Some(stage_root.display().to_string()),
+        logs: emit.snapshot_logs(),
+        elevated_applied: outcome.applied,
+        needs_sudo_prompt: outcome.needs_sudo_prompt,
+        auth_error: outcome.auth_error,
+        sudo_target_label: outcome.needs_sudo_prompt.then(|| "localhost".to_string()),
+        elevation_script_path: Some(root_script.display().to_string()),
+        terminal_launcher_path: launcher.is_file().then(|| launcher.display().to_string()),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn ssh_base_args(require_pq_ssh: bool, strict_host_key: bool) -> Vec<String> {
+    ssh_base_args_for_forwarding(require_pq_ssh, strict_host_key, false)
+}
+
+fn ssh_base_args_for_forwarding(
+    require_pq_ssh: bool,
+    strict_host_key: bool,
+    allow_explicit_forwarding: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
         "ConnectTimeout=10".to_string(),
+        "-o".to_string(),
+        "ForwardAgent=no".to_string(),
+        "-o".to_string(),
+        format!(
+            "ClearAllForwardings={}",
+            if allow_explicit_forwarding {
+                "no"
+            } else {
+                "yes"
+            }
+        ),
+        "-o".to_string(),
+        "PermitLocalCommand=no".to_string(),
         "-o".to_string(),
         format!(
             "StrictHostKeyChecking={}",
@@ -1729,298 +3788,17 @@ fn ssh_base_args(require_pq_ssh: bool, strict_host_key: bool) -> Vec<String> {
     ];
     if require_pq_ssh {
         args.push("-o".into());
-        args.push("KexAlgorithms=mlkem768x25519-sha256".into());
+        args.push(format!("KexAlgorithms={PQ_SSH_KEX_ALGS}"));
     }
     args
 }
 
-fn detect_remote_firewall_from_preflight(
-    stdout: &str,
-) -> Option<crate::config_gen::FirewallBackend> {
-    for line in stdout.lines() {
-        match line.trim() {
-            "FW=ufw" => return Some(crate::config_gen::FirewallBackend::Ufw),
-            "FW=firewalld" => return Some(crate::config_gen::FirewallBackend::Firewalld),
-            "FW=nftables" => return Some(crate::config_gen::FirewallBackend::Nftables),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn build_deploy_elevated_commands(
-    bundle: &crate::config_gen::GeneratedBundle,
-    has_archive: bool,
-) -> Vec<String> {
-    let mut elevated = Vec::new();
-    for file in bundle.files.values() {
-        if file.requires_root && file.target_hint.starts_with('/') {
-            elevated.push(format!(
-                "sudo install -D -m {} \"$HOME/.local/share/sds-installer-stage/{}/{}\" {}",
-                file.mode,
-                bundle.instance_name,
-                file.rel_path,
-                shell_single_quote(&file.target_hint)
-            ));
-        }
-    }
-    if has_archive {
-        let target_bin = format!("{}/sunshine", bundle.install_dir);
-        let target_assets = format!("{}/assets", bundle.install_dir);
-        elevated.push(format!(
-            "sudo sh -c 'set -e; b=$(find \"$1\" -type f -name sunshine | head -n 1); test -n \"$b\"; install -D -m 0755 \"$b\" {}; a=$(dirname \"$b\")/assets; if [ -d \"$a\" ]; then install -d -m 0755 {} && cp -a \"$a\"/. {}/; fi' _ \"$HOME/.local/share/sds-installer-stage/{}/payload-unpacked\"",
-            shell_single_quote(&target_bin),
-            shell_single_quote(&target_assets),
-            shell_single_quote(&target_assets),
-            bundle.instance_name
-        ));
-    }
-    elevated.push("sudo loginctl enable-linger \"$USER\"".into());
-    elevated.extend(bundle.firewall.setup_streaming.clone());
-    elevated
-}
-
-/// Deploys generated host configuration and verified binaries to a remote host over PQ SSH.
-pub async fn deploy_host_ssh(
-    req: &SshDeployRequest,
-    emit: &ProgressEmitter,
-) -> Result<ActionResult, String> {
-    let ssh_target = validate_ssh_target(&req.ssh_target).map_err(|e| e.to_string())?;
-    let host_ip = validate_ip_or_host(&req.host_ip).map_err(|e| e.to_string())?;
-    let mut bundle = generate_host_bundle(&req.config)?;
-
-    let mut planned = Vec::new();
-    let mut elevated = build_deploy_elevated_commands(&bundle, req.archive_path.is_some());
-    let remote_stage = format!(
-        "~/.local/share/sds-installer-stage/{}",
-        bundle.instance_name
-    );
-
-    let pq_flag = if req.require_pq_ssh {
-        " -o KexAlgorithms=mlkem768x25519-sha256"
-    } else {
-        ""
-    };
-    planned.push(format!("ssh{pq_flag} {ssh_target} <remote preflight>"));
-    planned.push(format!(
-        "scp{pq_flag} -r <staged configs> {ssh_target}:{remote_stage}/"
-    ));
-    if let Some(ref archive) = req.archive_path {
-        let sha = req
-            .archive_sha256
-            .as_deref()
-            .ok_or_else(|| "archive_sha256 required with archive_path".to_string())?;
-        validate_sha256_hex(sha).map_err(|e| e.to_string())?;
-        planned.push(format!(
-            "scp{pq_flag} {archive} {ssh_target}:{remote_stage}/payload.archive && remote sha256 verify ({sha})"
-        ));
-    }
-    planned.push(format!("probe_host({host_ip}, ssh={ssh_target})"));
-
-    if req.auto_deps {
-        for role in host_dep_roles(req.config.profile, false) {
-            if req.dry_run {
-                planned.push(format!(
-                    "ssh{pq_flag} {ssh_target} <check & auto-install missing Linux packages for role '{}' via apt/dnf/pacman/zypper>",
-                    role.as_str()
-                ));
-            } else {
-                let dep_res = install_missing_dependencies(
-                    &DependencyInstallRequest {
-                        role,
-                        ssh_target: Some(ssh_target.clone()),
-                        require_pq_ssh: req.require_pq_ssh,
-                        strict_ssh_host_key: req.strict_ssh_host_key,
-                        include_optional: false,
-                        execute_sudo: req.execute_sudo,
-                        dry_run: false,
-                    },
-                    emit,
-                )
-                .await?;
-                planned.extend(dep_res.commands_executed_or_planned);
-                for cmd in dep_res.elevated_commands {
-                    if !elevated.contains(&cmd) {
-                        elevated.push(cmd);
-                    }
-                }
-            }
-        }
-    }
-
-    if req.dry_run {
-        emit.finish(
-            "deploy-ssh",
-            true,
-            format!("Dry-run validated for {ssh_target} ({host_ip})"),
-        );
-        return Ok(ActionResult {
-            ok: true,
-            dry_run: true,
-            summary: format!("Dry-run PQ SSH deploy plan ready for {ssh_target}"),
-            installed_path: Some(remote_stage),
-            commands_executed_or_planned: planned,
-            elevated_commands: elevated,
-            logs: emit.snapshot_logs(),
-            probe_report: None,
-        });
-    }
-
-    // 1. Remote preflight (including live firewall backend detection)
-    emit.emit(
-        "deploy-ssh",
-        "info",
-        format!("Running remote preflight on {ssh_target}"),
-    );
-    let mut pre_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
-    pre_args.push("--".into());
-    pre_args.push(ssh_target.clone());
-    pre_args.push(
-        "uname -sm; if command -v ufw >/dev/null 2>&1; then echo FW=ufw; elif command -v firewall-cmd >/dev/null 2>&1; then echo FW=firewalld; elif command -v nft >/dev/null 2>&1; then echo FW=nftables; else echo FW=none; fi; command -v systemctl || true; ls /dev/dri/renderD* 2>/dev/null || true".into(),
-    );
-    let pre_out = Command::new("ssh")
-        .args(&pre_args)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("ssh preflight spawn failed: {e}"))?;
-    if !pre_out.status.success() {
-        let err = String::from_utf8_lossy(&pre_out.stderr).trim().to_string();
-        emit.finish("deploy-ssh", false, format!("SSH preflight failed: {err}"));
-        return Err(format!("SSH preflight failed on {ssh_target}: {err}"));
-    }
-    let pre_stdout = String::from_utf8_lossy(&pre_out.stdout).to_string();
-    emit.emit(
-        "deploy-ssh",
-        "info",
-        format!("Remote preflight:\n{}", pre_stdout.trim()),
-    );
-    if req.config.firewall_backend == crate::config_gen::FirewallBackend::Auto {
-        if let Some(detected_fw) = detect_remote_firewall_from_preflight(&pre_stdout) {
-            let mut updated_cfg = req.config.clone();
-            updated_cfg.firewall_backend = detected_fw;
-            bundle = generate_host_bundle(&updated_cfg)?;
-            elevated = build_deploy_elevated_commands(&bundle, req.archive_path.is_some());
-        }
-    }
-
-    // 2. Stage locally and upload via scp
-    let temp = tempfile::Builder::new()
-        .prefix("sds-ssh-stage-")
-        .tempdir()
-        .map_err(|e| e.to_string())?;
-    let local_stage = temp.path().join(&bundle.instance_name);
-    set_dir_private(&local_stage)?;
-    for file in bundle.files.values() {
-        write_atomic(
-            &local_stage.join(&file.rel_path),
-            file.content.as_bytes(),
-            file.mode == "0755",
-        )
-        .map_err(|e| e.to_string())?;
-    }
-
-    let mut mkdir_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
-    mkdir_args.push("--".into());
-    mkdir_args.push(ssh_target.clone());
-    mkdir_args.push(format!(
-        "umask 077 && mkdir -p \"$HOME/.local/share/sds-installer-stage/{}\" \"$HOME/Downloads/Moonlight\" \"$HOME/Downloads/Moonlight/Outbox\"",
-        bundle.instance_name
-    ));
-    let mk_out = Command::new("ssh")
-        .args(&mkdir_args)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !mk_out.status.success() {
-        return Err(format!(
-            "Remote mkdir failed: {}",
-            String::from_utf8_lossy(&mk_out.stderr)
-        ));
-    }
-
-    let mut scp_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
-    scp_args.push("-r".into());
-    scp_args.push("--".into());
-    scp_args.push(local_stage.display().to_string());
-    scp_args.push(format!("{ssh_target}:.local/share/sds-installer-stage/"));
-    emit.emit(
-        "deploy-ssh",
-        "info",
-        "Uploading generated configs over PQ SSH/SCP",
-    );
-    let scp_out = Command::new("scp")
-        .args(&scp_args)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !scp_out.status.success() {
-        return Err(format!(
-            "SCP upload failed: {}",
-            String::from_utf8_lossy(&scp_out.stderr)
-        ));
-    }
-
-    if let Some(ref archive) = req.archive_path {
-        let sha = req.archive_sha256.as_deref().unwrap_or("");
-        let ap = Path::new(archive);
-        verify_archive_file(ap, sha, MAX_ARCHIVE_BYTES).map_err(|e| e.to_string())?;
-        let archive_kind = detect_archive_kind(ap).map_err(|e| e.to_string())?;
-        let scp_src =
-            if !ap.is_absolute() && !archive.starts_with("./") && !archive.starts_with("../") {
-                format!("./{archive}")
-            } else {
-                archive.clone()
-            };
-        let mut scp_bin = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
-        scp_bin.push("--".into());
-        scp_bin.push(scp_src);
-        scp_bin.push(format!(
-            "{ssh_target}:.local/share/sds-installer-stage/{}/payload.archive",
-            bundle.instance_name
-        ));
-        let b_out = Command::new("scp")
-            .args(&scp_bin)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !b_out.status.success() {
-            return Err(format!(
-                "Archive upload failed: {}",
-                String::from_utf8_lossy(&b_out.stderr)
-            ));
-        }
-        let unpack_cmd = match archive_kind {
-            ArchiveKind::TarGz => "tar -xzf \"$arch\" -C \"$dst\"",
-            ArchiveKind::Zip => "unzip -qo \"$arch\" -d \"$dst\"",
-        };
-        let mut verify_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
-        verify_args.push("--".into());
-        verify_args.push(ssh_target.clone());
-        verify_args.push(format!(
-            "arch=\"$HOME/.local/share/sds-installer-stage/{}/payload.archive\" && dst=\"$HOME/.local/share/sds-installer-stage/{}/payload-unpacked\" && printf '%s  %s\\n' {} \"$arch\" | sha256sum -c - && rm -rf -- \"$dst\" && mkdir -p \"$dst\" && {unpack_cmd}",
-            bundle.instance_name,
-            bundle.instance_name,
-            shell_single_quote(sha)
-        ));
-        let v_out = Command::new("ssh")
-            .args(&verify_args)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !v_out.status.success() {
-            return Err(format!(
-                "Remote SHA-256 verification or extraction of uploaded archive failed: {}",
-                String::from_utf8_lossy(&v_out.stderr).trim()
-            ));
-        }
-    }
-
-    // Install user-owned configs and reload systemd --user without overwriting existing pairing credentials.
+/// Builds the remote `&&`-chained command to install user-owned configs and reload `systemd --user`,
+/// wrapping `(systemctl --user daemon-reload || true)` so prior `install -D` failures are never swallowed.
+fn build_remote_user_unit_install_cmd(
+    bundle: &GeneratedBundle,
+    desktop_privileges: DesktopPrivilegeMode,
+) -> String {
     let mut install_user_cmd = vec![
         "umask 077".to_string(),
         format!(
@@ -2038,24 +3816,403 @@ pub async fn deploy_host_ssh(
                 .target_hint
                 .strip_prefix("~/")
                 .unwrap_or(&file.target_hint);
+            if file.preserve_if_exists {
+                install_user_cmd.push(format!(
+                    "([ -e \"$HOME/{rel_home}\" ] || [ -L \"$HOME/{rel_home}\" ] || install -D -m {} \"$stage/{}\" \"$HOME/{rel_home}\")",
+                    file.mode, file.rel_path
+                ));
+                continue;
+            }
+            if file.rel_path == "sunshine.conf" {
+                install_user_cmd.push(format!(
+                    "([ ! -f \"$HOME/{rel_home}\" ] || cp -p \"$HOME/{rel_home}\" \"$HOME/{rel_home}.bak.$(date +%s)\")"
+                ));
+            }
             install_user_cmd.push(format!(
                 "install -D -m {} \"$stage/{}\" \"$HOME/{}\"",
                 file.mode, file.rel_path, rel_home
             ));
         }
     }
-    install_user_cmd.push("systemctl --user daemon-reload || true".into());
+    if bundle.profile.is_virtual_linux() && desktop_privileges == DesktopPrivilegeMode::AllowSudo {
+        install_user_cmd.push(format!(
+            "for sfx in display wayland; do dropin_dir=\"$HOME/.config/systemd/user/{}-$sfx.service.d\"; if [ ! -L \"$dropin_dir\" ]; then rm -f \"$dropin_dir/50-no-new-privileges.conf\"; fi; done",
+            bundle.instance_name
+        ));
+    }
+    let stale_sunshine = stale_sunshine_display_dropins(bundle);
+    if !stale_sunshine.is_empty() {
+        let files_list = stale_sunshine.join(" ");
+        install_user_cmd.push(format!(
+            "{{ dropin_dir=\"$HOME/.config/systemd/user/{}-sunshine.service.d\"; if [ ! -L \"$dropin_dir\" ]; then for f in {files_list}; do rm -f \"$dropin_dir/$f\"; done; fi; }}",
+            bundle.instance_name
+        ));
+    }
+    install_user_cmd.push("(systemctl --user daemon-reload || true)".into());
+    install_user_cmd.join(" && ")
+}
+
+/// Deploys generated host configuration and verified binaries to a remote host over PQ SSH,
+/// auto-detecting missing packages and using 1-click sudo elevation when enabled.
+pub async fn deploy_host_ssh(
+    req: &SshDeployRequest,
+    emit: &ProgressEmitter,
+) -> Result<ActionResult, String> {
+    deploy_host_ssh_with_auth(req, None, emit).await
+}
+
+fn build_ssh_deploy_elevated_commands(bundle: &GeneratedBundle, has_archive: bool) -> Vec<String> {
+    let mut elevated = Vec::new();
+    for file in bundle.files.values() {
+        if file.requires_root && file.target_hint.starts_with('/') {
+            elevated.push(format!(
+                "sudo install -D -m {} \"$HOME/.local/share/sds-installer-stage/{}/{}\" {}",
+                file.mode,
+                bundle.instance_name,
+                file.rel_path,
+                shell_single_quote(&file.target_hint)
+            ));
+        }
+    }
+    elevated.push("sudo loginctl enable-linger \"$USER\"".into());
+    if has_archive {
+        let remote_payload_dir = format!(
+            "\"$HOME/.local/share/sds-installer-stage/{}/payload\"",
+            bundle.instance_name
+        );
+        let install_bin = format!("{}/sunshine", bundle.install_dir);
+        let install_assets = format!("{}/assets", bundle.install_dir);
+        elevated.push(format!(
+            "sudo install -d -m 0755 {}",
+            shell_single_quote(&bundle.install_dir)
+        ));
+        elevated.push(format!(
+            "p=$(find {remote_payload_dir} -maxdepth 2 -type f -name sunshine -print -quit); [ -n \"$p\" ] && sudo install -D -m 0755 -- \"$p\" {} && if [ -d \"$(dirname \"$p\")/assets\" ]; then sudo rm -rf -- {} && sudo cp -R -- \"$(dirname \"$p\")/assets\" {}; fi",
+            shell_single_quote(&install_bin),
+            shell_single_quote(&install_assets),
+            shell_single_quote(&install_assets)
+        ));
+    }
+    elevated.extend(bundle.firewall.setup_streaming.clone());
+    elevated
+}
+
+/// Deploys generated host configuration and verified binaries over PQ SSH, optionally consuming an ephemeral `sudo -S` secret.
+pub async fn deploy_host_ssh_with_auth(
+    req: &SshDeployRequest,
+    sudo_pw: Option<SudoSecret>,
+    emit: &ProgressEmitter,
+) -> Result<ActionResult, String> {
+    if req.config.profile == crate::config_gen::HostProfileKind::WindowsHost {
+        return Err(
+            "Remote PQ-SSH deploy targets Linux systemd hosts; for Windows hosts use Local / `gen-config --profile windows-host` and run configure-windows-host.ps1 on the Windows host."
+                .into(),
+        );
+    }
+    let ssh_target = validate_ssh_target(&req.ssh_target).map_err(|e| e.to_string())?;
+    let host_ip = validate_ip_or_host(&req.host_ip).map_err(|e| e.to_string())?;
+    let mut bundle = generate_host_bundle(&req.config)?;
+
+    let mut planned = Vec::new();
+    let remote_stage = format!(
+        "~/.local/share/sds-installer-stage/{}",
+        bundle.instance_name
+    );
+    let mut elevated = build_ssh_deploy_elevated_commands(&bundle, req.archive_path.is_some());
+
+    let pq_flag = if req.require_pq_ssh {
+        format!(" -o KexAlgorithms={PQ_SSH_KEX_ALGS}")
+    } else {
+        String::new()
+    };
+    planned.push(format!(
+        "ssh{pq_flag} {ssh_target} <remote preflight & missing-package check{}>",
+        if req.include_storage_tools {
+            " + smartmontools/nvme-cli"
+        } else {
+            ""
+        }
+    ));
+    planned.push(format!(
+        "scp{pq_flag} -r <staged configs + apply-root.sh> {}",
+        format_scp_remote(&ssh_target, &format!("{remote_stage}/"))
+    ));
+
+    if let Some(ref archive) = req.archive_path {
+        let sha = req
+            .archive_sha256
+            .as_deref()
+            .ok_or_else(|| "archive_sha256 required with archive_path".to_string())?;
+        validate_sha256_hex(sha).map_err(|e| e.to_string())?;
+        planned.push(format!(
+            "scp{pq_flag} {archive} {} && remote sha256 verify ({sha}) & extract into {remote_stage}/payload",
+            format_scp_remote(&ssh_target, &format!("{remote_stage}/payload.archive"))
+        ));
+    }
+    if req.config.profile.is_virtual_linux()
+        && req.config.desktop_privileges == DesktopPrivilegeMode::AllowSudo
+    {
+        planned.push(format!(
+            "rm -f ~/.config/systemd/user/{}-{{display,wayland}}.service.d/50-no-new-privileges.conf (if present)",
+            bundle.instance_name
+        ));
+    }
+    let stale_sunshine_planned = stale_sunshine_display_dropins(&bundle);
+    if !stale_sunshine_planned.is_empty() {
+        planned.push(format!(
+            "rm -f ~/.config/systemd/user/{}-sunshine.service.d/{{{}}} (if present)",
+            bundle.instance_name,
+            stale_sunshine_planned.join(",")
+        ));
+    }
+    planned.push(format!("probe_host({host_ip}, ssh={ssh_target})"));
+
+    if req.dry_run {
+        emit.finish(
+            "deploy-ssh",
+            true,
+            format!("Dry-run validated for {ssh_target} ({host_ip})"),
+        );
+        return Ok(ActionResult {
+            ok: true,
+            dry_run: true,
+            summary: format!("Dry-run PQ SSH deploy plan ready for {ssh_target}"),
+            installed_path: Some(remote_stage),
+            commands_executed_or_planned: planned,
+            elevated_commands: elevated,
+            logs: emit.snapshot_logs(),
+            ..Default::default()
+        });
+    }
+
+    // 1. Remote preflight + missing package detection
+    crate::fleet::verify_ssh_target_is_lan(&ssh_target).await?;
+    emit.emit(
+        "deploy-ssh",
+        "info",
+        format!("Running remote preflight & package check on {ssh_target}"),
+    );
+    let mut pre_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
+    pre_args.push("--".into());
+    pre_args.push(ssh_target.clone());
+    pre_args.push(crate::host_deps::build_remote_deps_probe_sh_with_dual(
+        req.config.profile,
+        req.config.firewall_backend,
+        req.include_storage_tools,
+        req.config.enable_dual_display,
+    ));
+    let mut pre_cmd = Command::new("ssh");
+    pre_cmd.args(&pre_args).stdin(Stdio::null());
+    crate::platform::configure_tokio_cmd_env(&mut pre_cmd);
+    let pre_out = pre_cmd
+        .output()
+        .await
+        .map_err(|e| format!("ssh preflight spawn failed: {e}"))?;
+    if !pre_out.status.success() {
+        let err = String::from_utf8_lossy(&pre_out.stderr).trim().to_string();
+        emit.finish("deploy-ssh", false, format!("SSH preflight failed: {err}"));
+        return Err(format!("SSH preflight failed on {ssh_target}: {err}"));
+    }
+    let pre_stdout = String::from_utf8_lossy(&pre_out.stdout).to_string();
+    let remote_deps = crate::host_deps::parse_remote_deps_probe_with_dual(
+        &pre_stdout,
+        req.config.profile,
+        req.config.firewall_backend,
+        req.include_storage_tools,
+        req.config.enable_dual_display,
+    );
+    if req.config.firewall_backend == crate::config_gen::FirewallBackend::Auto {
+        if let Some(detected_fw) = remote_deps.detected_firewall {
+            if detected_fw != req.config.firewall_backend {
+                let mut updated_cfg = req.config.clone();
+                updated_cfg.firewall_backend = detected_fw;
+                bundle = generate_host_bundle(&updated_cfg)?;
+                elevated = build_ssh_deploy_elevated_commands(&bundle, req.archive_path.is_some());
+            }
+        }
+    }
+    emit.emit(
+        "deploy-ssh",
+        "info",
+        format!(
+            "Remote preflight (distro={}):\n{}",
+            remote_deps.distro.as_str(),
+            pre_stdout.trim()
+        ),
+    );
+    let missing_packages_detected = remote_deps.missing_packages.clone();
+    if !missing_packages_detected.is_empty() {
+        let pkg_cmds =
+            render_package_install_commands(remote_deps.distro, &missing_packages_detected)?;
+        emit.emit(
+            "deploy-ssh",
+            "info",
+            format!(
+                "Detected missing remote {} packages (will auto-install): {}",
+                remote_deps.distro.as_str(),
+                missing_packages_detected.join(", ")
+            ),
+        );
+        elevated.splice(0..0, pkg_cmds);
+    } else if remote_deps.distro != LinuxDistroFamily::Unknown {
+        emit.emit(
+            "deploy-ssh",
+            "ok",
+            format!(
+                "All required {} packages already installed on {ssh_target}",
+                remote_deps.distro.as_str()
+            ),
+        );
+    }
+
+    // 2. Stage locally (including apply-root.sh) and upload via scp
+    let temp = tempfile::Builder::new()
+        .prefix("sds-ssh-stage-")
+        .tempdir()
+        .map_err(|e| e.to_string())?;
+    let local_stage = temp.path().join(&bundle.instance_name);
+    set_dir_private(&local_stage)?;
+    for file in bundle.files.values() {
+        write_atomic(
+            &local_stage.join(&file.rel_path),
+            file.content.as_bytes(),
+            file.mode == "0755",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if !elevated.is_empty() {
+        let root_script_body = render_root_apply_script(None, None, &elevated);
+        write_atomic(
+            &local_stage.join("apply-root.sh"),
+            root_script_body.as_bytes(),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    let desktop_mkdir = if req.config.profile.is_virtual_linux() {
+        format!(
+            " \"$HOME/.local/share/{}-desktop/Desktop\"",
+            bundle.instance_name
+        )
+    } else {
+        String::new()
+    };
+    let mut mkdir_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
+    mkdir_args.push("--".into());
+    mkdir_args.push(ssh_target.clone());
+    mkdir_args.push(format!(
+        "umask 077 && mkdir -p \"$HOME/.local/share/sds-installer-stage/{}\" \"$HOME/Downloads/Moonlight\" \"$HOME/Downloads/Moonlight/Outbox\"{desktop_mkdir}",
+        bundle.instance_name
+    ));
+    let mut mk_cmd = Command::new("ssh");
+    mk_cmd.args(&mkdir_args).stdin(Stdio::null());
+    crate::platform::configure_tokio_cmd_env(&mut mk_cmd);
+    let mk_out = mk_cmd.output().await.map_err(|e| e.to_string())?;
+    if !mk_out.status.success() {
+        return Err(format!(
+            "Remote mkdir failed: {}",
+            String::from_utf8_lossy(&mk_out.stderr)
+        ));
+    }
+
+    let mut scp_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
+    scp_args.push("-r".into());
+    scp_args.push("--".into());
+    scp_args.push(local_stage.display().to_string());
+    scp_args.push(format_scp_remote(
+        &ssh_target,
+        ".local/share/sds-installer-stage/",
+    ));
+    emit.emit(
+        "deploy-ssh",
+        "info",
+        "Uploading generated configs & apply-root.sh over PQ SSH/SCP",
+    );
+    let mut scp_cmd = Command::new("scp");
+    scp_cmd.args(&scp_args).stdin(Stdio::null());
+    crate::platform::configure_tokio_cmd_env(&mut scp_cmd);
+    let scp_out = scp_cmd.output().await.map_err(|e| e.to_string())?;
+    if !scp_out.status.success() {
+        return Err(format!(
+            "SCP upload failed: {}",
+            String::from_utf8_lossy(&scp_out.stderr)
+        ));
+    }
+
+    if let Some(ref archive) = req.archive_path {
+        let sha = req.archive_sha256.as_deref().unwrap_or("");
+        let ap = Path::new(archive);
+        verify_archive_file(ap, sha, MAX_ARCHIVE_BYTES).map_err(|e| e.to_string())?;
+        // Fail fast locally before uploading if archive has unsafe paths or wrong binary architecture/ELF.
+        let local_check_dir = temp.path().join("payload-check");
+        extract_any_client_archive(ap, &local_check_dir, false)?;
+        let _ = locate_host_payload_paths(&local_check_dir, "sunshine", &BinaryFormat::Elf)?;
+
+        let mut scp_bin = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
+        scp_bin.push("--".into());
+        scp_bin.push(archive.clone());
+        scp_bin.push(format_scp_remote(
+            &ssh_target,
+            &format!(
+                ".local/share/sds-installer-stage/{}/payload.archive",
+                bundle.instance_name
+            ),
+        ));
+        let mut b_cmd = Command::new("scp");
+        b_cmd.args(&scp_bin).stdin(Stdio::null());
+        crate::platform::configure_tokio_cmd_env(&mut b_cmd);
+        let b_out = b_cmd.output().await.map_err(|e| e.to_string())?;
+        if !b_out.status.success() {
+            return Err(format!(
+                "Archive upload failed: {}",
+                String::from_utf8_lossy(&b_out.stderr)
+            ));
+        }
+        let remote_archive = format!(
+            "\"$HOME/.local/share/sds-installer-stage/{}/payload.archive\"",
+            bundle.instance_name
+        );
+        let remote_payload_dir = format!(
+            "\"$HOME/.local/share/sds-installer-stage/{}/payload\"",
+            bundle.instance_name
+        );
+        let remote_verify_extract = format!(
+            "printf '%s  %s\\n' {} {remote_archive} | sha256sum -c - && \
+             rm -rf {remote_payload_dir} && mkdir -p {remote_payload_dir} && \
+             magic=$(od -An -tx1 -N2 {remote_archive} | tr -d '[:space:]') && \
+             if [ \"$magic\" = 1f8b ]; then tar -xzf {remote_archive} -C {remote_payload_dir}; \
+             elif [ \"$magic\" = 504b ]; then unzip -q {remote_archive} -d {remote_payload_dir}; \
+             else echo 'Unsupported remote archive format' >&2; exit 1; fi && \
+             if find {remote_payload_dir} -type l | grep -q .; then echo 'Refusing symlink in remote payload' >&2; exit 1; fi",
+            shell_single_quote(sha),
+        );
+        let mut verify_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
+        verify_args.push("--".into());
+        verify_args.push(ssh_target.clone());
+        verify_args.push(remote_verify_extract);
+        let mut v_cmd = Command::new("ssh");
+        v_cmd.args(&verify_args).stdin(Stdio::null());
+        crate::platform::configure_tokio_cmd_env(&mut v_cmd);
+        let v_out = v_cmd.output().await.map_err(|e| e.to_string())?;
+        if !v_out.status.success() {
+            return Err(format!(
+                "Remote SHA-256 verification or extraction failed: {}",
+                String::from_utf8_lossy(&v_out.stderr).trim()
+            ));
+        }
+    }
+
+    let user_unit_cmd = build_remote_user_unit_install_cmd(&bundle, req.config.desktop_privileges);
 
     let mut apply_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
     apply_args.push("--".into());
     apply_args.push(ssh_target.clone());
-    apply_args.push(install_user_cmd.join(" && "));
-    let apply_out = Command::new("ssh")
-        .args(&apply_args)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    apply_args.push(user_unit_cmd);
+    let mut apply_cmd = Command::new("ssh");
+    apply_cmd.args(&apply_args).stdin(Stdio::null());
+    crate::platform::configure_tokio_cmd_env(&mut apply_cmd);
+    let apply_out = apply_cmd.output().await.map_err(|e| e.to_string())?;
     if !apply_out.status.success() {
         return Err(format!(
             "Remote user unit placement failed: {}",
@@ -2063,67 +4220,45 @@ pub async fn deploy_host_ssh(
         ));
     }
 
-    let mut sudo_ok = true;
-    let mut sudo_err_msg = None;
-    if req.execute_sudo && !elevated.is_empty() {
-        emit.emit(
-            "deploy-ssh",
-            "info",
-            "Applying root-owned files, payload & firewall via sudo -n",
-        );
-        let sudo_cmd = elevated
-            .iter()
-            .map(|c| c.replacen("sudo ", "sudo -n ", 1))
-            .collect::<Vec<_>>()
-            .join(" && ");
-        let mut s_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
-        s_args.push("--".into());
-        s_args.push(ssh_target.clone());
-        s_args.push(sudo_cmd);
-        let s_out = Command::new("ssh")
-            .args(&s_args)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !s_out.status.success() {
-            sudo_ok = false;
-            let err = String::from_utf8_lossy(&s_out.stderr).trim().to_string();
-            sudo_err_msg = Some(err.clone());
-            emit.emit(
-                "deploy-ssh",
-                "error",
-                format!("Non-interactive sudo failed: {err}"),
+    // Write local 1-click Terminal launcher file and apply remote sudo script when requested
+    let mut terminal_launcher_path = None;
+    let remote_rel_script = format!(
+        ".local/share/sds-installer-stage/{}/apply-root.sh",
+        bundle.instance_name
+    );
+    let mut outcome = ElevationOutcome {
+        applied: elevated.is_empty(),
+        needs_sudo_prompt: false,
+        auth_error: None,
+    };
+
+    if !elevated.is_empty() {
+        if let Ok(home) = user_home() {
+            let local_launcher_dir = home
+                .join(".local/share/sds-installer-stage")
+                .join(&bundle.instance_name);
+            let _ = set_dir_private(&local_launcher_dir);
+            let launcher = local_launcher_dir.join(terminal_launcher_filename("ssh-apply-root"));
+            let remote_exec_line = format!("sudo /bin/bash \"$HOME/{remote_rel_script}\"");
+            let launcher_body = render_remote_ssh_terminal_launcher(
+                &ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key),
+                &ssh_target,
+                &remote_exec_line,
+            );
+            if write_atomic(&launcher, launcher_body.as_bytes(), true).is_ok() {
+                terminal_launcher_path = Some(launcher.display().to_string());
+            }
+        }
+
+        if req.execute_sudo {
+            outcome = execute_remote_ssh_root_script(
+                &ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key),
+                &ssh_target,
+                &remote_rel_script,
+                sudo_pw,
+                emit,
             );
         }
-    }
-
-    // Enable and start systemd user services when the installed binary is present.
-    let target_units: Vec<String> = match req.config.profile {
-        HostProfileKind::LinuxVirtualX11 => vec![
-            format!("{}-audio.service", bundle.instance_name),
-            format!("{}-display.service", bundle.instance_name),
-            format!("{}-sunshine.service", bundle.instance_name),
-        ],
-        HostProfileKind::LinuxPhysicalX11 => {
-            vec![format!("{}-sunshine.service", bundle.instance_name)]
-        }
-        HostProfileKind::WindowsHost => Vec::new(),
-    };
-    if !target_units.is_empty() {
-        let mut start_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
-        start_args.push("--".into());
-        start_args.push(ssh_target.clone());
-        start_args.push(format!(
-            "systemctl --user daemon-reload >/dev/null 2>&1 || true; if [ -x {}/sunshine ]; then systemctl --user enable --now {} >/dev/null 2>&1 || true; fi",
-            shell_single_quote(&bundle.install_dir),
-            target_units.join(" ")
-        ));
-        let _ = Command::new("ssh")
-            .args(&start_args)
-            .stdin(Stdio::null())
-            .output()
-            .await;
     }
 
     // 3. Cryptographically probe deployed host
@@ -2141,17 +4276,19 @@ pub async fn deploy_host_ssh(
     .await
     .ok();
 
-    let summary = if sudo_ok {
-        format!("Deployed host configuration to {ssh_target} ({host_ip})")
+    let summary = if outcome.applied {
+        format!("Deployed & applied root setup cleanly on {ssh_target} ({host_ip})")
+    } else if let Some(ref err) = outcome.auth_error {
+        format!("User configs deployed on {ssh_target}, but elevated root setup failed: {err}")
+    } else if outcome.needs_sudo_prompt {
+        format!("User configs deployed on {ssh_target}; awaiting sudo authorization")
     } else {
-        format!(
-            "User configs deployed to {ssh_target} ({host_ip}), but sudo -n failed: {}",
-            sudo_err_msg.unwrap_or_default()
-        )
+        format!("Deployed user configuration to {ssh_target} ({host_ip}); use 1-click Terminal/sudo to apply root setup")
     };
-    emit.finish("deploy-ssh", sudo_ok, summary.clone());
+    let step_ok = outcome.applied || (!req.execute_sudo && outcome.auth_error.is_none());
+    emit.finish("deploy-ssh", step_ok, &summary);
     Ok(ActionResult {
-        ok: sudo_ok,
+        ok: true,
         dry_run: false,
         summary,
         installed_path: Some(remote_stage),
@@ -2159,6 +4296,78 @@ pub async fn deploy_host_ssh(
         elevated_commands: elevated,
         logs: emit.snapshot_logs(),
         probe_report,
+        missing_packages_detected,
+        elevated_applied: outcome.applied,
+        needs_sudo_prompt: outcome.needs_sudo_prompt,
+        auth_error: outcome.auth_error,
+        sudo_target_label: outcome.needs_sudo_prompt.then(|| ssh_target.clone()),
+        elevation_script_path: (!outcome.applied).then(|| format!("ssh:{ssh_target}")),
+        terminal_launcher_path,
+    })
+}
+
+/// Runs only the already-uploaded remote `apply-root.sh` via `sudo -S` stdin pipe or `sudo -n`, then re-probes host.
+pub async fn apply_staged_elevated_ssh(
+    req: &SshDeployRequest,
+    sudo_pw: Option<SudoSecret>,
+    emit: &ProgressEmitter,
+) -> Result<ActionResult, String> {
+    let ssh_target = validate_ssh_target(&req.ssh_target).map_err(|e| e.to_string())?;
+    let host_ip = validate_ip_or_host(&req.host_ip).map_err(|e| e.to_string())?;
+    let instance = validate_instance_name(&req.config.instance_name).map_err(|e| e.to_string())?;
+    let remote_rel_script = format!(".local/share/sds-installer-stage/{instance}/apply-root.sh");
+    let outcome = execute_remote_ssh_root_script(
+        &ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key),
+        &ssh_target,
+        &remote_rel_script,
+        sudo_pw,
+        emit,
+    );
+    let probe_report = if outcome.applied {
+        probe_host(&HostProbeRequest {
+            host: host_ip.clone(),
+            https_port: 47984,
+            http_port: 47989,
+            webui_port: 47990,
+            rtsp_port: 48010,
+            ssh_target: Some(ssh_target.clone()),
+            require_pq_ssh: req.require_pq_ssh,
+            strict_ssh_host_key: req.strict_ssh_host_key,
+            ssh_cert_path: None,
+        })
+        .await
+        .ok()
+    } else {
+        None
+    };
+
+    let terminal_launcher_path = user_home().ok().and_then(|home| {
+        let p = home
+            .join(".local/share/sds-installer-stage")
+            .join(&instance)
+            .join(terminal_launcher_filename("ssh-apply-root"));
+        p.is_file().then(|| p.display().to_string())
+    });
+
+    let summary = if outcome.applied {
+        format!("Remote root setup applied on {ssh_target} ({host_ip})")
+    } else {
+        format!("Remote sudo authorization required or failed on {ssh_target}")
+    };
+    emit.finish("sudo-ssh", outcome.applied, &summary);
+    Ok(ActionResult {
+        ok: true,
+        summary,
+        installed_path: Some(format!("~/.local/share/sds-installer-stage/{instance}")),
+        logs: emit.snapshot_logs(),
+        probe_report,
+        elevated_applied: outcome.applied,
+        needs_sudo_prompt: outcome.needs_sudo_prompt,
+        auth_error: outcome.auth_error,
+        sudo_target_label: outcome.needs_sudo_prompt.then(|| ssh_target.clone()),
+        elevation_script_path: Some(format!("ssh:{ssh_target}")),
+        terminal_launcher_path,
+        ..Default::default()
     })
 }
 
@@ -2169,11 +4378,26 @@ async fn run_streaming_command(
     emit: &ProgressEmitter,
     step: &str,
 ) -> Result<(), String> {
+    run_streaming_command_env(program, args, cwd, &[], emit, step).await
+}
+
+async fn run_streaming_command_env(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    envs: &[(&str, &str)],
+    emit: &ProgressEmitter,
+    step: &str,
+) -> Result<(), String> {
     let mut cmd = Command::new(program);
+    crate::platform::configure_tokio_cmd_env(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -2216,13 +4440,87 @@ async fn run_streaming_command(
     Ok(())
 }
 
+/// Shared helper to execute pairing firewall open/close commands via PQ SSH (`sudo -n` or `sudo -S` stdin)
+/// and prepare a 1-click Terminal launcher fallback on `needs_sudo_prompt`.
+pub async fn run_pairing_firewall_ssh_with_auth(
+    ssh_target: &str,
+    require_pq_ssh: bool,
+    strict_ssh_host_key: bool,
+    cmds: &[String],
+    launcher_name: &str,
+    sudo_pw: Option<SudoSecret>,
+    emit: &ProgressEmitter,
+) -> (ElevationOutcome, Option<String>) {
+    if cmds.is_empty() {
+        return (
+            ElevationOutcome {
+                applied: true,
+                needs_sudo_prompt: false,
+                auth_error: None,
+            },
+            None,
+        );
+    }
+    let ssh_target_clean = match validate_ssh_target(ssh_target) {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                ElevationOutcome {
+                    applied: false,
+                    needs_sudo_prompt: false,
+                    auth_error: Some(e.to_string()),
+                },
+                None,
+            )
+        }
+    };
+    let root_script_cmd = cmds
+        .iter()
+        .map(|c| crate::elevation::strip_sudo_prefixes(c))
+        .collect::<Vec<_>>()
+        .join(" && ");
+    let base_args = ssh_base_args(require_pq_ssh, strict_ssh_host_key);
+
+    let mut launcher_path = None;
+    if let Ok(home) = user_home() {
+        let dir = home.join(".local/share/sds-installer-stage/pairing");
+        let _ = set_dir_private(&dir);
+        let p = dir.join(terminal_launcher_filename(launcher_name));
+        let interactive_cmd = format!("sudo /bin/sh -c {}", shell_single_quote(&root_script_cmd));
+        let body =
+            render_remote_ssh_terminal_launcher(&base_args, &ssh_target_clean, &interactive_cmd);
+        if write_atomic(&p, body.as_bytes(), true).is_ok() {
+            launcher_path = Some(p.display().to_string());
+        }
+    }
+
+    let outcome = execute_remote_ssh_sudo(
+        &base_args,
+        &ssh_target_clean,
+        &root_script_cmd,
+        sudo_pw,
+        emit,
+    );
+    (outcome, launcher_path)
+}
+
 /// Opens a guided pairing session:
 /// 1) Verifies host PQ TLS 1.3 + SSH cert fingerprint match (anti-MITM)
-/// 2) Prepares firewall commands to temporarily allow 47989/tcp from controller_ip
+/// 2) Prepares & executes firewall commands to temporarily allow 47989/tcp from controller_ip
 /// 3) Spawns a managed loopback-only SSH tunnel to 127.0.0.1:47990
 pub async fn open_pairing_session(
     mgr: &PairingManager,
     req: &OpenPairingRequest,
+    emit: &ProgressEmitter,
+) -> Result<OpenPairingResponse, String> {
+    open_pairing_session_with_auth(mgr, req, None, emit).await
+}
+
+/// Opens a guided pairing session, optionally consuming an ephemeral `sudo -S` secret for 47989/tcp.
+pub async fn open_pairing_session_with_auth(
+    mgr: &PairingManager,
+    req: &OpenPairingRequest,
+    sudo_pw: Option<SudoSecret>,
     emit: &ProgressEmitter,
 ) -> Result<OpenPairingResponse, String> {
     let host = validate_ip_or_host(&req.host).map_err(|e| e.to_string())?;
@@ -2231,26 +4529,28 @@ pub async fn open_pairing_session(
         validate_lan_controller_ip(&req.controller_ip).map_err(|e| e.to_string())?;
     let mut effective_fw = req.firewall_backend;
     if effective_fw == crate::config_gen::FirewallBackend::Auto && !req.dry_run {
+        crate::fleet::verify_ssh_target_is_lan(&ssh_target).await?;
         let mut fw_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
         fw_args.push("--".into());
         fw_args.push(ssh_target.clone());
         fw_args.push(
             "if command -v ufw >/dev/null 2>&1; then echo FW=ufw; elif command -v firewall-cmd >/dev/null 2>&1; then echo FW=firewalld; elif command -v nft >/dev/null 2>&1; then echo FW=nftables; fi".into(),
         );
-        if let Ok(out) = Command::new("ssh")
-            .args(&fw_args)
-            .stdin(Stdio::null())
-            .output()
-            .await
-        {
+        let mut fw_cmd = Command::new("ssh");
+        fw_cmd.args(&fw_args).stdin(Stdio::null());
+        crate::platform::configure_tokio_cmd_env(&mut fw_cmd);
+        if let Ok(out) = fw_cmd.output().await {
             if out.status.success() {
-                if let Some(detected) =
-                    detect_remote_firewall_from_preflight(&String::from_utf8_lossy(&out.stdout))
+                if let Some(detected) = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .find_map(crate::host_deps::parse_firewall_line)
                 {
                     effective_fw = detected;
                 }
             }
         }
+    } else if !req.dry_run {
+        crate::fleet::verify_ssh_target_is_lan(&ssh_target).await?;
     }
     let fw = crate::config_gen::generate_firewall_commands(effective_fw, controller_ip, false);
 
@@ -2264,6 +4564,9 @@ pub async fn open_pairing_session(
             firewall_opened_automatically: false,
             dry_run: true,
             pending_pairings: Vec::new(),
+            needs_sudo_prompt: false,
+            auth_error: None,
+            terminal_launcher_path: None,
         });
     }
 
@@ -2300,25 +4603,24 @@ pub async fn open_pairing_session(
         .ok_or_else(|| "Missing verified server certificate SHA-256".to_string())?;
 
     let mut firewall_opened_automatically = false;
+    let mut needs_sudo_prompt = false;
+    let mut auth_error = None;
+    let mut terminal_launcher_path = None;
     if req.execute_sudo_firewall && !fw.open_pairing_47989.is_empty() {
-        let cmd_str = fw
-            .open_pairing_47989
-            .iter()
-            .map(|c| c.replacen("sudo ", "sudo -n ", 1))
-            .collect::<Vec<_>>()
-            .join(" && ");
-        let mut args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
-        args.push("--".into());
-        args.push(ssh_target.clone());
-        args.push(cmd_str);
-        if let Ok(out) = Command::new("ssh")
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-            .await
-        {
-            firewall_opened_automatically = out.status.success();
-        }
+        let (outcome, launcher) = run_pairing_firewall_ssh_with_auth(
+            &ssh_target,
+            req.require_pq_ssh,
+            req.strict_ssh_host_key,
+            &fw.open_pairing_47989,
+            "ssh-pairing-open",
+            sudo_pw,
+            emit,
+        )
+        .await;
+        firewall_opened_automatically = outcome.applied;
+        needs_sudo_prompt = outcome.needs_sudo_prompt;
+        auth_error = outcome.auth_error;
+        terminal_launcher_path = launcher;
     }
 
     // Reserve an unused local loopback port briefly, then pass it to ssh -N -L
@@ -2326,7 +4628,8 @@ pub async fn open_pairing_session(
     let local_port = listener.local_addr().map_err(|e| e.to_string())?.port();
     drop(listener);
 
-    let mut tunnel_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
+    let mut tunnel_args =
+        ssh_base_args_for_forwarding(req.require_pq_ssh, req.strict_ssh_host_key, true);
     tunnel_args.extend([
         "-N".into(),
         "-o".into(),
@@ -2336,11 +4639,14 @@ pub async fn open_pairing_session(
         "--".into(),
         ssh_target.clone(),
     ]);
-    let mut child = Command::new("ssh")
+    let mut tunnel_cmd = Command::new("ssh");
+    tunnel_cmd
         .args(&tunnel_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::platform::configure_tokio_cmd_env(&mut tunnel_cmd);
+    let mut child = tunnel_cmd
         .spawn()
         .map_err(|e| format!("failed to start SSH admin tunnel: {e}"))?;
 
@@ -2377,8 +4683,7 @@ pub async fn open_pairing_session(
                 strict_ssh_host_key: req.strict_ssh_host_key,
                 local_port,
                 cert_sha256_hex: cert_sha.clone(),
-                open_cmds: fw.open_pairing_47989.clone(),
-                close_cmds: fw.close_pairing_47989,
+                close_cmds: fw.close_pairing_47989.clone(),
                 tunnel_child: Some(child),
             },
         );
@@ -2399,6 +4704,9 @@ pub async fn open_pairing_session(
         firewall_opened_automatically,
         dry_run: false,
         pending_pairings: Vec::new(),
+        needs_sudo_prompt,
+        auth_error,
+        terminal_launcher_path,
     })
 }
 
@@ -2451,6 +4759,42 @@ impl ServerCertVerifier for PinnedSha256ServerVerifier {
     }
 }
 
+struct EphemeralString(String);
+
+impl EphemeralString {
+    fn wipe(&mut self) {
+        crate::elevation::zeroize_string(&mut self.0);
+    }
+}
+
+impl std::ops::Deref for EphemeralString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for EphemeralString {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+struct EphemeralBytes(Vec<u8>);
+
+impl EphemeralBytes {
+    fn wipe(&mut self) {
+        crate::elevation::zeroize_bytes(&mut self.0);
+    }
+}
+
+impl Drop for EphemeralBytes {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 fn is_chunked_transfer_encoding(headers: &str) -> bool {
     headers.lines().any(|line| {
         line.split_once(':').is_some_and(|(name, val)| {
@@ -2489,6 +4833,15 @@ pub fn decode_chunked_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
         }
         rest = &rest[size + 2..];
     }
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` payload cleanly.
+pub fn decode_http_chunked(body: &str) -> Result<String, String> {
+    let mut decoded = EphemeralBytes(decode_chunked_bytes(body.as_bytes())?);
+    let out = String::from_utf8(decoded.0.clone())
+        .map_err(|e| format!("Non-UTF8 chunked HTTP body: {e}"));
+    decoded.wipe();
+    out
 }
 
 async fn pinned_admin_https_request(
@@ -2544,51 +4897,79 @@ async fn pinned_admin_https_request(
         .map_err(|e| format!("Pinned PQ TLS 1.3 to Sunshine Web UI failed: {e}"))?;
 
     let body = json_body.unwrap_or("");
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:47990\r\nOrigin: https://127.0.0.1:47990\r\nAuthorization: {basic_auth_header}\r\nConnection: close\r\n"
-    );
-    if let Some(csrf) = csrf_token {
-        req.push_str(&format!("X-CSRF-Token: {csrf}\r\n"));
-    }
-    if json_body.is_some() {
-        req.push_str(&format!(
+    let content_len_header = if json_body.is_some() {
+        format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
             body.len()
-        ));
+        )
+    } else {
+        String::new()
+    };
+    let cap = method.len()
+        + 1
+        + path.len()
+        + 69
+        + 15
+        + basic_auth_header.len()
+        + 21
+        + csrf_token.map_or(0, |c| 14 + c.len() + 2)
+        + content_len_header.len()
+        + 2
+        + body.len();
+    let mut req_buf = EphemeralString(String::with_capacity(cap));
+    req_buf.0.push_str(method);
+    req_buf.0.push(' ');
+    req_buf.0.push_str(path);
+    req_buf.0.push_str(
+        " HTTP/1.1\r\nHost: 127.0.0.1:47990\r\nOrigin: https://127.0.0.1:47990\r\nAuthorization: ",
+    );
+    req_buf.0.push_str(basic_auth_header);
+    req_buf.0.push_str("\r\nConnection: close\r\n");
+    if let Some(csrf) = csrf_token {
+        req_buf.0.push_str("X-CSRF-Token: ");
+        req_buf.0.push_str(csrf);
+        req_buf.0.push_str("\r\n");
     }
-    req.push_str("\r\n");
-    req.push_str(body);
+    if !content_len_header.is_empty() {
+        req_buf.0.push_str(&content_len_header);
+    }
+    req_buf.0.push_str("\r\n");
+    req_buf.0.push_str(body);
 
-    tls.write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("Write request failed: {e}"))?;
+    let write_res = tls.write_all(req_buf.as_bytes()).await;
+    req_buf.wipe();
+    write_res.map_err(|e| format!("Write request failed: {e}"))?;
     tls.flush().await.map_err(|e| e.to_string())?;
 
-    let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(30), tls.read_to_end(&mut raw))
+    let mut raw = EphemeralBytes(Vec::new());
+    tokio::time::timeout(Duration::from_secs(30), tls.read_to_end(&mut raw.0))
         .await
         .map_err(|_| "Timed out reading Sunshine admin response".to_string())?
         .map_err(|e| format!("Read response failed: {e}"))?;
 
     let hdr_end = raw
+        .0
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| "Malformed HTTP response from Sunshine".to_string())?;
-    let head = String::from_utf8_lossy(&raw[..hdr_end]);
-    let raw_body = &raw[hdr_end + 4..];
+    let head = String::from_utf8_lossy(&raw.0[..hdr_end]);
+    let raw_body = &raw.0[hdr_end + 4..];
     let status_line = head.lines().next().unwrap_or("");
     let status_code = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    let resp_body = if is_chunked_transfer_encoding(&head) {
-        let decoded = decode_chunked_bytes(raw_body)?;
-        String::from_utf8_lossy(&decoded).to_string()
+    let final_body = if is_chunked_transfer_encoding(&head) {
+        let mut decoded = EphemeralBytes(decode_chunked_bytes(raw_body)?);
+        let s = String::from_utf8_lossy(&decoded.0).to_string();
+        decoded.wipe();
+        s
     } else {
         String::from_utf8_lossy(raw_body).to_string()
     };
-    Ok((status_code, resp_body))
+    raw.wipe();
+    Ok((status_code, final_body))
 }
 
 /// Submits PIN pairing and client permissions over the pinned loopback SSH tunnel (never logging secrets).
@@ -2597,7 +4978,7 @@ pub async fn submit_pairing_pin(
     req: &SubmitPairingPinRequest,
     emit: &ProgressEmitter,
 ) -> Result<SubmitPairingPinResponse, String> {
-    let pin = validate_pin(&req.pin).map_err(|e| e.to_string())?;
+    let mut pin = EphemeralString(validate_pin(&req.pin).map_err(|e| e.to_string())?);
     let client_name = req.client_name.trim();
     if client_name.is_empty()
         || client_name.len() > 128
@@ -2617,18 +4998,20 @@ pub async fn submit_pairing_pin(
         (sess.local_port, sess.cert_sha256_hex.clone())
     };
 
-    let auth_raw = format!("{}:{}", req.admin_user, req.admin_pass);
-    let auth_header = format!(
-        "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(auth_raw.as_bytes())
-    );
+    let mut auth_raw = EphemeralString(format!("{}:{}", req.admin_user, req.admin_pass));
+    let mut auth_header =
+        EphemeralString(String::with_capacity(6 + auth_raw.len().div_ceil(3) * 4));
+    auth_header.0.push_str("Basic ");
+    base64::engine::general_purpose::STANDARD
+        .encode_string(auth_raw.as_bytes(), &mut auth_header.0);
+    auth_raw.wipe();
 
     emit.emit(
         "pairing",
         "info",
         "Fetching CSRF token from pinned Sunshine Web UI",
     );
-    let (csrf_status, csrf_body) = pinned_admin_https_request(
+    let (csrf_status, mut csrf_body) = pinned_admin_https_request(
         local_port,
         &cert_sha,
         "GET",
@@ -2639,18 +5022,44 @@ pub async fn submit_pairing_pin(
     )
     .await?;
     if csrf_status != 200 {
+        crate::elevation::zeroize_string(&mut csrf_body);
         return Err(format!(
             "Sunshine authentication failed (HTTP {csrf_status})"
         ));
     }
-    let csrf_json: serde_json::Value =
-        serde_json::from_str(&csrf_body).map_err(|e| e.to_string())?;
-    let csrf_token = csrf_json
-        .get("csrf_token")
-        .or_else(|| csrf_json.get("token"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Missing csrf_token in Sunshine response".to_string())?
-        .to_string();
+    #[derive(serde::Deserialize)]
+    struct CsrfTokenResponse {
+        csrf_token: Option<String>,
+        token: Option<String>,
+    }
+    impl Drop for CsrfTokenResponse {
+        fn drop(&mut self) {
+            if let Some(ref mut s) = self.csrf_token {
+                crate::elevation::zeroize_string(s);
+            }
+            if let Some(ref mut s) = self.token {
+                crate::elevation::zeroize_string(s);
+            }
+        }
+    }
+    let mut csrf_parsed: CsrfTokenResponse = match serde_json::from_str(&csrf_body) {
+        Ok(v) => {
+            crate::elevation::zeroize_string(&mut csrf_body);
+            v
+        }
+        Err(e) => {
+            crate::elevation::zeroize_string(&mut csrf_body);
+            return Err(e.to_string());
+        }
+    };
+    let mut csrf_token = EphemeralString(
+        csrf_parsed
+            .csrf_token
+            .take()
+            .or_else(|| csrf_parsed.token.take())
+            .ok_or_else(|| "Missing csrf_token in Sunshine response".to_string())?,
+    );
+    drop(csrf_parsed);
 
     let pairing_id = if let Some(ref pid) = req.pairing_id {
         if !pid.trim().is_empty() {
@@ -2662,15 +5071,24 @@ pub async fn submit_pairing_pin(
         fetch_latest_pairing_id(local_port, &cert_sha, &auth_header).await?
     };
 
-    let pin_payload = serde_json::json!({
-        "pairing_id": pairing_id,
-        "pin": pin,
-        "name": client_name,
-    })
-    .to_string();
+    #[derive(serde::Serialize)]
+    struct PinPayload<'a> {
+        pairing_id: &'a str,
+        pin: &'a str,
+        name: &'a str,
+    }
+    let mut pin_payload = EphemeralString(
+        serde_json::to_string(&PinPayload {
+            pairing_id: &pairing_id,
+            pin: &pin,
+            name: client_name,
+        })
+        .map_err(|e| e.to_string())?,
+    );
+    pin.wipe();
 
     emit.emit("pairing", "info", "Submitting PIN approval to Sunshine");
-    let (pin_status, pin_body) = pinned_admin_https_request(
+    let pin_resp = pinned_admin_https_request(
         local_port,
         &cert_sha,
         "POST",
@@ -2679,7 +5097,11 @@ pub async fn submit_pairing_pin(
         Some(&csrf_token),
         Some(&pin_payload),
     )
-    .await?;
+    .await;
+    pin_payload.wipe();
+    csrf_token.wipe();
+    auth_header.wipe();
+    let (pin_status, pin_body) = pin_resp?;
     if pin_status != 200 {
         return Err(format!("Sunshine /api/pin returned HTTP {pin_status}"));
     }
@@ -2726,26 +5148,28 @@ pub async fn submit_pairing_pin(
         .await?;
         if list_status != 200 {
             return Err(format!(
-                "GET /api/clients/list failed with HTTP {list_status}"
+                "Client paired cleanly, but GET /api/clients/list failed with HTTP {list_status} while granting permissions"
             ));
         }
         let list_json: serde_json::Value = serde_json::from_str(&list_body)
-            .map_err(|e| format!("Invalid JSON from /api/clients/list: {e}"))?;
+            .map_err(|e| format!("Client paired, but invalid JSON from /api/clients/list: {e}"))?;
         let arr = list_json
             .get("named_certs")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| "Missing named_certs in /api/clients/list response".to_string())?;
-        let found = arr
+            .ok_or_else(|| {
+                "Client paired, but /api/clients/list response missed named_certs".to_string()
+            })?;
+        let uuid = arr
             .iter()
             .rev()
             .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(client_name))
-            .ok_or_else(|| {
-                format!("Newly paired client '{client_name}' not found in /api/clients/list")
-            })?;
-        let uuid = found
-            .get("uuid")
+            .or_else(|| arr.last())
+            .and_then(|c| c.get("uuid"))
             .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("Client '{client_name}' entry has no uuid"))?;
+            .ok_or_else(|| {
+                "Client paired, but UUID could not be resolved in /api/clients/list to apply permissions"
+                    .to_string()
+            })?;
         client_uuid = Some(uuid.to_string());
         let perm_payload = serde_json::json!({
             "uuid": uuid,
@@ -2764,11 +5188,20 @@ pub async fn submit_pairing_pin(
         .await?;
         if p_status != 200 {
             return Err(format!(
-                "POST /api/clients/permissions failed with HTTP {p_status}"
+                "Client paired (UUID {uuid}), but POST /api/clients/permissions failed with HTTP {p_status}: {}",
+                p_body.trim()
             ));
         }
-        let p_json: serde_json::Value = serde_json::from_str(&p_body)
-            .map_err(|e| format!("Invalid JSON from /api/clients/permissions: {e}"))?;
+        let p_json: serde_json::Value = serde_json::from_str(&p_body).map_err(|e| {
+            format!(
+                "Client paired (UUID {uuid}), but invalid JSON from /api/clients/permissions: {e}"
+            )
+        })?;
+        if p_json.get("status").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(format!(
+                "Client paired (UUID {uuid}), but Sunshine rejected permission update: {p_body}"
+            ));
+        }
         if let Some(perms) = p_json.get("permissions").and_then(|v| v.as_array()) {
             applied_permissions = perms
                 .iter()
@@ -2777,6 +5210,8 @@ pub async fn submit_pairing_pin(
         }
     }
 
+    auth_header.wipe();
+    csrf_token.wipe();
     emit.emit("pairing", "ok", "Client paired and permissions updated");
     Ok(SubmitPairingPinResponse {
         paired: true,
@@ -2823,6 +5258,16 @@ pub async fn close_pairing_session(
     req: &ClosePairingRequest,
     emit: &ProgressEmitter,
 ) -> Result<ClosePairingResponse, String> {
+    close_pairing_session_with_auth(mgr, req, None, emit).await
+}
+
+/// Terminates the SSH tunnel, closes 47989/tcp (optionally using an ephemeral `sudo -S` secret), and re-probes host.
+pub async fn close_pairing_session_with_auth(
+    mgr: &PairingManager,
+    req: &ClosePairingRequest,
+    sudo_pw: Option<SudoSecret>,
+    emit: &ProgressEmitter,
+) -> Result<ClosePairingResponse, String> {
     let session = {
         let mut guard = mgr
             .sessions
@@ -2835,24 +5280,24 @@ pub async fn close_pairing_session(
 
     let close_cmds = session.close_cmds.clone();
     let mut firewall_closed_automatically = false;
+    let mut needs_sudo_prompt = false;
+    let mut auth_error = None;
+    let mut terminal_launcher_path = None;
     if !req.dry_run && req.execute_sudo_firewall && !close_cmds.is_empty() {
-        let cmd_str = close_cmds
-            .iter()
-            .map(|c| c.replacen("sudo ", "sudo -n ", 1))
-            .collect::<Vec<_>>()
-            .join(" && ");
-        let mut args = ssh_base_args(session.require_pq_ssh, session.strict_ssh_host_key);
-        args.push("--".into());
-        args.push(session.ssh_target.clone());
-        args.push(cmd_str);
-        if let Ok(out) = Command::new("ssh")
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-            .await
-        {
-            firewall_closed_automatically = out.status.success();
-        }
+        let (outcome, launcher) = run_pairing_firewall_ssh_with_auth(
+            &session.ssh_target,
+            session.require_pq_ssh,
+            session.strict_ssh_host_key,
+            &close_cmds,
+            "ssh-pairing-close",
+            sudo_pw,
+            emit,
+        )
+        .await;
+        firewall_closed_automatically = outcome.applied;
+        needs_sudo_prompt = outcome.needs_sudo_prompt;
+        auth_error = outcome.auth_error;
+        terminal_launcher_path = launcher;
     }
 
     let host = session.host.clone();
@@ -2879,16 +5324,124 @@ pub async fn close_pairing_session(
         None
     };
 
-    let _ = &open_cmds_unused_guard;
     emit.finish("pairing", true, "Pairing SSH tunnel closed");
     Ok(ClosePairingResponse {
         closed: true,
         close_firewall_commands: close_cmds,
         firewall_closed_automatically,
         post_lockdown_probe: post_probe,
+        needs_sudo_prompt,
+        auth_error,
+        terminal_launcher_path,
     })
 }
 
-fn open_cmds_unused_guard(_s: &ActivePairingSession) -> &[String] {
-    &_s.open_cmds
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_target_hint_rejects_parent_traversal() {
+        let home = Path::new("/Users/user");
+        assert!(expand_target_hint("~/../evil", home).is_err());
+        assert!(expand_target_hint(r"%LOCALAPPDATA%\..\evil", home).is_err());
+        assert!(expand_target_hint("/opt/../etc/passwd", home).is_err());
+        assert_eq!(
+            expand_target_hint("~/.config/sds-host-sunshine/sunshine.conf", home).unwrap(),
+            PathBuf::from("/Users/user/.config/sds-host-sunshine/sunshine.conf")
+        );
+    }
+
+    #[test]
+    fn ssh_base_args_enforce_forwarding_and_local_command_hardening() {
+        let args = ssh_base_args(true, true);
+        assert!(args.contains(&"ForwardAgent=no".to_string()));
+        assert!(args.contains(&"ClearAllForwardings=yes".to_string()));
+        assert!(args.contains(&"PermitLocalCommand=no".to_string()));
+        assert!(args.contains(&"StrictHostKeyChecking=yes".to_string()));
+
+        let tunnel_args = ssh_base_args_for_forwarding(true, false, true);
+        assert!(tunnel_args.contains(&"ForwardAgent=no".to_string()));
+        assert!(tunnel_args.contains(&"ClearAllForwardings=no".to_string()));
+        assert!(tunnel_args.contains(&"PermitLocalCommand=no".to_string()));
+    }
+
+    #[test]
+    fn daemon_reload_precedence_does_not_swallow_prior_install_failure() {
+        use crate::config_gen::{EncoderKind, FirewallBackend};
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let bundle = generate_host_bundle(&HostConfigParams {
+            instance_name: "sds-test".into(),
+            controller_ip: "192.168.10.20".into(),
+            profile: HostProfileKind::LinuxVirtualWayland,
+            display: ":97".into(),
+            resolution: "1920x1080".into(),
+            encoder: EncoderKind::Auto,
+            render_device: None,
+            enable_clipboard: true,
+            enable_file_transfer: true,
+            enable_native_file_clipboard: true,
+            enable_mic: true,
+            enable_dual_display: false,
+            desktop_privileges: DesktopPrivilegeMode::AllowSudo,
+            firewall_backend: FirewallBackend::Ufw,
+            install_dir: None,
+        })
+        .unwrap();
+
+        let cmd_str = build_remote_user_unit_install_cmd(&bundle, DesktopPrivilegeMode::AllowSudo);
+        assert!(
+            cmd_str.ends_with("&& (systemctl --user daemon-reload || true)"),
+            "unexpected command tail: {cmd_str}"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // Failing `install` shim must cause the whole `&&` chain to fail (not swallowed by `|| true`)
+        let fail_install = bin_dir.join("install");
+        fs::write(&fail_install, "#!/bin/sh\nexit 42\n").unwrap();
+        let fail_systemctl = bin_dir.join("systemctl");
+        fs::write(&fail_systemctl, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&fail_install, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&fail_systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path_with_shim = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let out_fail = std::process::Command::new("/bin/sh")
+            .args(["-c", &cmd_str])
+            .env("HOME", &home)
+            .env("PATH", &path_with_shim)
+            .output()
+            .unwrap();
+        assert!(
+            !out_fail.status.success(),
+            "prior install failure was swallowed! status={:?} stdout={} stderr={} cmd={cmd_str}",
+            out_fail.status,
+            String::from_utf8_lossy(&out_fail.stdout),
+            String::from_utf8_lossy(&out_fail.stderr),
+        );
+
+        // Passing `install` shim + failing `systemctl` must succeed because `(systemctl --user daemon-reload || true)`
+        fs::write(&fail_install, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&fail_install, fs::Permissions::from_mode(0o755)).unwrap();
+        let out_ok = std::process::Command::new("/bin/sh")
+            .args(["-c", &cmd_str])
+            .env("HOME", &home)
+            .env("PATH", &path_with_shim)
+            .output()
+            .unwrap();
+        assert!(
+            out_ok.status.success(),
+            "systemctl failure should be tolerated: {}",
+            String::from_utf8_lossy(&out_ok.stderr)
+        );
+    }
 }

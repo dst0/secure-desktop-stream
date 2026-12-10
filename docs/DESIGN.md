@@ -1,1200 +1,693 @@
-# secure-desktop-stream: protocol and design (clipboard, file transfer, microphone)
+# secure-desktop-stream: protocol and security specification
 
-Status: draft v1 (2026-11-21). This document is the contract between the host fork
-(`sunshine/`) and the client fork (`moonlight-qt/` + `moonlight-common-c/`). Change it first,
-then the code on both sides.
+Status: v1 (current, updated `2026-12-08`). This document is the wire-protocol and security
+contract across the host fork (`sunshine/` + `sunshine/third-party/sds-http-rs/`), the protocol
+library fork (`moonlight-common-c/`), and the client fork (`moonlight-qt/`). For the high-level
+system overview and deployment/test topology, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## 1. Goals and non-goals
 
-Goals: shared clipboard (text and images, both directions), in-stream file transfer (both
-directions), microphone passthrough (Mac -> host), all only between a paired client and its
-host, only while that client has an active stream, each gated by a per-client permission.
+Goals:
+* Shared clipboard (`text/plain;charset=utf-8` and `image/png`, both directions) and opt-in
+  native/lazy file clipboard (`file_clipboard` / `lazy_clipboard`, Copy metadata -> Paste pull).
+* In-stream file transfer in both directions (resumable chunked inbox uploads via OS file picker
+  or drag-and-drop, outbox downloads, and coordinate-mapped X11 XDND v5 drops via `xdnd_drop`).
+* Low-latency encrypted microphone passthrough (`client -> host` Opus over AES-128-GCM UDP).
+* High-clarity remote desktop video extensions: hardware Packed YCoCg-R 4:4:4 (`ycocgr_p010_a1`),
+  adaptive dirty-tile lossless QOI refinement (`SDTR` v1), true bit-exact lossless RGB24 video
+  (`SDLL` v1, including Wayland zero-copy DMA-BUF -> Vulkan import & GPU pinning) with decoupled X11/Wayland hardware cursor (`SDCU` v1), per-session GPU/encoder/display-backend/Wayland+XRandR
+  overrides, and live self-process resource telemetry (`/sds/v1/metrics`) + paired build provenance (`<sdsBuildCommit>`/`<sdsBuildVersion>`).
+* Process-isolated simultaneous multi-host streaming windows on the client (`StreamSessionManager`) with cross-process `FOCUS` activation and dynamic per-host window titles.
+* Strict post-quantum mTLS (`TLS 1.3 + X25519MLKEM768`), active-stream binding, and per-client
+  permissions on every sensitive operation.
 
-Non-goals: internet/WAN use, relays, more than one simultaneous controlling client, folder
-sync, clipboard file lists (copying files via clipboard), audio from host other than the
-existing stream.
+Non-goals: internet/WAN traversal, external STUN/TURN relays, background directory sync,
+arbitrary remote filesystem path access outside inbox/outbox or user-copied regular files, and
+concurrent multi-client ownership of the native host file clipboard (`only_file_clipboard_stream`).
 
 ## 2. Threat model (summary)
 
 | Actor | Can | Must not be able to |
 | --- | --- | --- |
-| Unpaired LAN device | reach open ports | use any new endpoint, read/write clipboard, drop or read files, inject audio |
-| Paired client without an active stream | reach mTLS endpoints | use clipboard / files / mic (all require an active stream of *that* client) |
-| Paired client with a stream but without a permission | stream | use the feature the permission guards |
-| Paired, permitted, malicious client | send data | escape the drop folder, overwrite files, follow symlinks, fill the disk, exhaust memory, make the host execute anything, read files outside the outbox |
-| Malicious host (client side) | send data to the client | write outside `~/Downloads/Moonlight`, overwrite files, exhaust client memory, get files executed without Gatekeeper |
+| Unpaired LAN device | reach open ports | bypass TLS client-cert signature checks or pass post-handshake pairing verification on `47984` (missing/malformed certs or invalid signatures fail TLS; valid unpaired certs complete TLS then receive HTTP `200 OK` with GameStream XML `status_code="401"` and close before request dispatch), exhaust unauthenticated admission/pairing slots or brute-force Web UI locks without source-grouped eviction/`429` lockout, use any `/sds/v1/*` endpoint, read/write clipboard, transfer files, or inject audio |
+| Paired client without an active stream | reach mTLS endpoints | use clipboard, files, drops, metrics, tile refinement, lossless stream, or mic (all require an active stream of *that* client) |
+| Paired client with a stream but without a permission | stream video/audio/input | use the feature guarded by an ungranted permission (`clipboard_read/write`, `file_upload/download`, `mic`) |
+| Paired client whose pairing/disable or permission changes mid-stream | hold an open keep-alive socket or queued job | execute further requests (`401` + close on unpair/disable; `403 forbidden` on removed permissions; queued worker jobs abort via revocable `authority_t`) |
+| Paired, permitted, malicious client | send bounded data | escape inbox/stage, overwrite files, follow symlinks/reparse points, fill disk below floor, exhaust host RAM via slowloris/unacked responses, or trigger host execution |
+| Malicious host (client side) | send data to the client | downgrade TLS or fall back to plain HTTP once paired, write outside `~/Downloads/Moonlight` or private cache, overwrite files, bypass macOS Gatekeeper quarantine / Windows MOTW, or exhaust client memory |
 
-Everything below is designed so that each of those "must not" rows maps to a concrete check
-(section 9 lists them; the security review verifies each one).
+Each "must not" maps to concrete runtime checks and automated regression tests in section 12.
 
-## 3. Transport decisions
+## 3. Transport architecture
 
-* **Clipboard and files use the paired mTLS HTTPS server (TCP 47984).** It already
-  authenticates the client by its pinned certificate, is TLS-encrypted regardless of
-  `lan_encryption_mode`, handles large bodies better than the UDP control stream, and can be
-  exercised with `curl --cert` in tests. New endpoints live under the `/sds/v1/` prefix and
-  are registered **only** on the HTTPS server; the plain HTTP server (47989) returns 404 for
-  them.
-* **Host -> client notifications use an HTTPS long-poll** (`GET /sds/v1/events`), not a new
-  control-stream message. This keeps all clipboard/file traffic on one authenticated
-  channel, needs no moonlight-common-c change for these two features, and the host can end
-  the poll the moment the stream ends.
-* **Microphone uses a new encrypted UDP stream** negotiated over RTSP, because audio needs
-  low latency and loss tolerance that TCP long-polls do not give (section 7).
+* **All `/sds/v1/*` endpoints run exclusively on the paired mTLS HTTPS server (`TCP 47984`).**
+  The plain HTTP server (`47989`) registers a hard guard (`^/sds(?:/.*)?$`) returning `404`
+  before any SDS handler runs, and is closed at the host firewall outside guided PIN pairing.
+* **Host -> client notifications use HTTPS long-polling** (`GET /sds/v1/events`), keeping
+  clipboard, outbox, capability, and lazy-clipboard notifications on one mTLS channel.
+* **Adaptive dirty-tile QOI refinement** uses a dedicated mTLS long-poll
+  (`GET /sds/v1/tile-refinement`) returning `SDTR` v1 binary batches alongside the 4:2:0 UDP
+  video stream.
+* **Bit-exact lossless video (`SDLL` v1)** upgrades an authenticated mTLS connection via
+  `GET /sds/v1/lossless-stream` (`101 Switching Protocols`, `Upgrade: sds-lossless-v1`) into a
+  framed bidirectional TLS stream carrying `SDLL` video frames, `SDCU` hardware cursor packets,
+  and `SDLC` client control/ACK messages.
+* **Microphone passthrough** uses a dedicated AES-128-GCM UDP stream (`base + 13`, default
+  `48002/udp`) negotiated over encrypted RTSP (`rtspenc://`).
 
-### 3.0 Server constraints that shape the endpoints
+### 3.0 Host HTTP/TLS engine (`sds-http-rs`) & worker model
 
-Facts from the host source (Sunshine v2026.1120.205658):
+Upstream `Simple-Web-Server` (Asio/OpenSSL) has been removed and replaced across all three
+Sunshine HTTP servers (`47989` HTTP, `47984` mTLS HTTPS, `47990` Admin HTTPS) by
+`sunshine/third-party/sds-http-rs` (`tokio` multi-threaded runtime + `rustls 0.23` (`>= 0.23.25`, locked `0.23.46`) +
+`aws-lc-rs` + `httparse`, C ABI wrapped in `std::panic::catch_unwind`):
 
-* Upstream ran the nvhttp HTTPS server on **one asio thread** (`thread_pool_size=1`). The
-  fork's Rust HTTP server (`third-party/sds-http-rs`) runs each connection's handler on its own
-  blocking thread, so handlers of different connections run in parallel. To keep upstream's
-  guarantee for state that has no locks of its own (app launch and termination in
-  `proc::proc`, `rtsp_stream::session_count()`, the process-wide session overrides, host
-  audio), every GameStream handler on both nvhttp servers (`/launch`, `/resume`, `/cancel`,
-  `/serverinfo`, `/applist`, `/appasset`, unknown paths) runs one at a time under one
-  process-wide host-state mutex (`http::host_state_mutex()`). The Web UI's state-changing
-  handlers (apps, clients, config, credentials, covers, display and portal resets, license)
-  take the same mutex after authentication and the CSRF check, so a password check never runs
-  under it. `/pair` (its own locks; it waits for the Web UI PIN and the client's next round
-  trip), the Web UI's `POST /api/pin` (it waits for that round trip), `restart` and the
-  permission prompt do not take it. `/sds/v1/*` handlers never take it either: a GameStream
-  handler that blocks stalls the other GameStream handlers, but not `/sds`. Therefore every
-  `/sds/v1/*` handler only validates and enqueues work; disk I/O, hashing and clipboard
-  backend calls run on dedicated worker threads that write the response asynchronously (the
-  handler keeps the `shared_ptr<Response>`). Long-polls are parked the same way. The host
-  uses two workers: `sds` (clipboard backend calls, events, stream lifecycle) and `sds-io`
-  (uploads, outbox reads, hashing), so a large file operation never delays clipboard traffic.
-  `sds::stop()` runs before the HTTPS server is destroyed and completes every parked response.
-* Connection admission (47984, 47989 and the Web UI): an accepted socket first takes a slot in
-  a pre-authentication pool of 64 sockets, at most 8 per source (16 on the Web UI). A source is
-  an IPv4 address, an off-link IPv6 peer's /64 prefix (IPv4-mapped IPv6 counts as IPv4), an
-  on-link IPv6 peer's own address with its scope, or all loopback addresses together
-  (`127.0.0.0/8` and `::1`), since one host can use any of those. Sources form groups whose
-  sources are free to one host, each capped at half the pool: on-link IPv6 addresses inside the
-  /64 of the server address the connection arrived on, or in fe80::/64 of one interface; and
-  off-link /64s inside one /56 (a site typically gets 256). IPv4 and loopback sources are groups
-  of their own. A newcomer is never refused: when its source holds its share, that source's
-  oldest unprotected socket is closed, else its oldest protected one; a capped group at its cap
-  loses its oldest unprotected socket (heaviest source first), else its oldest protected one;
-  and a full pool uses the dynamic fair share max(1, pool / active groups). A newcomer whose
-  group is above the fair share displaces a socket of its own group (unprotected first), at the
-  share only an unprotected one of its own; otherwise the group
-  holding the most sockets above the fair share loses its oldest unprotected socket, else its
-  oldest protected one; with no group above the fair share, the heaviest group's oldest
-  unprotected socket goes. A group at or below the fair share never loses a protected socket,
-  and never any socket while another group is above it (except an unprotected one of the
-  newcomer's own group). If nothing may go, the pool grows up to twice
-  its size, where the heaviest group loses its oldest socket regardless. Protected means a
-  handler running or a response parked (a pairing request waiting for the PIN); TLS handshakes,
-  request reads and response writes never are, since a peer can stall any of them cheaply.
-  Accepted limitation: address-based fairness (connections and pairing sessions) cannot defend
-  against one attacker with many routable IPv6 addresses (a /48 from a tunnel broker gives 256
-  capped /56 groups), and further prefix levels would only move that limit. IPv6 is off by
-  default (`address_family = ipv4`, as on the deployed hosts); with `address_family = both`
-  Sunshine logs a startup warning recommending `ipv4` plus a firewall allowlist.
-  A socket must finish the TLS handshake and send its first request byte within 2 s, and may
-  stay unauthenticated for at most 10 s in total. Keep-alive
-  does not extend that; time the server spends producing a response (a pairing request waiting
-  for the PIN) does not count against it. A response normally has `timeout_content` (30 s);
-  a parked pairing response may wait up to the pairing-session lifetime (5 min), and a socket
-  whose peer closes while a response is pending is released at once. Only after its client certificate is verified
-  (47984) or a request on it passes the Web UI login does it move to the authenticated budget
-  (64 connections; at most 8 per certificate on 47984). Nothing on 47989 authenticates, so its
-  connections always stay in the pre-auth pool and may carry at most 4 requests. A peer with
-  many addresses therefore only displaces its own and other heavy sources' sockets and cannot
-  lock paired clients or a pairing request out. A peer with more addresses than the pool has
-  slots, or a client that shares its address (the same host, the same NAT), can still be
-  displaced.
-* Prep and undo commands run while `/launch` or `/cancel` hold the host-state lock; each runs
-  in its own process group (on Windows a job object whose members cannot break away) and is
-  terminated with its whole process tree after 60 s so that a hung command cannot keep the lock
-  (long-running helpers belong in `detached`). The command is polled without being reaped (`waitid(WNOWAIT)`), so its pid and
-  group cannot be reused before the kill; the wait after the kill is bounded (5 s), after which
-  the command is abandoned. Background helpers of a command that finished by itself keep
-  running. A helper that leaves the group (`setsid`) escapes the kill. Limitation (Windows):
-  since the job forbids breakaway, a descendant that asks for `CREATE_BREAKAWAY_FROM_JOB` fails
-  to start (`ERROR_ACCESS_DENIED`); such helpers belong in `detached`. A failure to set the job
-  limits is logged as a warning, and a command that exits non-zero is logged with this hint.
-* Pairing (`getservercert` waiting for the PIN): at most 32 pending sessions, at most 4 per
-  source, with sources and groups as for connections (using the server address the request
-  arrived on); a capped IPv6 group (on-link /64, fe80::/64, off-link /56) holds at most 16. A newer request from a source over its
-  share replaces that source's oldest session, a capped group at its cap replaces its heaviest
-  address's oldest session, and a full store makes room by the same dynamic fair share as the
-  connection pool; a replaced request is answered with 503 at once. A session whose connection closed
-  before the PIN was entered is dropped, and a retry with the same `uniqueid` replaces a
-  session that can no longer be answered instead of getting 409.
-* Simple-Web-Server buffers the whole request body before calling the handler, so the
-  server-wide `max_request_streambuf_size` caps memory (section 4.3) and uploads are chunked
-  at the application level.
-* Upstream maps a request to its client certificate through globals written during the TLS
-  handshake (`last_verified_client_cert`), which can race between connections. The fork
-  replaces that with a per-connection map keyed by the connection's remote endpoint
-  (`nvhttp::verified_client_cert(request)`), used by `/launch` and all `/sds/v1/*` handlers.
-  Until that lands, the host core keeps an equivalent registry in `src/sds/auth.cpp`
-  (`sds::client_cert_pem(request)`), filled right after a successful verify in the TLS
-  handshake, keyed by remote and local endpoint, and ignored/purged once the connection object
-  is gone.
-* The UDP control stream limits messages to 64 KiB and needs fixed-size encoders, which is
-  another reason clipboard and files use HTTPS.
+* **Post-quantum TLS 1.3 enforcement (`src/tls.rs`):** `pq_crypto_provider()` restricts key
+  exchange strictly to `X25519MLKEM768` and protocol version to `TLS 1.3` (`AES_256_GCM_SHA384`,
+  `AES_128_GCM_SHA256`, `CHACHA20_POLY1305_SHA256`). Classical ECDHE (`X25519`, `P-256`) and
+  TLS 1.2 handshakes are rejected. TLS session resumption and tickets are disabled
+  (`NoServerSessionStorage`, `send_tls13_tickets = 0`) so every connection performs a fresh
+  `CertificateVerify` handshake.
+* **Per-connection mTLS identity & live keep-alive revocation (`src/nvhttp.cpp`):** During the
+  handshake on `47984`, `SunshineClientCertVerifier` requires a valid X.509 v3 client cert and
+  verifies its TLS 1.3 signature; before reading HTTP bytes, `on_verify_client` passes the leaf
+  DER and a monotonic 64-bit `connection_id` to `nvhttp::verify_client_connection`. Every
+  subsequent request on that `connection_id` re-evaluates `is_client_enabled(cert)` under
+  `client_auth_mutex()`. Unpairing or disabling a client immediately rejects kept-alive requests
+  with `401` (`Connection: close`), and `on_connection_closed` purges `connection_id` on drop.
+* **Strict HTTP/1.0 & HTTP/1.1 framing & transport deadlines (`src/http.rs`, `src/server.rs`):** Accepts HTTP/1.0 and HTTP/1.1
+  (`Host` mandatory on HTTP/1.1, duplicate `Host` rejected on both; lossless upgrade requires
+  HTTP/1.1). Enforces `timeout_handshake_ms = 2 s` (TLS handshake + first request byte), `pre_auth_lifetime_ms = 10 s`
+  for unauthenticated sockets (lifted on authentication, paused for parked responses), and a single fixed `5 s`
+  header read deadline across all socket reads (preventing 1-byte slowloris drips), capped at `64 KiB` and `512` headers.
+  Canonical `\r\n` endings are required; NULs, bare `\r`/`\n`, `obs-fold`, `Transfer-Encoding`, and duplicate/malformed
+  `Content-Length` close the connection before body allocation. Response headers are checked
+  against CR/LF injection, `Response::set_wait_limit()` lets parked `/pair` responses outlive `timeout_content = 30 s` (plain HTTP `47989` and Web UI `47990`, vs `35 s` across the paired mTLS `47984` `https_server` instance) while monitoring peer EOF, and `RawStreamHandle::close()` uses `send_replace(true)` so early closes before loop subscription terminate the socket immediately.
+* **Two-stage connection admission, host-state lock & memory budgets (`src/httpcommon.cpp`, `src/sds/http.cpp`, `src/sds/sds.cpp`):**
+  1. Two-stage `http::connection_admission_t`: separates `pre_auth` (`64` base capacity, growing up to `2 * pre_auth = 128` for busy running handlers or parked responses before heavy-group eviction; `pre_auth_per_source = 8` on `47984`/`47989` and `16` on `47990`; `loopback_is_one_source = true`) and `authenticated` (`64` global, plus `8` mTLS connections per paired cert on `47984`), caps IPv6 shared-prefix groups (`fe80::/64%scope`, on-link `/64`, off-link `/56`) at `32`, displaces unprotected sockets first by dynamic fair share, and caps plain HTTP `47989` keep-alive requests at `4` (`address_family = ipv4` default; `both` logs `IPV6_FAIRNESS_WARNING`). `http::host_state_mutex()` serializes GameStream handlers (except `/sds*` and `/pair`) and Web UI state writers; `global_prep_cmd` enforces `PREP_COMMAND_TIMEOUT = 60 s` whole-tree kill (`5 s` wait, Windows no-breakaway Job Object).
+  2. Pre-body header reservation (`on_request_header`): caps non-`/sds` GameStream HTTPS bodies
+     at `64 KiB` (`nvhttp::HTTP_MAX_REQUEST_SIZE`) and `/sds*` bodies at
+     `sds::max_request_body_size()`, reserving `2 * Content-Length` bytes (`<= 256 MiB` global,
+     `<= 128 MiB` per client) and 1 request slot (`<= 64` global, `<= 8` per client) before
+     buffering.
+  3. Output & drain lifetime: `lease->response(body.size())` reserves `2 * response_size`
+     against the same `256 MiB` / `128 MiB` budget, and Rust holds `CxxRequestGuard` until
+     `write_all` + `flush` completes on the TLS socket (`sds::http::transport_limits_t::content_timeout = 35 s` applies to the entire paired mTLS `47984` `https_server` instance, overriding `nvhttp`/`confighttp` `timeout_content = 30 s` on `47989`/`47990`).
+  4. Dedicated C++ workers & staging reservation: handlers never block Tokio threads; work is posted to `sds`
+     (clipboard, events, tile refinement, stream lifecycle) and `sds-io` (uploads, outbox,
+     drops, lazy staging, self-process `get_metrics` checking `deferred_failure`) under a second pending-work cap (`32` jobs /
+     `128 MiB` global, `4` jobs / `64 MiB` per client -> `429 rate_limited`). `staging_budget_t` reserves declared unwritten bytes for open drops & client lazy offers (`file_max`/client, `2 * file_max` global) against `staging_floor = max(file_min_free_space, 64 MiB)` checked per chunk. Every queued job
+     carries a revocable `authority_t` invalidated on stream end (`409`) or permission/pairing
+     change (`403`).
 
-### 3.1 Feature discovery
+### 3.1 Feature discovery & session launch overrides
 
-`GET /serverinfo` (HTTPS) gains `<sdsVersion>1</sdsVersion>` and
-`<sdsFeatures>clipboard,files,mic</sdsFeatures>` listing what the host build supports and the
-admin has enabled globally (host: `clipboard` only when a clipboard backend was created,
-`mic` only when the mic module reports a usable sink via `sds::set_mic_available()`; paired
-HTTPS responses additionally advertise `host_encoder`, `host_capture_adapter`,
-`host_resolution`, and when enabled/available `file_clipboard`, `lazy_clipboard`, `xdnd_drop`;
-the plain-HTTP `/serverinfo` carries none of these elements). Paired HTTPS `/serverinfo` also
-includes `<sdsEncoders>` (available host encoders e.g. `vaapi,software`), `<sdsAdapters>`
-(enumerated render devices with `<ID>`, `<Name>`, `<Vendor>`, `<PciSlot>`, `<Default>`,
-`<CaptureDefault>`), and `<sdsSoftwareCodecModeSupport>` (software encoder codec bitmask so
-clients know YUV 4:4:4 support when overriding to software). `/launch` and `/resume` accept
-paired session override query parameters (`sdsEncoder`, `sdsAdapter`, `sdsCaptureAdapter`,
-`sdsHevc`, `sdsMatchRes`, `sdsRevertRes`) which apply only for that session and revert cleanly
-when the stream ends. The
-client only offers features listed there. The authoritative, per-client answer comes from
-`GET /sds/v1/capabilities` (section 4.2).
+`GET /serverinfo` on plain HTTP (`47989`) always returns `<PairStatus>0</PairStatus>`, zeroes
+`<mac>`, and omits all `<sds*>` tags. Authenticated HTTPS `/serverinfo` (`47984`) emits:
 
-Client: it never sends a `/sds/v1/*` request without the server certificate pinned at pairing.
-Pinning is strict: the TLS CA list is only the pinned certificate, TLS errors are ignored only
-when every error names that certificate, and the peer certificate is compared byte for byte
-again once the connection is encrypted. A mismatch stops clipboard and file transfer for the
-session.
+* `<sdsVersion>1</sdsVersion>`
+* `<sdsHostOs>`: host platform identifier (`linux`, `windows`, or `macos`) emitted exclusively on paired HTTPS `/serverinfo` (`47984`) and omitted on plain HTTP (`47989`).
+* `<sdsBuildCommit>` / `<sdsBuildVersion>`: sanitized host commit SHA (`[0-9a-f]{7,64}`) and build version token (`[A-Za-z0-9.+_-]{1,64}`) from `sds::build_info()` (omitted if empty; stripped on unauthenticated plain HTTP `47989`).
+* `<sdsFeatures>` — comma-separated capability tokens:
+  * `clipboard`: `config::sds.clipboard` enabled and host clipboard backend available;
+  * `files`: `config::sds.file_transfer` enabled;
+  * `file_clipboard`: `clipboard` + `files` + X11 or Wayland `wlr-data-control` file-clipboard backend + (`file_clipboard = enabled` or `SDS_FILE_CLIPBOARD=1` on a non-root session with `DISPLAY` (optional valid `XAUTHORITY`) or a `uid`-owned `WAYLAND_DISPLAY` socket);
+  * `lazy_clipboard`: advertised whenever `file_clipboard` is present;
+  * `xdnd_drop`: advertised whenever `files` is present;
+  * `mic`: `config::sds.mic_passthrough` enabled and `sds::mic::sink_available()` returns `true` at `sds::start()` (probed in production startup and re-evaluated in RTSP `DESCRIBE` `sds::mic::should_advertise()`);
+  * `hw_ycocgr_444`: `video::is_vaapi_hevc_10bit_supported()` is true (also emits coded maximum `<sdsPacked444MaxSize>8192x4352</sdsPacked444MaxSize>`);
+  * `host_display_backend`: advertised when the host exposes multiple runtime display backends (`available_display_backends().size() > 1`, e.g. dual Wayland+X11 Linux host; omitted on Windows, macOS, and single-backend hosts);
+  * `focus_context`: zero-PII foreground application classifier (`normal` vs `terminal`, using only app ID / `WM_CLASS` / `.exe` / `bundleIdentifier` without window titles, paths, or command lines) for idiomatic terminal shortcut adaptation;
+  * `lossless_video`: `config::sds.lossless_video` enabled;
+  * `host_encoder`, `host_capture_adapter`, `host_resolution`, `adaptive_tile_refinement`: always advertised on paired HTTPS.
+* `<sdsEncoders>`: available host encoders (e.g. `vaapi,vulkan,software`).
+* `<sdsDisplayBackends>`: comma-separated runtime-available Linux display backends when present (e.g. `wayland,x11`); omitted on Windows/macOS.
+* `<sdsDefaultDisplayBackend>`: host default display backend (`wayland` or `x11` via `SUNSHINE_DEFAULT_DISPLAY_BACKEND`; client validates membership in `<sdsDisplayBackends>` and clears `hostDisplayBackendOverrides` in `clearHostOverrides()`), omitted when `<sdsDisplayBackends>` is empty.
+* `<sdsSoftwareCodecModeSupport>`: `uint32` codec bitmask for software encoder overrides.
+* `<sdsLosslessBackends>`: available `SDLL` host backends (`vulkan,cpu` on Linux, `d3d11,cpu` on Windows, `metal,cpu` on macOS, or `cpu`).
+* `<sdsAdapters>`: enumerated Linux DRM render devices (`<Adapter>` with `<ID>`, `<Name>`, `<Vendor>`, `<PciSlot>`, `<Default>`, `<CaptureDefault>`).
+
+Paired `GET /launch` and `GET /resume` accept session-scoped SDS query parameters (malformed or
+mutually incompatible values fail closed with HTTP `200 OK` carrying GameStream XML
+`status_code="400"` and `status_message`, while display-backend switch failures return XML
+`status_code="503"` with `status_message="Failed to switch display backend"`, distinct from SDS REST
+HTTP error codes; overrides revert automatically on launch failure, `/cancel`, or stream teardown):
+
+| Query Parameter | Values | Effect & Validation |
+| --- | --- | --- |
+| `sdsEncoder` | `auto\|vaapi\|vulkan\|software\|nvenc\|quicksync\|amdvce\|videotoolbox` | Per-session encoder override |
+| `sdsAdapter` | Validated render device `<ID>` | Per-session encode/render GPU override |
+| `sdsCaptureAdapter` | Validated render device `<ID>` | Per-session Linux X11/KMS capture GPU override |
+| `sdsDisplayBackend` | `auto\|wayland\|x11` | Per-session Linux virtual display backend override (`400` if unavailable or non-Linux unless `auto`; `503` `"Failed to switch display backend"` if `SUNSHINE_DISPLAY_SWITCH_CMD` / `SUNSHINE_X11_ENV_FILE` switch fails); Moonlight UI displays this selector only when `host_display_backend` and ≥ 2 `<sdsDisplayBackends>` are advertised |
+| `sdsHevc` | `0\|1` | Per-session HEVC availability override |
+| `sdsMatchRes` | `0\|1` | Apply requested `width x height @ fps` via Wayland `zwlr_output_manager_v1` custom modes or Linux XRandR CVT 1.2 reduced-blanking modes (`640x480..7680x4320`, `24..240 Hz`) |
+| `sdsRevertRes` | `0\|1` | Snapshot prior Wayland/XRandR output geometry and restore + delete temporary X11 modes on stream end |
+| `sdsChromaMode` | `ycocgr_p010_a1` | Hardware Packed YCoCg-R 4:4:4 over VAAPI HEVC Main10 SDR (`400` if `hdrMode=1` or unsupported geometry/encoder) |
+| `sdsTileRefinement` | `0\|1` | Enable `/sds/v1/tile-refinement` (`400` with `hdrMode=1`, `sdsChromaMode`, or `sdsLosslessMode=1`) |
+| `sdsTileRefinementThreshold` | `0..32` (default `10`) | Max-RGB BT.601 4:2:0 round-trip error threshold (`0..10%` client slider -> `(pct * 255 + 50) / 100`; `400` if supplied without `sdsTileRefinement=1`) |
+| `sdsLosslessMode` | `0\|1` | Enable `SDLL` v1 lossless mode; skips lossy `video::probe_encoders()` (`400` if disabled or combined with HDR / `sdsChromaMode` / `sdsTileRefinement=1`) |
+| `sdsLosslessHash` | `crc32c\|blake3\|off\|none` | Per-frame RGB24 integrity hash (`crc32c` default; ignored unless `sdsLosslessMode=1`) |
+| `sdsLosslessEncoder` | `auto\|gpu\|cpu` | Host lossless encoder selection (ignored unless `sdsLosslessMode=1`; host fixed `gpu`/`cpu` config takes precedence except client `cpu` may always force CPU) |
+
+Client TLS pinning (`CertPinning` in `app/backend/certpinning.cpp`): applied uniformly across all
+five HTTPS client paths (`NvHTTP`, `SdsClient`, `SdsTileRefinementClient`, `/sds/v1/metrics`
+poller, and `SdsLosslessClient` `QSslSocket`). The CA store contains only the pinned host cert,
+protocol is `TlsV1_3OrLater`, OpenSSL `Groups` is locked to `X25519MLKEM768`, `3xx` redirects are
+rejected, peer leaf DER is re-verified byte-for-byte after encryption, and once paired `NvHTTP`
+never falls back to plain HTTP (`47989`).
 
 ## 4. Common rules for `/sds/v1/*`
 
+### 4.0 Route inventory (25 routes on `47984/tcp`)
+
+Path patterns enforce `{id} = [0-9a-f]{32}` and `{offer}` / `{entry} = [0-9A-Za-z_-]{1,64}`:
+
+| Method & Path | Feature Gate | Permission(s) | Body Cap | Success |
+| --- | --- | --- | --- | --- |
+| `GET /sds/v1/capabilities` | `clipboard\|\|files\|\|mic\|\|focus_context` | none | `64 KiB` | `200` JSON |
+| `GET /sds/v1/metrics` | always | none (`2/s` rate) | `64 KiB` | `200` JSON |
+| `GET /sds/v1/events` | `clipboard\|\|files\|\|focus_context` | none | `64 KiB` | `200` JSON |
+| `GET /sds/v1/tile-refinement` (`?timeout=<0..25, def 25>`) | `tile_refinement` session | none (`4 MiB/s` out) | `64 KiB` | `200` `SDTR` / `204` |
+| `GET /sds/v1/lossless-stream` | `lossless_video` session | none (`Upgrade`) | `0 B` (`400` if non-empty) | `101` `SDLL`/`SDCU`/`SDLC` |
+| `GET /sds/v1/clipboard` | `clipboard` | `clipboard_read` | `64 KiB` | `200` (`404`/`410`) |
+| `PUT /sds/v1/clipboard` | `clipboard` | `clipboard_write` | `text_max` / `image_max` | `204` + `X-SDS-Host-Seq` |
+| `GET /sds/v1/file-clipboard` | `file_clipboard` (sole stream) | `clipboard_read+file_download` (baseline: or `write+upload`) | `64 KiB` | `200` JSON / `204` |
+| `PUT /sds/v1/file-clipboard` | `file_clipboard` (sole stream) | `clipboard_write+file_upload` | `12 MiB` wire | `204` + seq/epoch headers |
+| `PUT /sds/v1/clipboard-offer` | `file_clipboard` (sole stream) | `clipboard_write+file_upload` | `64 KiB` | `200` `{"offer_id","generation"}` |
+| `POST /sds/v1/clipboard-offer/{offer}/entries/{entry}` | `file_clipboard` | `clipboard_write+file_upload` | `64 KiB` | `201`/`200` `{"offset","chunk_max"}` |
+| `PUT /sds/v1/clipboard-offer/{offer}/entries/{entry}` | `file_clipboard` | `clipboard_write+file_upload` | `file_chunk_max` | `200` `{"offset"}` |
+| `POST /sds/v1/clipboard-offer/{offer}/complete` | `file_clipboard` | `clipboard_write+file_upload` | `64 KiB` | `200` `{"offer_id","ready":true}` |
+| `POST /sds/v1/clipboard-offer/{offer}/cancel` | `file_clipboard` | `clipboard_write+file_upload` | `64 KiB` | `200` `{"cancelled":true}` |
+| `GET /sds/v1/clipboard-offer/{offer}/entries/{entry}` | `file_clipboard` | `clipboard_read+file_download` | `64 KiB` | `200` bytes + SHA headers |
+| `POST /sds/v1/files/uploads` | `files` | `file_upload` | `64 KiB` | `201` `{"id","chunk_max","offset":0}` |
+| `PUT /sds/v1/files/uploads/{id}` | `files` | `file_upload` | `file_chunk_max` | `200` `{"offset"}` |
+| `POST /sds/v1/files/uploads/{id}/complete` | `files` | `file_upload` | `64 KiB` | `201` `{"name","size"}` |
+| `DELETE /sds/v1/files/uploads/{id}` | `files` | `file_upload` | `64 KiB` | `204` |
+| `GET /sds/v1/files/outbox` | `files` | `file_download` | `64 KiB` | `200` `{"files":[...]}` |
+| `GET /sds/v1/files/outbox/{id}` | `files` | `file_download` | `64 KiB` | `200` bytes + size/SHA headers |
+| `POST /sds/v1/drops` | `files` | `file_upload` | `64 KiB` | `201` `{"id","chunk_max","files"}` |
+| `PUT /sds/v1/drops/{id}` | `files` | `file_upload` | `file_chunk_max` | `200` `{"offset"}` |
+| `POST /sds/v1/drops/{id}/complete` | `files` | `file_upload` | `64 KiB` | `200` `{"delivered","files"}` |
+| `DELETE /sds/v1/drops/{id}` | `files` | `file_upload` | `64 KiB` | `200` `{"cancelled":true}` |
+
 ### 4.1 Authorization pipeline (every request, in this order)
 
-1. Request arrived on the HTTPS server and the TLS client certificate verified against the
-   paired-client store (existing nvhttp verify callback). Otherwise the connection is
-   rejected before HTTP.
-2. Map certificate -> paired client record (uuid). Unknown -> `401`.
-3. Global feature switch in `sunshine.conf` enabled (`clipboard`, `file_transfer`,
-   `mic_passthrough`). Disabled -> `404` (feature not present).
-4. The client has an active stream session (the session was launched/resumed by this same
-   client certificate and has not ended). None -> `409 {"error":"no_active_stream"}`.
-5. The per-client permission for this operation is granted. Otherwise `403`.
-6. Per-client rate limit / concurrency limit. Exceeded -> `429` with `Retry-After`.
-7. Size limits (section 4.3). Exceeded -> `413`.
+1. Request arrived on `47984/tcp` over PQ TLS 1.3 (`X25519MLKEM768`) with a verified client
+   certificate. Otherwise rejected before HTTP.
+2. Map `connection_id` -> enabled paired client record (`uuid`). Unknown/disabled -> `401` + close.
+3. Global feature switch enabled and backend available. Disabled -> `404`.
+4. Calling client certificate currently owns an active stream session (and for `tile-refinement`
+   or `lossless-stream`, that mode was negotiated at `/launch`). Otherwise -> `409 {"error":"no_active_stream"}`.
+5. Required per-client permission(s) granted. Otherwise -> `403`.
+6. Per-client rate limit (`clipboard_rate`, `metrics_rate`) or open upload+drop concurrency cap
+   (`file_uploads_max_concurrent`). Exceeded -> `429` with `Retry-After`.
+7. Operation body/range size limits (section 4.3). Exceeded -> `413`.
+8. Worker queue admission budget (`sds` / `sds-io` pending job and byte caps). Exceeded -> `429` with `Retry-After`.
 
-Only after all seven checks does any clipboard/file code run. The checks live in one function
-(`sds::authorize(request, permission)`) so that no handler can skip one.
+After step 1 (PQ TLS handshake and pre-body framing/budget checks) and before step 2 (`sds::authorize()`), unknown `/sds` paths return `404 not_found`, wrong HTTP methods return `405 bad_request`, duplicate query parameters return `400 bad_request`, duplicate `Content-Type` / `X-SDS-Client-Seq` headers return `400 bad_request` on clipboard/upload/offer/drop routes except `POST /sds/v1/clipboard-offer/{offer}/cancel` and `DELETE /sds/v1/drops/{id}` (while including `DELETE /sds/v1/files/uploads/{id}`), and duplicate `X-SDS-Clipboard-Seq` / `X-SDS-Clipboard-Epoch` / `Content-Type` headers return `400 bad_request` on `/sds/v1/file-clipboard`.
 
-Host details: a missing verified certificate (step 1) or a certificate without exactly one
-enabled paired record (step 2, also after an unpair/disable on a kept-alive connection) gives
-`401 {"error":"unauthorized"}`. Before the pipeline, the dispatcher answers an unknown path under
-`/sds` with `404 not_found`, a known path with the wrong method with `405 bad_request`, and a
-request with a repeated query parameter with `400 bad_request`. On the plain HTTP server every
-method on `/sds...` gets `404` without reaching any sds code.
+### 4.2 Permissions & Admin API
 
-### 4.2 Permissions
-
-Per paired client, stored with the client record in `sunshine_state.json`:
+Per paired client, stored in `sunshine_state.json`:
 
 | Permission | Meaning | Default for newly paired clients |
 | --- | --- | --- |
-| `clipboard_read` | client may read the host clipboard (host -> client) | off |
-| `clipboard_write` | client may set the host clipboard (client -> host) | off |
-| `file_upload` | client may drop files into the host inbox | off |
-| `file_download` | client may list and download files from the host outbox | off |
-| `mic` | client may send microphone audio | off |
+| `clipboard_read` | read host clipboard (`host -> client`) | off |
+| `clipboard_write` | write host clipboard (`client -> host`) | off |
+| `file_upload` | upload to host inbox, stage client file clipboard, or drop files | off |
+| `file_download` | list/read host outbox or pull host file-clipboard offers | off |
+| `mic` | negotiate and send UDP microphone audio | off |
 
-The admin toggles them per client in the web UI (Clients page) or via
-`POST /api/clients/permissions` on the admin API. `config.sds_default_permissions`
-(comma-separated list, default empty) changes the default for new pairings.
+Admin Web UI (`127.0.0.1:47990` when `origin_web_ui_allowed = pc`): login checks reserve at most one
+in-flight attempt per source (`try_begin` / `wait_for_finish`, `10 s` ceiling, counting concurrent checks
+against the `50`-failure global lockout, with loopback `forget_failures = false`). Authenticated responses
+issue and renew a `64`-hex `sds_session` cookie (`Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=3600`,
+capped at `64`, bound to the `Authorization` MAC + credentials fingerprint) so an already-logged-in
+session continues uninterrupted during a source lockout (`record_locked_attempt`). Every `POST`/`DELETE` on
+`/api/*` **unconditionally requires** a valid `64`-hex `X-CSRF-Token` header obtained from
+authenticated `GET /api/csrf-token` (1-hour TTL; `Origin`/`Referer` never bypass the token, and
+when present must also match `csrf_allowed_origins`), and all Web UI responses (including `500` errors)
+emit `X-Frame-Options: DENY` + `Content-Security-Policy`; mutating handlers hold `http::host_state_mutex()`.
+Unauthenticated `/pair` tracks `connection_id` + `local_address`, caps pending sessions at `32` total /
+`4` per source / `16` per IPv6 group with dynamic replacement (`503`) and socket-close cleanup.
+`POST /api/clients/permissions` takes
+`{"uuid":"...","permissions":[...]}`, updates `sunshine_state.json`, revokes in-flight worker
+authority for dropped permissions, deletes open uploads and drops if `file_upload` was removed,
+retires lazy clipboard offers if `file_upload` or `clipboard_write` was removed, and emits a
+`capabilities` event to an active client.
 
-Host details: `POST /api/clients/permissions` takes `{"uuid":"...","permissions":[...]}`
-(admin authentication and CSRF like the other client endpoints), rejects unknown names with
-`400` and answers `{"status":true,"permissions":[<canonical order>]}` (`status:false` for an
-unknown uuid). `GET /api/clients/list` includes each client's `permissions`. The state file
-stores a `permissions` array per client; unknown names are dropped on load, a missing array
-means `sds_default_permissions`, an explicitly empty one stays empty. A change takes effect on
-the next request; a streaming client additionally gets a `capabilities` event, revoking
-`file_upload` deletes its open uploads, and clipboard watching is re-evaluated.
+`GET /sds/v1/capabilities` returns `version` (`1`), `host_os` (`linux`, `windows`, or `macos`), `features`, granted `permissions` filtered
+to active `features`, `limits` (`clipboard_text_max`, `clipboard_image_max`, `file_max`,
+`chunk_max`, `uploads_max_concurrent`), and `stream_active: true`. Client clamps all limits to
+its own caps (`text <= 16 MiB`, `image <= 64 MiB`, `chunk <= 16 MiB`, `file <= 64 GiB`).
 
-`GET /sds/v1/capabilities` returns, for the calling client:
+### 4.3 Host configuration keys & limits (`sunshine.conf`)
 
-```json
-{
-  "version": 1,
-  "features": ["clipboard", "files"],
-  "permissions": ["clipboard_read", "clipboard_write", "file_upload"],
-  "limits": {
-    "clipboard_text_max": 1048576,
-    "clipboard_image_max": 16777216,
-    "file_max": 4294967296,
-    "chunk_max": 4194304,
-    "uploads_max_concurrent": 2
-  },
-  "stream_active": true
-}
-```
-
-`capabilities` requires steps 1-4 of 4.1 but no permission. So does `events` (4.5); the host
-only enqueues events the client is permitted to see. `features` lists the features enabled
-and available on the host; `permissions` lists only granted permissions whose feature is in
-`features`. `capabilities` is `404` when no feature is available, `events` when neither
-clipboard nor files is.
-
-Client rules: any `version` other than 1 disables the features. Every limit is clamped to the
-client's own caps (`clipboard_text_max` 16 MiB, `clipboard_image_max` 64 MiB, `chunk_max`
-16 MiB, `file_max` 64 GiB) so a host cannot make the client allocate unbounded memory.
-`stream_active: false` is treated like `409 no_active_stream`.
-
-### 4.3 Limits (host config keys, defaults)
-
-| Key | Default | Notes |
+| Key | Default | Range / Values & Notes |
 | --- | --- | --- |
-| `clipboard_text_max` | 1 MiB | UTF-8 bytes |
-| `clipboard_image_max` | 16 MiB | PNG bytes |
-| `clipboard_rate` | 10/s | per client, both directions |
-| `file_max` | 4 GiB | per file |
-| `file_chunk_max` | 4 MiB | request body cap for upload chunks and download ranges |
-| `file_uploads_max_concurrent` | 2 | open upload sessions and drops per client, together |
-| `file_min_free_space` | 1 GiB | refuse uploads, drops and client offers that would leave less free space (checked on create and on every chunk; staging keeps at least 64 MiB) |
-| `file_upload_idle_timeout` | 120 s | idle upload sessions are discarded with their `.part` file |
+| `clipboard` | `enabled` | Global text/PNG clipboard switch |
+| `file_transfer` | `enabled` | Global inbox/outbox & `/sds/v1/drops` switch |
+| `file_clipboard` | `disabled` | Native/lazy X11 (`DISPLAY` + optional valid `XAUTHORITY`) & Wayland (`zwlr_data_control_v1` + uid-owned `WAYLAND_DISPLAY`) non-root file clipboard (also enabled by `SDS_FILE_CLIPBOARD=1`) |
+| `mic_passthrough` | `enabled` | Global UDP microphone switch (gated per client by `mic` permission) |
+| `mic_device` | `""` (auto) | Windows WASAPI virtual-cable render endpoint override |
+| `lossless_video` | `enabled` | Global `SDLL` v1 lossless video mode switch |
+| `lossless_encoder` | `auto` | `auto` (hybrid GPU+CPU), `gpu`, or `cpu` |
+| `lossless_hybrid_max_cpu_tiles` | `-1` | `-1` (adaptive EMA), `0` (always GPU), or `1..1000000` dirty tiles |
+| `lossless_zero_copy` | `auto` | `auto` (Wayland DMA-BUF -> Vulkan GPU import) or `disabled` (system RAM) |
+| `clipboard_text_max` | `1M` | `1 B .. 16 MiB` UTF-8 bytes |
+| `clipboard_image_max` | `16M` | `1 B .. 64 MiB` PNG bytes |
+| `clipboard_rate` | `10` | `1 .. 1000` requests/s per client |
+| `file_max` | `4G` | `1 B .. 16 TiB` per file (and aggregate per drop / lazy offer) |
+| `file_chunk_max` | `4M` | `64 KiB .. 32 MiB` chunk & range cap |
+| `file_uploads_max_concurrent` | `2` | `1 .. 16` concurrent open inbox uploads + drops per client |
+| `file_min_free_space` | `1G` | `0 .. 16 TiB` minimum free disk floor (`staging_floor = max(min, 64 MiB)` enforced per chunk; `507` if violated) |
+| `file_upload_idle_timeout` | `120` | `10 .. 86400 s` before idle `.part` uploads/drops are reaped |
+| `file_inbox_dir` | `""` | Absolute path; empty uses `~/Downloads/Moonlight` |
+| `file_outbox_dir` | `""` | Absolute path; empty uses `<inbox>/Outbox` |
+| `sds_default_permissions` | `""` | CSV of default permissions for newly paired clients |
 
-The HTTPS server's maximum request buffer is set to
-`max(file_chunk_max, clipboard_image_max, clipboard_text_max) + 64 KiB` (a clipboard PNG of up
-to 16 MiB must fit in one PUT, which is larger than a 4 MiB chunk). A request announcing a
-larger body is refused before the body is read: Simple-Web-Server then closes the connection
-without sending a response (its own 413 is never written). Smaller bodies that exceed the
-operation's limit (step 7: chunk > `file_chunk_max`, clipboard text/PNG above its limit,
-anything above 64 KiB on endpoints without a payload, a download `length` > `file_chunk_max`)
-get `413 too_large`.
-
-Config syntax: sizes are a byte count or a binary suffix (`64K`, `4M`, `4 MiB`, `1G`, `1T`);
-`clipboard_rate` accepts `10` or `10/s` (1..1000); `file_upload_idle_timeout` accepts `120` or
-`120s` (10..86400); `file_chunk_max` 64 KiB..32 MiB, `clipboard_text_max` up to 16 MiB,
-`clipboard_image_max` up to 64 MiB, `file_uploads_max_concurrent` 1..16. Out-of-range or
-malformed values are ignored with a warning. `file_inbox_dir`/`file_outbox_dir` must be
-absolute; the switches `clipboard`, `file_transfer`, `mic_passthrough` default to enabled, while
-`file_clipboard` defaults to disabled (or enabled when `SDS_FILE_CLIPBOARD=1`).
+`sds::max_request_body_size()` is
+`max(file_chunk_max, clipboard_image_max, clipboard_text_max, file_clipboard ? 12 MiB : 0) + 64 KiB`.
+Requests declaring a larger `Content-Length` are closed before body allocation; requests within
+the transport cap that exceed the endpoint's own limit return `413 too_large`.
 
 ### 4.4 Errors
 
-JSON body `{"error": "<code>", "message": "<human text>"}` with the status codes above.
-Codes: `no_active_stream`, `forbidden`, `too_large`, `rate_limited`, `bad_request`,
-`not_found`, `conflict`, `insufficient_space`, `unsupported_type`, `internal`.
+JSON error envelope: `{"error": "<code>", "message": "<detail>"}` (plus `"offset"` on `/files/uploads`
+`409 conflict`, or `"expected_offset"` on `/clipboard-offer` and `/drops` chunk `409 conflict`). Codes: `unauthorized` (`401`), `forbidden` (`403`), `not_found` (`404`),
+`bad_request` (`400`, `405`), `no_active_stream` (`409`), `clipboard_conflict` (`409`),
+`conflict` (`409` offset/source-mutation, `410` stale clipboard seq), `too_large` (`413`),
+`unsupported_type` / `unsupported_media_type` (`415`), `mismatch` / `invalid_file_bundle` (`422`),
+`rate_limited` (`429` + `Retry-After`), `insufficient_space` (`507`), `internal` (`500`, `503`).
+Every standard `/sds/v1/*` HTTP reply sets `Cache-Control: no-store` and
+`X-Content-Type-Options: nosniff` (the raw `101 Switching Protocols` upgrade head on
+`/sds/v1/lossless-stream` emits only `Upgrade: sds-lossless-v1` and `Connection: Upgrade`).
 
-* `insufficient_space` is sent with status `507`.
-* Host additions: `unauthorized` (`401`, steps 1-2), `mismatch` (`422`, upload size or SHA-256
-  mismatch), `405` uses `bad_request`, `410` (stale clipboard seq) uses `conflict`, and `503`
-  with `internal` is returned while the host shuts down. Every response carries
-  `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-* Two different `409`s exist (`no_active_stream` and the upload offset `conflict`); clients
-  distinguish them by `error`.
-* Transport: HTTP/1.1, keep-alive allowed. Every request with a body carries `Content-Length`
-  (no chunked request bodies). The host never redirects and the client never follows
-  redirects.
-
-### 4.5 Event stream (long-poll)
+### 4.5 Event stream (`GET /sds/v1/events`)
 
 ```
-GET /sds/v1/events?after=<last seen id>&timeout=<seconds, 0..30, default 25>
--> 200 {"events":[{"id":7,"type":"clipboard","seq":3,...},{"id":8,"type":"outbox","count":2}],
-        "last_id":8}
+GET /sds/v1/events?after=<last seen id>&timeout=<0..30, default 25>
+-> 200 {"events":[...], "last_id":8}
 ```
 
-* Event ids are per client and per stream session, start at 1 and increase by 1. `after=0`
-  returns every retained event. If events with `id > after` exist the host answers at once;
-  otherwise it parks the request for up to `timeout` seconds and then answers
-  `{"events":[],"last_id":<newest id>}`. `timeout=0` never parks.
-* The host retains at least the last 64 events per client and parks at most one poll per
-  client (a new poll completes the older one with an empty list).
-* Event types: `clipboard` (5.3), `outbox` (6.3), `clipboard_offer` / `clipboard_pull` (6.6),
-  `stream_ended` (the stream ended: a parked poll completes immediately, later requests get
-  `409`), and optionally `capabilities` (permissions or limits changed; the client refetches
-  `capabilities`). Clients ignore unknown types.
-* If `last_id` is smaller than the client's `after` (numbering restarted), the client resets
-  `after` to 0.
-* Client behaviour: one outstanding poll; `409`, transport errors and `5xx` -> exponential
-  backoff 1 s .. 10 s; `429` -> `Retry-After` (capped at 30 s); `401`/`403`/`404` -> features
-  off for the rest of the session; stop on `stream_ended`. A `200` that brings no new event
-  less than 1 s after a long poll was sent is treated like an error (backoff), so a misbehaving
-  host cannot make the client spin.
-* Host details: `last_id` is the newest id assigned in the current stream session (0 before
-  the first event). `timeout` above 30 is clamped to 30; a non-numeric `after` or `timeout` is
-  `400`. A poll whose `after` is greater than `last_id` is answered at once with an empty list.
-  Events are coalesced per type: a newer `clipboard`, `outbox` or `capabilities` event replaces
-  the retained older one of the same type, so ids can have gaps. The `stream_ended` event takes
-  the next id. When the host shuts down, parked polls complete with `stream_ended`. Retained
-  events, ids and the parked poll are discarded when the stream ends.
+* Per-client, per-stream monotonic `id` starting at `1`; up to `64` retained events; at most one
+  parked poll per client (a newer poll completes the older one with an empty list).
+* Event types:
+  * `clipboard` (coalesced): `{"id":N,"type":"clipboard","seq":M,"types":[...],"sizes":{...}}` (`types` entries and `sizes` keys use `"text/plain"` or `"image/png"`, never `"text/plain;charset=utf-8"`)
+  * `outbox` (coalesced, 2 s poll): `{"id":N,"type":"outbox","count":K}`
+  * `capabilities` (coalesced): `{"id":N,"type":"capabilities"}`
+  * `clipboard_offer` (coalesced): `{"id":N,"type":"clipboard_offer","offer_id":"<32hex>","kind":"files"|"image",["mime":"image/png"],"entries":[{"id","name","size"},...]}`
+  * `clipboard_pull` (coalesced per `offer_id`): `{"id":N,"type":"clipboard_pull","offer_id":"<token>","targets":["text/uri-list",...]}`
+  * `focus_context` (coalesced, zero-PII): `{"id":N,"type":"focus_context","kind":"normal"|"terminal"}` — emitted on stream start and transitions (`normal` vs `terminal`, never exposing window titles, command lines, or paths).
+  * `stream_ended` (terminal, uncoalesced): `{"id":N,"type":"stream_ended"}`
+* Client rules: single in-flight poll; `409`/`5xx`/transport errors back off `1 s .. 10 s` (and
+  idle `200` replies arriving `< 1 s` after sending a long-poll also trigger backoff); `429`
+  honors `Retry-After` (`<= 30 s`); `401`/`403`/`404` disable SDS features for the session.
 
 ## 5. Shared clipboard
 
-### 5.1 Data model
-
-The clipboard is a single item with one or both representations:
-
-* `text/plain;charset=utf-8` — must be valid UTF-8, NUL bytes rejected.
-* `image/png` — must start with the PNG signature and pass a header sanity check
-  (width*height*4 <= 256 MiB) before any decoder sees it.
-
-Each side keeps a monotonically increasing `seq` for its own clipboard. The host's `seq`
-increments on every host clipboard change it observes (including ones made by the client).
-
-### 5.2 Client -> host
-
-```
-PUT /sds/v1/clipboard
-Content-Type: text/plain;charset=utf-8 | image/png
-X-SDS-Client-Seq: <client seq>
-<body>
--> 204, X-SDS-Host-Seq: <new host seq>
-```
-
-The host sets its clipboard to exactly that content (one representation per PUT; a second
-PUT with the other type within 500 ms and the same `X-SDS-Client-Seq` adds that
-representation to the same item). The host remembers `(host seq, origin=client)` so it does
-not echo the change back as an event to the same client.
-
-### 5.3 Host -> client
-
-The host emits `{"type":"clipboard","seq":N,"types":["text/plain","image/png"],"sizes":{...}}`
-on the event stream when its clipboard changes and the client holds `clipboard_read`. The
-client fetches eagerly:
-
-```
-GET /sds/v1/clipboard?seq=N&type=text/plain   (or image/png)
--> 200 body,  X-SDS-Host-Seq: N
--> 410 if the clipboard has changed again since N (client waits for the next event)
-```
-
-Changes the host made because of a client PUT are not announced to that client.
-
-Host details: `seq` is optional (absent = the current item). `404 not_found` when the item has
-no such representation; `410` carries the current `X-SDS-Host-Seq`. A host clipboard that
-became empty (or holds only unsupported formats) increments `seq` but is not announced.
-Content read from the backend is validated again (5.1) and invalid or oversized
-representations are dropped. A change the backend reports for content equal to the last
-client PUT is treated as an echo of that PUT and ignored.
-
-PUT errors: missing or non-numeric `X-SDS-Client-Seq`, invalid UTF-8, NUL, bad PNG header or a
-decoded size above 256 MiB -> `400 bad_request`; above the configured limit -> `413`; another
-media type or a charset other than UTF-8 -> `415 unsupported_type`; backend write failure ->
-`500` (the clipboard is unchanged). A coalesced second representation (5.2) produces a new host
-`seq`; other clients get one event listing both types.
-
-Client rules: a type whose announced size exceeds the client's limit is not fetched; every
-body is validated (5.1) before use; a body whose `X-SDS-Host-Seq` is missing or differs from
-the requested `seq` is discarded; the types of one item are fetched one after the other (text, then image)
-and a newer `clipboard` event supersedes an item still being fetched. `GET` takes
-`type=text/plain` or `type=image/png`.
-
-### 5.4 When syncing happens
-
-Only while the stream is active. Client side: poll `NSPasteboard.changeCount` every 300 ms
-while the stream window exists (macOS has no change notification); push on change, unless the
-content equals the last content synced in either direction. The host watches its clipboard
-only while at least one permitted stream is active.
-
-Start sequence (host wins if both sides have content):
-
-1. The client fetches `capabilities`.
-2. When a client's stream session starts and the client holds `clipboard_read`, the host
-   enqueues one `clipboard` event for its current clipboard (if not empty) as the first event
-   of that session. The client's first poll is immediate (`after=0&timeout=0`) and sees it.
-3. If that poll contained a `clipboard` event, the client fetches and applies it and does not
-   push its own clipboard. Otherwise the client pushes its current clipboard once (if
-   `clipboard_write`).
-4. The client continues with the long-poll (4.5).
-
-A host that does not enqueue the initial event degrades to "client pushes its clipboard".
-
-Host details: the backend is started while at least one streaming client holds
-`clipboard_read` or `clipboard_write` (writing needs a running backend to own the selection)
-and stopped when none is left; stopping releases clipboard ownership and drops the cached
-content. The initial event of step 2 is enqueued from the session-start notification; a first
-poll that arrives before it simply sees no event (the client then pushes).
-
-### 5.5 Host backends
-
-| Host | Backend | Notes |
-| --- | --- | --- |
-| Windows | Win32 clipboard: message-only window + `AddClipboardFormatListener`; text via `CF_UNICODETEXT`; images read from `PNG` registered format or `CF_DIBV5`/`CF_DIB`, converted to PNG with WIC; written as both `PNG` and `CF_DIB` | Runs in the Sunshine process inside the user session on `WinSta0\Default` |
-| Linux X11 (LXQt) | Own X11 connection on a dedicated thread; XFixes `SelectionNotify` for change detection on `CLIPBOARD`; serves `TARGETS`, `UTF8_STRING`, `text/plain;charset=utf-8`, `image/png`; INCR for large transfers both ways | `DISPLAY` / `XAUTHORITY` from the session environment |
-| Linux GNOME 50 Wayland | `org.freedesktop.portal.Clipboard` on the RemoteDesktop session `portalgrab.cpp` creates: `RequestClipboard` before `Start`, `SelectionOwnerChanged` for change detection, `SelectionRead`/`SelectionWrite` fds for data, `SetSelection` to offer client content | No extra consent dialog: rides on the existing session. If capture does not use the portal (e.g. KMS), the clipboard is unavailable on GNOME and `capabilities` omits it |
-
-### 5.6 Client backend (macOS)
-
-`NSPasteboard generalPasteboard`: text via `NSPasteboardTypeString`; images: read
-`NSPasteboardTypePNG`, else `NSPasteboardTypeTIFF` converted to PNG with
-`NSBitmapImageRep`; write PNG (and TIFF for apps that only read TIFF). The client records the
-`changeCount` it produced so it does not push host content back.
-
-## 6. File transfer
-
-### 6.1 Host folders
-
-* Inbox (client -> host): `file_inbox_dir`, default `~/Downloads/Moonlight` of the logged-in
-  user (Windows: the user's `FOLDERID_Downloads\Moonlight`).
-* Outbox (host -> client): `file_outbox_dir`, default `~/Downloads/Moonlight/Outbox`. The host
-  user puts files there to send them to the Mac.
-
-Both are created on first use with mode `0700` (Windows: protected private DACL),
-owned by the session user. At startup and before each operation the host verifies that the
-directory is a real directory owned by the user, not a symlink/reparse point.
-
-Host details: the check applies to the final path component (a symlinked `~/Downloads` above
-it is allowed). POSIX additionally refuses a folder writable by group or others and requires
-`st_uid == geteuid()`. Windows accepts the session user or `BUILTIN\Administrators` as owner,
-keeps the folder handle open without `FILE_SHARE_DELETE` and re-checks its final path.
-Windows directories and existing files must also have an inspectable DACL without mutation
-grants to untrusted principals; NULL DACLs are refused. Newly created objects grant access
-only to the session user, SYSTEM and Administrators. Client macOS directories and part files
-are checked through their descriptors for extended ACL mutation grants as well as mode bits;
-inherited grants to another user cannot bypass mode `0700`/`0600`. Default
-folders are resolved at use time (Linux: `XDG_DOWNLOAD_DIR` from the environment or
-`user-dirs.dirs`, else `~/Downloads`; Windows: `FOLDERID_Downloads` of the console user's
-token, refused when running as SYSTEM without a logged-on user). A refused folder makes the
-operation fail with `500 internal`.
-
-### 6.2 Client -> host upload (chunked, resumable)
-
-```
-POST /sds/v1/files/uploads
-Content-Type: application/json
-{"name": "report.pdf", "size": 1234567, "sha256": "<hex>"}
--> 201 {"id": "<128-bit random hex>", "chunk_max": 4194304, "offset": 0}
-
-PUT /sds/v1/files/uploads/{id}?offset=<n>
-Content-Type: application/octet-stream
-<= chunk_max bytes
--> 200 {"offset": <n + len>}
--> 409 {"error":"conflict","offset":<expected>} if offset != current offset
-
-POST /sds/v1/files/uploads/{id}/complete
--> 201 {"name": "report (1).pdf", "size": 1234567}   (final name after collision handling)
--> 422 if size or sha256 mismatch (the .part file is deleted)
-
-DELETE /sds/v1/files/uploads/{id}
--> 204 (cancel; .part file deleted)
-```
-
-Host rules:
-
-* `name` is sanitized (6.4). The data goes to `.<id>.part` inside the inbox, opened with
-  `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, mode `0600`, relative to an inbox directory fd
-  (`openat`). Windows: `CreateFileW(CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT)` under the
-  user's impersonated token.
-* `complete` verifies size and SHA-256, then links the part file to the first free name
-  (`name`, `name (1)`, ... `name (999)`) with `renameat2(RENAME_NOREPLACE)` (fallback
-  `linkat`+`unlinkat`); never overwrites an existing file.
-* Received files are never executed or opened. No execute bit on Linux. On Windows the
-  `Zone.Identifier` alternate data stream is written and flushed on the part file (`ZoneId=3`)
-  before publication. A marking failure cancels publication and removes the part file.
-* Upload sessions belong to the client that created them, die with the stream, and are
-  removed after `file_upload_idle_timeout`.
-
-Host details:
-
-* create: invalid JSON, missing fields, negative `size`, `sha256` not 64 hex digits (either
-  case) or a name rejected by 6.4 -> `400`; `size > file_max` -> `413`; more open sessions than
-  `file_uploads_max_concurrent` -> `429` (`Retry-After: 1`); free space minus
-  `file_min_free_space` smaller than `size` -> `507`.
-* chunk: missing or non-numeric `offset` -> `400`; an id that does not exist **or belongs to
-  another client** -> `404` (never `403`, so ids are not confirmed); data beyond the declared
-  size or above `file_chunk_max` -> `413`; free space checked again per chunk -> `507`; an empty
-  body just returns the current offset. Data is written through the open part-file descriptor
-  and hashed incrementally, so `complete` is O(1).
-* complete: called before all bytes arrived or with a wrong hash -> `422 mismatch` (part file
-  deleted); all names up to `name (999)` taken -> `409 conflict` (part deleted); inbox replaced
-  or part file swapped for another file -> `500` (part deleted, nothing renamed). Final files
-  are `0600`.
-* Part files left by a previous run (`.<32 hex>.part`) are removed when the inbox is first
-  opened. Sessions also end when `file_upload` is revoked or the client is unpaired/disabled.
-
-Client rules:
-
-* The create request needs `sha256`, so the client hashes the file in a first pass, then
-  uploads. It uploads one file at a time (any `uploads_max_concurrent` >= 1 works).
-* Chunk size = min(capabilities `chunk_max`, create response `chunk_max`, 16 MiB). Every PUT
-  carries `Content-Length`.
-* On a network error the client resends the same offset (up to 5 tries with backoff). A
-  `409 conflict` whose `offset` equals `offset + len` means the chunk had arrived; any other
-  `offset` in `[0, size]` is resumed from.
-* The client also hashes the bytes the host acknowledged, in order; if that differs from the
-  first pass (file changed while sending) it sends `DELETE` instead of `complete`. After a
-  resend from an earlier offset this hash is incomplete and the host's check at `complete`
-  decides (`422`).
-* `complete` is retried up to 3 times on transport errors and `5xx`; a `404` after such a retry
-  is reported as "sent but not confirmed".
-* Zero-byte files go straight from create to `complete`.
-
-### 6.3 Host -> client download (outbox)
-
-```
-GET /sds/v1/files/outbox
--> 200 {"files":[{"id":"<hex>","name":"photo.jpg","size":123,"mtime":1763700000}]}
-
-GET /sds/v1/files/outbox/{id}?offset=<n>&length=<m>      (m <= chunk_max)
--> 200 application/octet-stream, X-SDS-File-Size, X-SDS-File-Sha256 (on offset 0 only)
--> 404 if the id no longer matches a file
-```
-
-Listing contains only regular files directly in the outbox (no recursion, no symlinks, no
-hidden files, no special files). `id` = first 128 bits of
-`HMAC-SHA256(per-boot key, name | size | mtime_ns | inode)`, so it changes when the file
-changes and cannot be used to name arbitrary paths. Reads open the file with
-`O_NOFOLLOW|O_NONBLOCK` via `openat` on the outbox fd and re-check `fstat` against the listed
-size/mtime/inode.
-
-The host emits `{"type":"outbox","count":N}` when the outbox content changes (polled every
-2 s while a permitted stream is active).
-
-Host details: the listing is sorted by name and capped at 1000 entries; besides the rules
-above it skips names that are not valid UTF-8 and (POSIX) files not owned by the session user,
-(Windows) files with the hidden or system attribute. `length` defaults to `file_chunk_max`;
-`offset` beyond the size -> `400`; `offset` equal to the size -> `200` with an empty body. The
-SHA-256 is computed once per id on the first offset-0 read and cached (single `sds-io` worker:
-hashing a very large file delays other file operations). The change detection baseline is taken
-when the first downloader's stream starts, so files already present then are not announced;
-the client can list them explicitly.
-
-Client rules: an offset-0 response must carry `X-SDS-File-Size` equal to the listed size and a
-64-hex-digit `X-SDS-File-Sha256`, otherwise the download fails (no unverifiable files). A
-response with more body bytes than requested is aborted. Entries whose `id` is not 32
-lowercase hex characters are ignored, and at most 1000 entries per listing are considered.
-For a zero-byte file the client requests `offset=0&length=<chunk_max>` and expects an empty
-body. Each range (at most `chunk_max`, i.e. at most 16 MiB) is held in memory and written and
-hashed only once it is complete; a short or failed range is requested again (up to 5 tries).
-Per session the client queues at most 1000 downloads, tracks at most 10000 ids and runs at most
-one automatic listing every 2 s (outbox events are coalesced).
-
-### 6.4 File name sanitization (both sides)
-
-Reject or rewrite:
-* not valid UTF-8, empty, longer than 200 bytes, `.` or `..`;
-* any of `/ \ : * ? " < > |`, NUL, and C0/C1 control characters -> `_`;
-* leading `.` or `-` -> `_` (no hidden files, no option-like names);
-* trailing `.` or space removed (Windows);
-* Windows reserved device names (`CON PRN AUX NUL COM1-9 LPT1-9`, with any extension) -> prefixed with `_`;
-* Unicode normalized to NFC (macOS sends NFD).
-
-Client implementation (`filesanitize.cpp`), in this order: reject invalid UTF-8 and unpaired
-surrogates; NFC; reject empty, `.` and `..`; replace the characters above plus DEL (U+007F)
-and the Unicode bidi controls (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069, which can
-disguise an extension) with `_`; strip trailing dots and spaces; leading `.` or `-` -> `_`;
-reserved device names (also `COM¹²³`/`LPT¹²³`) -> `_` prefix; a name longer than 200 bytes is
-shortened on a code point boundary, keeping an extension of up to 32 bytes (rewritten, not
-rejected); an empty result is rejected. Hosts should apply the bidi rule as well.
-
-Host implementation (`sds::files::sanitize_file_name`): the same rules in the same order,
-including DEL, the bidi controls, `COM¹²³`/`LPT¹²³` and `CONIN$`/`CONOUT$`; a reserved stem is
-compared without trailing spaces (`NUL .txt` -> `_NUL .txt`). NFC uses tables generated from
-the Unicode database (`scripts/generate_sds_nfc_data.py`). Collision names split at the last
-dot like the client (`archive.tar (1).gz`).
-
-### 6.5 Client side
-
-* **Send:** drag files onto the stream window (`SDL_DROPFILE`). Directories are rejected with
-  an overlay message (no recursive send in v1). The client streams the file from disk in
-  `chunk_max` pieces, computes SHA-256 while reading, retries a chunk on network error from
-  the server-reported offset, and shows progress in the stream overlay.
-* **Receive:** on an `outbox` event (or hotkey `Ctrl+Alt+Shift+O`; `D` is Moonlight's
-  existing minimize hotkey), the client downloads every
-  outbox file it has not downloaded in this session to `~/Downloads/Moonlight/` using the same
-  sanitizer, `O_EXCL` + collision renaming, `.part` + rename on completion, SHA-256 check, and
-  sets the `com.apple.quarantine` extended attribute so Gatekeeper checks the file before it
-  is opened. Auto-download is a client setting (default on when the permission is granted).
-* **Download folder details:** the folder is created with mode `0700`, refused if it is a
-  symlink, not a directory or not owned by the user, and opened with `O_NOFOLLOW`; every file
-  operation is relative to that directory fd. The part file is `.<128-bit random hex>.part`
-  (`O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, `0600`). After the SHA-256 check the client sets
-  `com.apple.quarantine` = `0081;<hex unix time>;Moonlight;<UUID>` and mode `0644` on the part
-  file, then moves it with `renameatx_np(RENAME_EXCL)` (`linkat` + `unlinkat` where the
-  filesystem lacks it) to `name`, `name (1)`, ... `name (999)` (split at the last dot). A file
-  whose quarantine attribute cannot be set is deleted, never kept. Downloads run one at a time; a download that would leave less than
-  1 GiB free is refused; part files older than a day are removed; an id that failed is only
-  retried when the user presses the hotkey.
-
-### 6.6 Lazy clipboard offers, chunked streaming & unified drag-and-drop
-
-When `file_clipboard` / `lazy_clipboard` is enabled (permission check `clipboard_write` +
-`file_upload` for client -> host; `clipboard_read` + `file_download` for host -> client):
-
-* **Client -> Host lazy offer:** On local file Copy (or large PNG), client opens sources
-  safely (canonical parent `O_DIRECTORY` + `O_NOFOLLOW` leaf), announces metadata only via
-  `PUT /sds/v1/clipboard-offer` (offer id, entries, `kind` `"files"` or `"image"`, sanitized
-  names, sizes). No bytes move until paste.
-* **Host clipboard manager guard & X11 hold:** On X11, background clipboard managers
-  (`qlipper`, `klipper`, `parcellite`, `clipit`, `copyq`, `diodon`, `xfce4-clipman`,
-  `gpaste-daemon`) are refused data targets with `property = None` so they never trigger lazy
-  pulls. A non-manager `SelectionRequest` triggers `clipboard_pull` (`{offer_id, targets}`),
-  causing the client to stream each entry in `chunk_max` (4 MiB) chunks (`POST .../entries/<e>`,
-  `PUT .../entries/<e>?offset=N`, `POST .../complete`), verified via SHA-256 into a private
-  `0700`/`0600` stage (`$XDG_RUNTIME_DIR/sds-clipboard-stage` when free space permits, else
-  `appdata/sds-clipboard-stage`) before serving `x-special/gnome-copied-files`, `text/uri-list`,
-  or `image/png` (`INCR` for large payloads).
-* **Host -> Client lazy offer:** Host stages/captures copied files (or materializes copied PNG
-  to a private `0600` stage file) and emits a `clipboard_offer` event. On Mac paste demand
-  (via lazy `NSPasteboardItemDataProvider` for PNG / Finder-tested file URLs, or concrete
-  staged `NSURL` fallback on chunk completion if Finder rejects lazy `NSPasteboardTypeFileURL`),
-  client downloads `GET /sds/v1/clipboard-offer/<offer>/entries/<entry>?offset=N&length=M`
-  (checking `X-SDS-File-Sha256`) into quarantined `0600` files.
-  * An image offer (`kind:"image"`, one entry) larger than min(`clipboard_image_max`,
-    64 MiB) is refused when it is announced. Images are fetched into memory only, never
-    staged to disk, and must pass the 5.1 PNG check (signature, IHDR, w*h*4 <= 256 MiB)
-    before the pasteboard sees them; the client never reads a staged file into memory.
-  * File offers are staged only if at least 1 GiB stays free after the whole offer (as for
-    outbox downloads, 6.5). That check, the outbox check and a re-check before every chunk
-    write subtract what any in-flight outbox download or lazy staging still has to write, so
-    concurrent transfers cannot together cross the floor. The last chunk of every entry must
-    carry a 64-hex
-    `X-SDS-File-Sha256` that matches the received bytes; otherwise the entry fails and is
-    never published.
-* **Unified Drag-and-Drop (`xdnd_drop`):** Dragged files/images upload via `POST /sds/v1/drops`
-  (carrying normalized `[0,1]` coordinates relative to the rendered video rect), `PUT /sds/v1/drops/<id>?offset=N`,
-  and `POST /sds/v1/drops/<id>/complete`. Host drives X11 XDND v5 at the deepest `XdndAware`
-  window under the mapped pointer coordinates and falls back atomically to `file_inbox_dir`
-  (`~/Downloads/Moonlight`) when unaccepted.
-* **Host staging limits (S11, S12):** when a drop or a client offer creates its stage, its
-  declared size is reserved against a global budget (2 x `file_max`) and a per-client budget
-  (`file_max`); the reservation is released when the drop or offer completes, is cancelled or
-  retired, or its stream ends. A stage is created only if free space covers every reserved
-  byte not yet written plus the floor, and every staged chunk re-checks the floor
-  (`max(file_min_free_space, 64 MiB)`), whether the stage is in `$XDG_RUNTIME_DIR` (RAM) or in
-  appdata. Exceeding either gives `507 insufficient_space`. Drops and uploads share
-  `file_uploads_max_concurrent`, re-checked on the `sds-io` worker where every create runs
-  (`429`). Only the client that published an offer can cancel it; other clients get `404`.
-
-## 7. Microphone passthrough
-
-Prior art (moonlight-common-c PR #123, moonlight-qt PR #2095, closed Sunshine PR #4078) uses
-AES-128-CBC without authentication and, in #123, fails the whole RTSP handshake when the host
-does not know the mic stream. We follow what the Sunshine reviewers asked for in #4078
-instead: advertise in SDP, a dedicated UDP port at offset 13 (48002), AES-GCM like the
-control stream, no control-stream changes.
-
-### 7.1 Negotiation
-
-* Host advertises support in the RTSP DESCRIBE SDP with a new bit in
-  `x-ss-general.featureFlags`: `SS_FF_SDS_MIC = 0x10000000` (high bit range to avoid
-  upstream collisions; common-c: `LI_FF_SDS_MIC`), only when `mic_passthrough` is enabled, a
-  virtual mic sink can be created right now, and the client (identified by its paired
-  certificate) holds the `mic` permission.
-* The client opts in with `STREAM_CONFIGURATION.enableMicrophone` and sends
-  `SETUP streamid=mic/0/0` **only if that bit is present** (and the host is Sunshine), after
-  the control SETUP and before ANNOUNCE (ANNOUNCE allocates the host stream session). Stock
-  hosts never see it. A failed, non-200 or malformed SETUP (missing `server_port` or a ping
-  payload that is not exactly 16 characters; there is no well-known fallback port) is logged
-  and the stream continues without mic; the handshake never fails because of the mic.
-* Host answers with `Transport: server_port=<base+13>` (48002 by default, UDP) and
-  `X-SS-Ping-Payload: <16 hex chars>`. The mic payload is generated per launch session at the
-  first mic SETUP (8 random bytes, hex) and is **distinct from the audio/video ping payload**.
-  A host that does not advertise the bit for this client answers the SETUP with 404 as before.
-* The client sends `SS_PING` (16-byte payload + 4-byte big-endian counter, 20 bytes) from the
-  same UDP socket it later sends mic packets from: the first ping immediately when the mic
-  stream starts, then every 500 ms until the first mic packet, then every 5 s.
-* The host binds the UDP source endpoint (address **and port**) of the first valid ping, and
-  only if the ping's source address equals the RTSP client's address (IPv4-mapped IPv6 is
-  normalized). A ping from another endpoint never rebinds. An endpoint is bound to at most one
-  session: a ping from an endpoint that another session already holds is rejected, so a second
-  client behind the same address cannot take over the first one's packets. Data packets are
-  routed by the bound endpoint; packets from any other source, or before the binding, are
-  dropped without decryption. (An on-path attacker can race the binding, which only denies the
-  mic: data must still authenticate.)
-* The host opens the mic UDP socket only while at least one mic session is running and closes
-  it after the last one ends (not with the other stream sockets).
-* Client lifecycle (common-c): the mic stream starts after the input stream, i.e. once the
-  connection is established, outside the stage machine (failure only disables the mic);
-  `LiStopConnection()` stops it first. `LiIsMicrophoneStreamActive()` reports whether it runs.
-
-### 7.2 Packets
-
-Client -> host UDP datagrams, one Opus frame each, <= 1400 bytes:
-
-```
-struct sds_mic_header {      // 12 bytes, big-endian, authenticated as GCM AAD
-  uint8_t  version;           // 1
-  uint8_t  flags;             // 0 (reserved, must be 0)
-  uint16_t reserved;          // 0 (must be 0)
-  uint32_t sequence;          // starts at 0, +1 per packet, never wraps (mic stops at 2^32-1)
-  uint32_t timestamp;         // 48 kHz sample clock of the first sample in the frame
-};
-// followed by: uint8_t tag[16]; uint8_t ciphertext[];   (AES-128-GCM over the Opus frame)
-```
-
-* Key: the session `rikey` (same key the control stream uses).
-* IV (12 bytes): `sequence` as u32 little-endian in bytes 0-3, bytes 4-9 zero, byte 10 `'C'`
-  (client to host), byte 11 `'M'` (mic). Control uses `'C'`/`'H'` + `'C'`, RTSP `'R'` and
-  video `'V'` in byte 11, so IVs never collide across streams under the same key.
-* Sizes: Opus payload 1..1372 bytes (so the datagram is 29..1400 bytes); exactly 20-byte
-  datagrams are pings.
-* Timestamp: `sequence * 960` while frames flow; after a send gap longer than 100 ms (mute,
-  capture stall) the client advances it by the elapsed wall-clock time in whole frames. The
-  host orders and conceals by `sequence` only; the timestamp is informational.
-* Host checks, in this order (cheapest first, nothing is decrypted before 1-4):
-  1. session active (stream running, `mic_passthrough` on, permission held; re-checked every
-     second, and a session switched off is never re-enabled within the stream),
-  2. source endpoint == bound endpoint,
-  3. token bucket: 200 packets/s sustained, burst 40,
-  4. size, version, flags and reserved field,
-  5. replay window: 128 packets, sequence older than the window or already accepted is
-     dropped (the window is committed only after authentication),
-  6. GCM tag over header (AAD) and ciphertext.
-* Opus: 48 kHz, mono, 20 ms frames (960 samples), `OPUS_APPLICATION_VOIP`, 48 kbit/s VBR,
-  in-band FEC on (expected loss 10 %), DTX off. Frames longer than 20 ms are not decoded
-  (silence).
-* Test vectors (key `00 01 .. 0f`), shared by `moonlight-common-c/tests/sds_mic_test.c` and
-  Sunshine `tests/unit/test_sds_mic.cpp`, cross-checked with Python `cryptography`:
-  * seq 0, ts 0, payload `f8 ff fe` ->
-    `01000000 00000000 00000000 | 1c3427e561cd56a123ba6e514a2d15b1 | a893dc`
-  * seq 0x01020304, ts 0x0a0b0c0d, payload `00 01 .. 1f` ->
-    `01000000 01020304 0a0b0c0d | 4c180803f566cf29ccb2a83d0cb0ebbc |
-    dac1cd4df23f801c45084659309aaca9a22a068cc4fbb05fcd6ad7b755f02d20`
-
-### 7.3 Host side
-
-* Jitter buffer keyed by sequence: playout starts or resumes after 7 frames are queued and
-  trims the span from the playout cursor to the newest frame to 12 frames (240 ms of encoded
-  audio). macOS can deliver five 20 ms frames as a burst, so these bounds leave room for
-  the next burst and its arrival jitter. The hard 64-packet storage limit still applies.
-  For a gap, the decoder uses the next packet's in-band FEC where possible, or Opus PLC,
-  and stops after 5 consecutive concealed frames (100 ms). A 20 ms playout thread decodes
-  into the sink; the sink's ring buffer needs 40 ms before it starts reading (and again
-  after an underrun) and keeps at most 200 ms (oldest dropped).
-* Linux: a PipeWire stream with `media.class=Audio/Source` named "Moonlight Microphone"
-  (`node.name=sunshine-mic`, S16 mono 48 kHz, `node.latency=960/48000`, connected like
-  module-loopback's playback stream) on its own thread loop, created at mic start and destroyed
-  at stream end. Fallback when no PipeWire daemon is reachable but PulseAudio is:
-  `module-null-sink sink_name=sunshine_mic_sink` + `module-remap-source
-  master=sunshine_mic_sink.monitor source_name=sunshine-mic` loaded and unloaded by the mic
-  code's own PulseAudio context, fed by a playback stream into the null sink. The modules are
-  reference-counted across concurrent sessions and unloaded by the last one, and the playback
-  stream uses `PA_STREAM_DONT_MOVE`, so if the sink disappears the stream is killed instead of
-  being moved to the host speakers.
-* Windows: render with WASAPI (shared mode, 48 kHz mono S16 with auto-conversion) into the
-  playback side of a loopback cable whose capture side apps use as a microphone: "CABLE Input"
-  (VB-CABLE), else a "Steam Streaming Microphone" render endpoint. `mic_device` (name substring
-  or endpoint ID) overrides the choice and disables the automatic fallback. We ship no kernel
-  driver; without such a device the host does not advertise `SS_FF_SDS_MIC` and
-  `capabilities` omits `mic`.
-* All mic state (binding, replay window, jitter buffer, sink, and the socket after the last
-  session) is torn down when the stream session is joined; packets are dropped as soon as the
-  stream session leaves the running state.
-* Config: `mic_passthrough` (default enabled; the per-client `mic` permission, default off,
-  is the real gate) and `mic_device` (Windows).
-
-### 7.4 Client side
-
-* Capture with AVAudioEngine (input node, voice processing / echo cancellation on by
-  default, other-audio ducking set to minimum on macOS 14+), convert to 48 kHz mono with
-  AVAudioConverter, Opus-encode 20 ms frames with libopus on a dedicated thread (capture
-  backlog capped at 200 ms), send through `LiSendMicrophoneOpusData(const unsigned char *data,
-  int len)`, which does the GCM framing, owns the socket and is thread-safe; it returns
-  `LI_ERR_UNSUPPORTED` (frame dropped) when no mic stream runs.
-* `NSMicrophoneUsageDescription` in Info.plist and the hardened-runtime entitlement
-  `com.apple.security.device.audio-input` for signed builds. Permission is requested when the
-  user enables the setting (and, if still undetermined, when the stream starts); capture
-  starts only after it is granted. `enableMicrophone` is not set when access is denied.
-* Settings: `micPassthrough` (default off), `micEchoCancellation` (default on). Mute hotkey:
-  **Ctrl+Alt+Shift+U** (Ctrl+Option+Shift+U on macOS); muting stops sending and shows
-  "Microphone muted" in the status overlay. Audio already sent can play out from the host
-  and sink buffers, with up to 100 ms of loss concealment after the final queued frame.
-  Disconnect and observed permission revocation close the sink and discard queued audio.
-  Taken already: Q Z X S M C D V L E K, O (outbox download, 6.5) and U (mic mute).
-* Other platforms have no capture backend yet; the setting is hidden there.
-
-## 8. Other client changes
-
-* Cmd->Ctrl remap: optional setting (default off), macOS only: left/right Command are sent as
-  left/right Control and Control as Command (Windows key), so Cmd+C/V/Z/A behave as Ctrl+C/V/Z/A
-  on Linux/Windows hosts.
-* Client private key stored in the login Keychain as a generic password item. The service
-  is `local.secure-desktop-stream.Moonlight.identity.<SHA256 of absolute profile path>`;
-  separate profiles and the upstream application have separate identities. The item is
-  non-synchronizable; the code sets `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, which
-  the macOS file-based login keychain ignores, so protection comes from the login Keychain's
-  access control. Existing matching QSettings PEM is migrated and removed from
-  QSettings after a verified Keychain write. If either half of an existing identity is missing
-  or mismatched, startup preserves it and reports a recovery error rather than replacing it.
-  Migration moves the same RSA key; it does not rotate it. Copies of the old plaintext
-  settings can survive in Time Machine backups and APFS snapshots, so a user who needs a
-  clean identity re-pairs every host after migration (known limitation, no automatic
-  rotation).
-* UI text: host-controlled strings (host names, GPU adapter names, app names, host error
-  messages) are always rendered as plain text (`Text.PlainText` on every dynamic QML
-  `Label`/`Text`, the shared tool tip, message dialogs and the items of every combo box, all of
-  which are `AutoResizingComboBox`); Controls 2 controls and dialog titles only show trusted
-  UI strings. Host strings are also sanitized when they are received or loaded from settings:
-  `<`, `>`, `&`, control and invisible format characters (including bidi overrides) are
-  removed, whitespace is collapsed, and names are capped at 64 (host names, PCI slots) or 128
-  characters (adapter and app names); adapters whose id would need sanitizing are dropped,
-  and encoder/lossless-backend tokens must be `[a-z0-9_.-]{1,32}`.
-  The QML engine uses a network access manager that refuses everything except `qrc:`,
-  `file:` and `data:` URLs (and every non-GET/HEAD request), so no QML `Text`, `Image` or
-  `XMLHttpRequest` can load remote content.
-* Shaders (`sds_lossless.metal`, the lossless SPIR-V, `vt_renderer.metal`, D3D11 and EGL
-  shaders), the overlay font (`ModeSeven.ttf`) and the gamepad mapping database
-  (`gamecontrollerdb.txt`) are loaded only from the copy compiled into the binary
-  (`:/data/`), never from the user-writable cache folder or the working directory.
-* QML disk cache: off. Qt accepts a cached compiled unit when its URL and the MD5 of the QML
-  source match, without checking the bytecode, so a unit planted in the cache folder would
-  run inside the app. Before the QML engine exists the client sets `QML_DISABLE_DISK_CACHE=1`
-  and clears `QML_FORCE_DISK_CACHE` (which overrides it), `QML_DISK_CACHE` and
-  `QML_DISK_CACHE_PATH`; the UI is compiled from the embedded sources at every start. Qt
-  Quick's graphics pipeline cache (`qtpipelinecache-*/qqpc_metal`, handed to Metal after
-  checking only the QRhi version, device name and OS version) is off as well
-  (`QSG_RHI_DISABLE_DISK_CACHE=1`, `QSG_RHI_PIPELINE_CACHE_LOAD`/`_SAVE` cleared).
-* Process start: the macOS bundle has no Team ID (it is signed ad hoc or with a local
-  self-signed identity), which needs the `disable-library-validation` entitlement, so dyld
-  would load any dylib the process opens. `CFBundleExecutable` (`Contents/MacOS/Moonlight`)
-  is the app itself. (0) The bundled SDL3 and sdl2-compat are built by
-  `tools/build-client-mac.sh` from the pinned upstream releases that match the Homebrew
-  packages the app compiles against (`SDL3-3.4.16.tar.gz`, SHA-256
-  `7322236cd12090c3eb40b9728be4d49c76f66ad17d04369584d4ecad5cf77c68`;
-  `sdl2-compat-2.32.72.tar.gz`, SHA-256
-  `a14d2f78dad8e83ef1039b6534ace4d14f11f5b11d023af989affd70ac1bb35e`; both values are the
-  source checksums in Homebrew's SBOMs; builds cached under `build/deps/`), each with
-  `SDL_DYNAMIC_API` set to 0 in `src/dynapi/SDL_dynapi.h` (neither project has a build option
-  for it). SDL3 therefore has no `SDL3_DYNAMIC_API` loader at all; this matters because
-  sdl2-compat's constructor calls into SDL3 before `main()`. sdl2-compat has no
-  `SDL2COMPAT_*` variable that names a library, but it carries SDL2's dynamic API
-  (`SDL_DYNAMIC_API`, read on the first SDL2 call, after the scrub below) and searched for
-  SDL3 in `~/Library/Frameworks/SDL3.framework` (`HOME` as fallback), `/Library/Frameworks`
-  and the dyld default paths whenever the SDL3 next to it failed to load; the build compiles
-  the former out and patches `LoadSDL3Library()` to open only `@loader_path/libSDL3.dylib`
-  (`Contents/Frameworks`). The build fails if either library still contains its lookup or
-  sdl2-compat names another SDL3 location, and refuses to fall back to Homebrew's builds
-  unless `SDS_ALLOW_HOMEBREW_SDL3=1` is set for a development bundle. On the macOS bundle
-  only, (1) `main()` first unsets
-  every variable that points Qt, SDL, OpenSSL, Vulkan, VA-API/VDPAU or the GL/EGL loaders at
-  code (`QT_PLUGIN_PATH`, `QT_QPA_PLATFORM_PLUGIN_PATH`, `QML_IMPORT_PATH`,
-  `QML2_IMPORT_PATH`, `QT_QPA_PLATFORMTHEME`, `QT_STYLE_OVERRIDE`, `QT_VULKAN_LIB`,
-  `QSG_RHI_BACKEND`, `SDL_DYNAMIC_API`, `SDL3_DYNAMIC_API`, `SDL_*_LIBRARY`, `OPENSSL_CONF`,
-  `OPENSSL_MODULES`, `OPENSSL_ENGINES`, `VK_*` layer and driver lists, ...); (2) it then
-  initializes every libcrypto in the process (the linked 4.x and the 3.x that FFmpeg brings)
-  with `OPENSSL_INIT_NO_LOAD_CONFIG`, so no `openssl.cnf` (which can load provider modules)
-  is ever read, even when Qt's TLS backend initializes OpenSSL later; Qt Quick is pinned to
-  Metal (`QQuickWindow::setGraphicsApi`), so no `QSG_RHI_BACKEND` can make it create a Vulkan
-  instance that would load `QT_VULKAN_LIB`, and `Qt::AA_DisableShaderDiskCache` is set;
-  (3) right after the `QGuiApplication` exists, Qt's library paths are the bundle's `PlugIns`
-  folder only; (4) the build writes `Contents/Resources/qt.conf` (`Prefix = .`,
-  `Plugins = PlugIns`, `QmlImports = Resources/qml`), so Qt never derives a prefix (and
-  `<prefix>/share/qt/plugins`) outside the bundle, and adds any QML module `qmldir`
-  macdeployqt left out (QtQuick.Templates), so every QML plugin resolves inside the bundle.
-  The build works with the local identity and ad hoc (`-`). `tools/run-client-smoke-test.sh`
-  starts the built bundle in portable mode twice, directly and through LaunchServices
-  (`open -n`, which starts apps in `/`, so the smoke-test-only `SDS_SMOKE_WORKDIR` names the
-  portable folder), with planted `SDL3_DYNAMIC_API`, `SDL_DYNAMIC_API`, `QT_VULKAN_LIB`,
-  `QSG_RHI_BACKEND=vulkan`, `OPENSSL_CONF` and `QT_PLUGIN_PATH` that each point at a canary
-  dylib (control runs prove each canary loads when used directly). It fails if the main
-  window does not load, if QML/plugin errors are logged, if any plugin loads from outside the
-  bundle, if any canary runs, if the bundled SDL3 or sdl2-compat still has its dynamic API
-  or if, during the direct launch, `lsof` shows an SDL3 or sdl2-compat image mapped from
-  outside `Contents/Frameworks`. Signing with a real Team ID (and dropping
-  `disable-library-validation`) remains the long-term fix.
-* Lossless (SDLL) video: every frame must have exactly the negotiated stream width and
-  height. Any other frame is rejected on its header, before its payload is buffered or
-  queued, and again by every renderer and the CPU decoder. The receive buffer and packet
-  bound follow the negotiated size, the frame queue holds at most 4 frames and 64 MiB (one
-  frame is always accepted), and an allocation failure while decoding drops the frame and
-  requests a keyframe. The host captures at its display's native size, so lossless mode needs
-  the host display to match the stream resolution ("Match host resolution while streaming",
-  or the same resolution on both sides); if wrong-size frames persist for 3 s the session
-  ends with an error that says so.
-* Lossless client memory: let P = `SdsLosslessClient::maxPacketBytes(w, h)` for the negotiated
-  w x h (header plus the worst-case tile payload, at most 128 MiB; about 6 MiB at 1080p and
-  24 MiB at 4K). The client never holds more frame data than max(64 MiB, P) in the queue, plus P
-  being received or (while reading is paused for backpressure) completed and waiting outside
-  the queue, plus P held by the decode thread, plus 3 P in the packet buffers of the 3-slot
-  Metal decode ring (each slot also holds its tile descriptors, 32 bytes per tile, and row
-  CRCs, 4 bytes per 256-pixel segment per row), plus the 4 MiB socket read buffer. Decoded
-  pixels add two w x h x 4 frame buffers, and two more if the CPU decoder runs. At 4K that is
-  about 190 MiB of packets and 64 MiB of frames. Frames of another size never get a buffer, and
-  a failed receive-buffer allocation drops only that packet (a dropped frame requests a
-  keyframe).
-* Host cursor (SDCU, only in absolute mouse mode, when the client asked for it with
-  `set_cursor_mode`): packets of a client that did not ask are skipped unread. The header must
-  carry the protocol version and known flags only; a shape is 1..256 pixels per side, exactly
-  width x height x 4 BGRA bytes, with the hotspot inside it. The client checks the image again
-  where it becomes the OS cursor, draws it at most 128 points per side (aspect kept), shows it
-  only while it lies entirely inside the stream window (the system arrow otherwise, so it never
-  covers other windows or the menu bar) and creates OS cursors at most once per 16 ms (the newest
-  update wins, a throttled one is applied later). The client holds at most three 256 KiB cursor
-  images (being received, waiting for the main thread, current) plus its OS cursors (at most
-  128 x 128 x 4 bytes each).
-* Connections use numeric private/link-local or loopback addresses. Hostnames and public
-  addresses are refused before network activity; HTTP redirects are never followed. HTTPS
-  traffic is pinned to the paired host certificate with client-certificate authentication.
-* The macOS build records both source revisions and the maximum deployment requirement of
-  every bundled Mach-O image before signing. Homebrew-built bundles target the host macOS SDK version used at build time.
-
-## 8a. Implementation map
+### 5.1 Data model & validation
+
+* `text/plain;charset=utf-8` — valid UTF-8, NUL bytes rejected.
+* `image/png` — valid PNG signature + IHDR check (`1 <= width, height <= 2^31 - 1`, valid
+  bit-depth/color-type/compression/filter/interlace, IHDR CRC32 on host, and
+  `width * height * 4 <= 256 MiB`) before any decoder runs.
+
+### 5.2 Client -> host & 5.3 Host -> client
+
+* `PUT /sds/v1/clipboard` with `Content-Type: text/plain` (empty or `utf-8`/`utf8` charset) or
+  `image/png` and `X-SDS-Client-Seq: <u64>` -> `204` with `X-SDS-Host-Seq: <u64>`. A second PUT with
+  the other representation within `500 ms` and the same `X-SDS-Client-Seq` coalesces onto the same item.
+* `GET /sds/v1/clipboard?seq=N&type=text/plain|image/png` -> `200` body (`Content-Type: text/plain; charset=utf-8` or `image/png`) + `X-SDS-Host-Seq: N`,
+  or `410 conflict` (+ current `X-SDS-Host-Seq`) when superseded, or `404` if representation
+  absent. Host suppresses echoing changes caused by that client's PUT (`ClipboardEchoGuard` +
+  `NSPasteboard.changeCount` on client).
+* Start & focus gating: client clipboard sync (text, PNG, legacy file clipboard, and lazy offers in both
+  directions) is gated strictly to when the stream window has keyboard focus (`SDL_GetKeyboardFocus() == m_Window`).
+  Initial startup local->host push defers until focus is gained, and host clipboard events/offers arriving
+  while unfocused are dropped rather than queued. When focused, if the client holds `clipboard_read` and
+  the host clipboard is non-empty, the host wins on initial `after=0&timeout=0` poll; otherwise `clipboard_write`
+  pushes once and polls `NSPasteboard.changeCount` every `300 ms` while focused.
+* Host backends: Windows (`AddClipboardFormatListener`, `CF_UNICODETEXT`, `PNG`/`CF_DIBV5` via
+  WIC), Linux Wayland (`zwlr_data_control_manager_v1`), Linux X11 (`XFixes` `SelectionNotify` on
+  `CLIPBOARD`, `INCR` for large payloads), and Linux GNOME Wayland (`org.freedesktop.portal.Clipboard`
+  attached to `portalgrab.cpp`'s `RemoteDesktop` session). `auto_backend_t` probes Wayland when
+  `active_display_backend() == "wayland"`, then Portal, X11, and Wayland fallback.
+
+## 6. File transfer, lazy clipboard offers & unified drag-and-drop
+
+### 6.1 Host & client folder confinement
+
+* Host inbox: `file_inbox_dir` (default `~/Downloads/Moonlight`); outbox: `file_outbox_dir`
+  (default `<inbox>/Outbox`). Created `0700` (POSIX: `st_uid == geteuid()`, no group/other
+  write; Windows: protected DACL granting access only to session user, `SYSTEM`, and
+  `Administrators`, refusing reparse points, null DACLs, or untrusted ACEs, retained open
+  without `FILE_SHARE_DELETE`).
+* Client download dir (`~/Downloads/Moonlight`): `0700`, `O_DIRECTORY | O_NOFOLLOW`, extended
+  ACL inspection on macOS (`acl_get_fd` refusing non-owner mutation grants) and ancestor
+  reparse/DACL checks on Windows.
+
+### 6.2 Resumable inbox uploads (`/sds/v1/files/uploads`)
+
+* `POST /sds/v1/files/uploads` (`{"name","size","sha256"}`) -> `201 {"id","chunk_max","offset":0}`
+  (stages `.<id>.part` mode `0600` via `openat` + `O_CREAT|O_EXCL|O_NOFOLLOW`).
+* `PUT /sds/v1/files/uploads/{id}?offset=<n>` -> `200 {"offset": n + len}` (or `409 {"error":"conflict","offset": expected}` for resume; incremental `EVP_DigestUpdate`; per-chunk free-space check -> `507`).
+* `POST /sds/v1/files/uploads/{id}/complete` -> verifies size & SHA-256 (`422 mismatch` deletes
+  `.part`), re-verifies inbox & `.part` identity, writes & flushes Windows `Zone.Identifier`
+  (`ZoneId=3`, failing closed if ADS write fails), rechecks `authority_t`, and publishes via
+  `renameat2(RENAME_NOREPLACE)` / `linkat` (`name`, `name (1..999).ext`) -> `201 {"name","size"}`.
+* `DELETE /sds/v1/files/uploads/{id}` -> `204`.
+
+### 6.3 Outbox downloads (`/sds/v1/files/outbox`)
+
+* `GET /sds/v1/files/outbox` -> `200 {"files":[{"id","name","size","mtime"},...]}` (up to `1000`
+  regular non-hidden user-owned files; `id` is an opaque 32-hex token formed from the first
+  16 bytes of `HMAC-SHA256(boot_key, name\0size\0mtime_ns\0file_id\0device)`).
+* `GET /sds/v1/files/outbox/{id}?offset=<n>&length=<m>` -> `200 application/octet-stream` with
+  `X-SDS-File-Size` (and `X-SDS-File-Sha256` on `offset=0`). Client verifies full SHA-256, sets
+  `com.apple.quarantine` (`0081;<hex time>;Moonlight;<UUID>`) on macOS or `Zone.Identifier` on
+  Windows, enforces `0600` non-executable mode, and publishes without overwrite.
+
+### 6.4 Filename sanitization (both sides)
+
+Validates UTF-8 (rejecting surrogates/overlongs; host also rejects raw inputs `> 1024` bytes
+before decoding), normalizes to NFC (`generate_sds_nfc_data.py`), rejects empty names, `.`, and `..`,
+replaces `/ \ : * ? " < > |`, NUL, C0/C1, DEL (`U+007F`), and Unicode bidi controls (`U+061C`,
+`U+200E..200F`, `U+202A..202E`, `U+2066..2069`) with `_`, strips trailing `.`/spaces, rewrites
+leading `.`/`-` to `_`, prefixes Windows reserved stems (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`,
+`LPT1..9`, `COM¹²³`, `LPT¹²³`, `CONIN$`, `CONOUT$` on both sides; client also prefixes `CLOCK$`
+across all platforms), and shortens
+names `> 200` UTF-8 bytes on a code-point boundary while preserving up to a `32`-byte extension.
+
+### 6.5 Client UX & OS file picker fallback
+
+* **Send:** Drag files onto the stream window or press **`Ctrl+Alt+Shift+F`** to open the OS
+  file picker (`<= 16` regular files; `Sds::FilePickerGate` ensures local URLs are accepted only while a
+  hotkey-opened picker is active and strictly once per opening, and `SdlInputHandler::releaseInputForModalDialog()`
+  clears all pressed keys/buttons/axes before opening the dialog). Each source is reopened with `O_NOFOLLOW`.
+* **Receive:** Auto-download on `outbox` events defaults on (`sdsautodownload = true`, distinct
+  from opt-in native `fileClipboard`, and gated by host `file_transfer` and `file_download`),
+  or press **`Ctrl+Alt+Shift+O`** manually. Outbox downloads and lazy file staging share a `1 GiB`
+  (`kClientMinFreeSpace`) free-space floor checked at start and before every chunk write.
+
+### 6.6 Native file clipboard, lazy chunked offers & unified XDND drops
+
+See [native-file-clipboard.md](native-file-clipboard.md) for UX and consent details:
+
+* **Permissions & isolation:** Requires explicit per-host consent on macOS (`fileClipboardHosts`),
+  a sole active stream (`only_file_clipboard_stream`), `clipboard_write + file_upload` (`client -> host`),
+  and `clipboard_read + file_download` (`host -> client`), unified `404 not_found` owner/reader checks
+  (`reader_certs` on host offers, `from_client && cert == client.cert` across `cancel`, `entry_start`,
+  `entry_chunk`, and pre-parse/`offer->mutex` `complete` without failing another client's offer, plus
+  duplicate `complete` -> `409`), and monotonic client `BatchUpload::id` / `LazyFetch::token` stale-callback guards. Legacy small-bundle endpoints
+  `GET/PUT /sds/v1/file-clipboard` (`<= 8 MiB` payload / `12 MiB` wire) remain supported: a
+  baseline `GET` (no `after`, empty `X-SDS-Clipboard-Epoch`, no `X-SDS-Clipboard-Seq`) returns `204`
+  with initial `X-SDS-Clipboard-Epoch` and `X-SDS-Clipboard-Seq`; subsequent `GET ?after=<seq>`
+  requests carry `X-SDS-Clipboard-Epoch` only (sending `X-SDS-Clipboard-Seq` on `GET` fails with
+  `400 bad_request`), and `PUT` carries both headers (`PUT` sends `{"files":[{"name":"...","data":"<base64>"}]}`),
+  returning `409 clipboard_conflict` on stale epoch/sequence.
+* **Client -> host lazy offer:** Copying Finder files (`1..16` client / `<= 64` host limit, sum
+  `<= file_max`) or large images (`> 256 KiB` on both client `kLazyImageThresholdBytes` and host `lazy_image_threshold`)
+  sends metadata only via `PUT /sds/v1/clipboard-offer` (`{"offer_id","kind":"files"|"image","entries":[{"id","name","size"}]}`) -> `200 {"offer_id","generation"}`.
+  On X11, recognized background clipboard managers (`qlipper`, `klipper`, `parcellite`, `clipit`,
+  `copyq`, `diodon`, `xfce4-clipman`, `gpaste-daemon`, matched heuristically via
+  `WM_CLASS`/`WM_NAME`/`_NET_WM_PID` across 4 ancestors) receive `SelectionNotify(None)` without
+  pulling bytes, and qualifying `SelectionRequest` targets park and emit `clipboard_pull`.
+  On Wayland (`zwlr_data_control_v1`), no requestor identity exists, so clipboard-manager filtering is
+  X11-only; Sunshine advertises `x-special/gnome-copied-files` + `text/uri-list` / `image/png` and parks
+  up to `8` outgoing `send` pipes (`120 s` pull deadline, `64 KiB` fd-copy for staged PNGs).
+  Client streams `4 MiB` chunks via `POST /sds/v1/clipboard-offer/{offer}/entries/{entry}`, `PUT ...?offset=<n>`
+  (validating strict HTTP `200` `offset == sentOffset + dataSize` and bi-directional `409` seek/rehash), and
+  `POST .../complete` (`{"entries":[{"id","sha256"}]}`), reserving declared unwritten bytes in `staging_budget_t`
+  (`file_max`/client, `2 * file_max` global) and `staging_floor = max(file_min_free_space, 64 MiB)` per chunk
+  into `$XDG_RUNTIME_DIR/sds-clipboard-stage` when `$XDG_RUNTIME_DIR == /run/user/<uid>` (otherwise `appdata/sds-clipboard-stage`, `0700`/`0600`,
+  `3 min` TTL, fd-backed `256 KiB` `INCR` for large PNGs; legacy eager `PUT /sds/v1/file-clipboard`
+  uses `/run/user/<uid>/sds-file-clipboard-<token>` without `appdata` fallback), and draining queued drops on completion/cancellation.
+* **Host -> client lazy offer:** Host captures up to `64` copied regular files via `O_PATH | O_NOFOLLOW`
+  (blocking `.ssh`, `.gnupg`, `Xauthority`, `sds-*-wayland`, and Sunshine config/credential paths; Moonlight caps accepted
+  host offers at `16` files via `kFileClipboardCountMax = 16`, dropping offers above `16`) or stages
+  `> 256 KiB` PNGs and emits `clipboard_offer`. On native pasteboard data demand, `SdsLazyPasteboardProvider`
+  (`NSPasteboardItemDataProvider`) pulls `GET /sds/v1/clipboard-offer/{offer}/entries/{entry}?offset=<n>&length=<m>`
+  (verifying `X-SDS-Chunk-Sha256`, `X-SDS-File-Size`, and mandatory final `X-SDS-File-Sha256`; `409` if
+  source mutated). Host `image` offers (`33 B <= size <= min(clipboard_image_max, 64 MiB)`, single-entry) are
+  never staged to disk and are PNG-validated in memory before publishing; `files` offers track and remove all
+  stage directory entries via `fdopendir` on retirement, pumping the run loop up to `4.5 s` or publishing
+  concrete quarantined `NSURL`s with a `"Files ready — press Cmd+V"` toast (`60 s` Finder read grace).
+* **Unified Drag-and-Drop (`xdnd_drop`, Linux host):** Multi-file drops (`1..16` client / `1..64` host files) map cursor
+  position to normalized `[0, 1]` video-rect coordinates `(nx, ny)` (`POST /sds/v1/drops` -> `201`,
+  `PUT /sds/v1/drops/{id}?offset=<n>&index=<i>` -> `200`, `POST /sds/v1/drops/{id}/complete` ->
+  `200 {"delivered":"xdnd"|"inbox","files":[...]}`), sharing `file_uploads_max_concurrent` with uploads on
+  `sds-io` and reserving unwritten bytes in `staging_budget_t`. On Linux X11 (`active_display_backend() == "x11"`),
+  Sunshine finds the deepest mapped `XdndAware >= 3` child window (following `XdndProxy`), drives XDND v5
+  (`15 s` stage lease on accept), and falls back per-file atomically (`rename_noreplace`, without rolling
+  back earlier committed files on a later entry failure; any commit failure returns `507 insufficient_space`)
+  to `file_inbox_dir` when unaccepted. On Linux Wayland (`active_display_backend() != "x11"`),
+  `POST /sds/v1/drops/{id}/complete` skips X11 XDND and commits directly into `file_inbox_dir`
+  (`"delivered":"inbox"`). Current `/drops` staging requires Linux (non-Linux hosts return `507` on
+  `POST /sds/v1/drops`; use `/sds/v1/files/uploads` for cross-platform uploads).
+
+## 7. Microphone passthrough (`SdsMic`)
+
+### 7.1 Negotiation & 7.2 Packet format
+
+* Host advertises `sds::mic::FEATURE_FLAG = 0x10000000` (`LI_FF_SDS_MIC`) in RTSP `DESCRIBE` SDP when
+  `mic_passthrough` is enabled, a sink is usable, and the paired client holds `mic`.
+* Client sends `SETUP streamid=mic/0/0` over `rtspenc://` before `ANNOUNCE`, receiving
+  `Transport: server_port=<base+13>` (`48002`) and a distinct 16-hex `X-SS-Ping-Payload`. Mic
+  SETUP failures soft-disable mic without aborting the stream.
+* Client sends 20-byte `SS_PING` every `500 ms` until audio starts, then every `5 s`. Host binds
+  the first valid ping's source `(IP, port)` matching the RTSP peer IP and enforces exclusive binding
+  across active mic sessions (`_bind_mutex` rejects an in-use endpoint with `ping_rejected`).
+* UDP datagrams (`29..1400 B`): 12-byte big-endian AAD header
+  `[u8 version=1, u8 flags=0, u16 reserved=0, u32 sequence_be32, u32 timestamp_be32]` + `tag[16]` + AES-128-GCM
+  ciphertext (`1..1372 B` 48 kHz mono 20 ms Opus VOIP frame, `48 kbit/s` VBR, in-band FEC).
+  Key = session `rikey`; 12-byte IV = `LE32(sequence) || 0x00*6 || 'C' || 'M'` (sequence halts
+  at `2^32 - 1`). Host enforces active-permission check (`1 s`), bound source endpoint, token
+  bucket (`200 pkt/s`, burst `40`), header check, `128`-packet replay window, and GCM tag.
+
+### 7.3 Host & 7.4 Client audio pipelines
+
+* **Host:** Sequence-ordered jitter buffer starts playout at `7` frames (`140 ms`) and caps span
+  at `12` frames (`240 ms`, absorbing macOS 5-frame capture bursts; `64`-packet hard cap, `<= 5`
+  consecutive FEC/PLC concealed frames). Linux creates a transient PipeWire `Audio/Source`
+  (`node.name=sunshine-mic`, priority `3000` via PipeWire client rule `50-sds-microphone-priority.conf`, or ref-counted PulseAudio `module-null-sink` +
+  `module-remap-source` fallback with `PA_STREAM_DONT_MOVE`); Windows renders via WASAPI into `CABLE Input` / `Steam
+  Streaming Microphone` / `mic_device`.
+* **Client (macOS):** `AVAudioEngine` input holds a `NSProcessInfo` latency-critical activity assertion (preventing App Nap throttling in background stream windows), supports optional echo cancellation (macOS 14+ `AVAudioVoiceProcessingOtherAudioDuckingLevelMin`) with automatic raw-capture fallback if VPIO fails in multi-stream sessions and generation-guarded restarts on `AVAudioEngineConfigurationChangeNotification`, `AVAudioConverter` to 48 kHz mono Float32 (setting `channelMap = @[@0]` for `kAudioChannelLayoutTag_DiscreteInOrder` or when voice processing expands channel count), `200 ms` capture queue, and mute hotkey **`Ctrl+Alt+Shift+U`**.
+
+## 8. Video pipeline extensions
+
+### 8.1 Hardware Packed YCoCg-R 4:4:4 (`sdsChromaMode=ycocgr_p010_a1`)
+
+Delivers reversible 8-bit RGB 4:4:4 chroma over hardware GPUs that support 10-bit 4:2:0 (`P010`)
+HEVC encode but lack native 4:4:4 hardware encode (such as AMD Radeon VAAPI):
+
+* **Geometry (`compute_ycocgr_a1_layout`):** For logical `W x H` (`>= 64x64`), coded dimensions
+  `enc_w = tile_w + half_w` (`tile_w = align64(W)`, `split_x = (W + 1) / 2`, `half_w = align64(split_x)`)
+  and `enc_h = 2 * tile_h` (`tile_h = align64(H)`) must fit within `8192x4352` (for example,
+  logical `3840x2160` encodes as `5760x4352`).
+* **Packing & reconstruction:** Host EGL/GLES shaders (`ConvertYCoCgRPack{Y,UV}.frag`) pack all
+  three full-resolution planes into the P010 10-bit luma plane (`[0..tile_w, 0..tile_h] = 4 * Y`,
+  `[0..tile_w, tile_h..2*tile_h] = 512 + 2 * Co`, `[tile_w..enc_w, 0..tile_h]` left `Cg` and
+  `[tile_w..enc_w, tile_h..2*tile_h]` right `Cg` = `512 + 2 * Cg`; UV plane neutral `512`).
+  Client decodes HEVC Main10 P010 via VideoToolbox and reconstructs sRGB in Metal fragment shader
+  `ps_draw_ycocgr_a1`.
+
+### 8.2 Adaptive dirty-tile lossless QOI refinement (`GET /sds/v1/tile-refinement`, `SDTR` v1)
+
+* **Polling contract:** `GET /sds/v1/tile-refinement?timeout=<N>` accepts unsigned `timeout`
+  seconds (default `25`, clamped to `25`, `0` = immediate non-blocking poll; invalid values
+  return `400 bad_request`). Returns `200 application/octet-stream` carrying an `SDTR` v1 batch
+  when ready, or `204` (empty body) when idle, timed out, or superseded by a newer poll.
+
+* **Host refiner (`tile_refiner_t` & `SdsTileRefinementWorker`):** Taps captured BGRA frames on a `64x64` grid. Tiles whose
+  64-bit FNV-1a (+ `fmix64` avalanche) BGR hash stays unchanged across `3` consecutive inspections
+  (initial capture plus `2` subsequent unchanged inspections, `settled_frames == 2`) simulate a
+  full-range BT.601 4:2:0 round-trip; tiles with `max(|dR|, |dG|, |dB|) >= threshold` (`0..32`,
+  default `10`) are QOI-encoded (`<= 24 KiB`/tile) under a `4 MiB/s` token bucket (`256 KiB`
+  max batch, `<= 64` tiles/batch). Motion, cursor overlap (`cursor_rect`), or settling below
+  `threshold` immediately emits unthrottled per-tile invalidations (`payload_len = 0`) or batch
+  `FLAG_RESET_ALL = 0x0001` (`> 128` invalidations). On client, `CertPinning::wasRejected(reply)`
+  stops `SdsTileRefinementWorker` immediately without backoff retries.
+* **`SDTR` v1 wire format (little-endian `application/octet-stream`):**
+  * 16-byte batch header: `magic[4] = "SDTR"`, `u16 version = 1`, `u16 flags`, `u16 frame_w`,
+    `u16 frame_h`, `u16 tile_count`, `u16 reserved = 0`.
+  * `tile_count` records (16-byte header + QOI payload): `u32 seq`, `u16 x`, `u16 y`, `u16 w`,
+    `u16 h`, `u32 payload_len`.
+* **Client GPU stale-tile guard (`cs_validate_tiles`):** Decodes QOI RGB24 into `RGBA8Unorm` storing
+  colorimetry-matched `Y_ref` in alpha. Before every Metal draw pass, `cs_validate_tiles` compares
+  live decoded video luma against `Y_ref` (`3x3` neighborhood tolerance), clearing stale tiles on
+  GPU in `0 ms` before `ps_draw_{biplanar,triplanar}_refined` composites.
+
+### 8.3 True bit-exact lossless video (`GET /sds/v1/lossless-stream`, `SDLL` / `SDCU` / `SDLC` v1)
+
+* **Transport & RTSP coexistence:** `/launch` sets `sdsLosslessMode=1`; `moonlight-common-c` sets
+  `sdsLosslessVideo = true` (bypassing `ML_ERROR_NO_VIDEO_TRAFFIC` and dropping stray UDP packets
+  on the video socket). Client upgrades `GET /sds/v1/lossless-stream` over `HTTP/1.1` with an
+  empty body, `Connection: Upgrade`, and a single `Upgrade: sds-lossless-v1` header (invalid
+  upgrade requests return `400 bad_request`; success returns `101 Switching Protocols` with
+  `Upgrade` + `Connection: Upgrade` and outbound queue cap `2`). Static inter-frames emit
+  **`0` wire bytes**. On each upgrade `ack_pacing_enabled_` starts `false`; sending any `SDLC`
+  `ack_frame` activates end-to-end pacing (`<= 2` unacked frames in flight, independent of
+  the transport queue cap; the client sends `ack_frame(0)` as its initial sentinel), and nonzero
+  `ack_frame(low32_frame_id)` cumulatively clears tracked in-flight frame IDs before subsequent delta encoding.
+* **Wire messages (little-endian):**
+  1. **`SDLL` frame (`Host -> Client`, 72-byte header + payload):**
+     `magic[4]="SDLL"`, `u16 version=1`, `u16 flags` (`0x0001=KEYFRAME`, `0x0002=GPU_ENCODED`),
+     `u64 frame_id`, `u64 capture_ts_us`, `u16 width`, `u16 height` (`1..16384`), `u8 tile_size=32`,
+     `u8 hash_algo` (`0=none, 1=crc32c, 2=blake3`), `u8 copy_rect_count` (`0..4`), `u8 reserved=0`,
+     `u32 dirty_tile_count`, `u32 payload_len` (`<= 128 MiB`), `u8 frame_hash[32]` (canonical
+     top-down RGB24). Payload: `copy_rect_count * 12 B` (`u16 src_x, src_y, dst_x, dst_y, w, h`
+     vertical scroll bands) + `ceil(total_tiles / 8)` LSB-first skip bitmap + `dirty_tile_count`
+     records (`u8 mode`, `u16 len <= 3072`, `payload`):
+     * `1 = solid` (`3 B` RGB), `2 = palette` (`2..16` colors + `1/2/4`-bit indices),
+       `3 = ycocgr_med_rice` (reversible YCoCg-R + MED spatial predictor + zigzag + adaptive
+       Golomb-Rice `k=0..7`, `RICE_ESCAPE_Q=16`), `4 = ycocgr_temporal_rice` (inter-frame YCoCg-R
+       residual + adaptive Rice), `5 = raw_rgb24` (`w * h * 3 B`).
+  2. **`SDCU` hardware cursor (`Host -> Client`, 28-byte header + optional BGRA8):**
+     `magic[4]="SDCU"`, `u16 version=1`, `u16 flags` (`0x0001=VISIBLE`, `0x0002=SHAPE`),
+     `u32 serial`, `i16 x`, `i16 y`, `u16 hot_x`, `u16 hot_y`, `u16 width`, `u16 height` (`<= 256`),
+     `u32 shape_len` (`width * height * 4` straight-alpha BGRA8). When the client sends `SDLC`
+     `set_cursor_mode(1)` in absolute mouse mode, Linux `x11grab` (`XFixesGetCursorImage`) and
+     Wayland `wlgrab` (`ext-image-copy-capture-v1` pointer cursor session) omit cursor blending
+     from captured desktop frames (`0` dirty video tiles on pointer motion) and stream cursor
+     shapes via `SDCU` (host-rate-limited via `cursor_send_budget_t`: `120 pkt/s`, burst `8`, `4 MiB/s`;
+     client-clamped to `kMaxDrawnCursorDim = 128` pt preserving aspect ratio, `16 ms` apply gate, and shown
+     strictly inside `[0, window_w] x [0, window_h]` via `cursor_fits_in_window`).
+  3. **`SDLC` control (`Client -> Host`, 12 bytes):**
+     `magic[4]="SDLC"`, `u16 version=1`, `u16 type` (`1=request_keyframe`, `2=set_hash_algo`,
+     `3=ack_frame` where any `ack_frame` enables pacing (`0` is the initial sentinel) and nonzero cumulatively acks through the low 32 bits
+     of `frame_id`, `4=set_cursor_mode`), `u32 arg`.
+* **Host & client acceleration & bounds:**
+  * Host `hybrid_encoder_backend_t` dispatches keyframes and large damage above an EMA cutoff
+    (`lossless_hybrid_max_cpu_tiles`) to Vulkan / D3D11 / Metal compute shaders and small edits
+    to runtime-dispatched `AVX-512` / `AVX2` / `NEON` SIMD, with incremental full-row GF(2)
+    `CRC32C` (on CPU; GPU backends compute full-frame GPU `CRC32C`) or `16-way` AVX-512 / `8-way` AVX2 / `4-way` NEON `BLAKE3`.
+    On Wayland, `lossless_zero_copy = auto` imports DMA-BUF frames (`DRM_FORMAT_XRGB8888`/`ARGB8888`,
+    `1..4`-plane non-disjoint single-BO explicit DRM modifier validated by `validate_dmabuf_frame_planes`, `kMaxDmabufCacheEntries = 3` LRU) directly on the pinned
+    Vulkan 1.1 GPU (`vulkan_device_select` + `VK_EXT_physical_device_drm`, no silent GPU fallback):
+    `hybrid_encoder_backend_t::encode_frame_dmabuf()` routes all DMA-BUF frames to Vulkan GPU compute,
+    computing GPU per-row 256px-segment CRC32C hashes for CPU scroll-band detection (and falling back to RAM
+    capture on error). Host validates `frame_analysis_t`, isolates control/early bytes (`<= 4096 B`) per
+    `active_stream_id_`, enforces an acquire fence on `lossless_image_pool_t` (`capacity = 6`), cleans up on
+    takeover, and re-checks session ownership after stream attach.
+  * Client decodes on macOS Metal (`3`-slot async decode ring checking negotiated stream dims and slice buffer sizes,
+    off-main-thread `CAMetalLayer` render thread, `3`-lane parallel `Y/Co/Cg` Rice/MED shader, incremental `256`-px
+    segment CRC32C, automatic `request_keyframe` fault recovery), Linux Vulkan (precompiled SPIR-V compute + full-frame
+    CRC32C + native `VkSwapchainKHR`), Windows D3D11 (CS 5.0 compute + full-frame CRC32C + flip swapchain), or
+    multi-threaded scalar CPU decoder. `SdsLosslessClient` enforces negotiated dimensions across all decoders/renderers
+    (`3000 ms` mismatch grace), bounds queued frames (`4` / `64 MiB`), survives `std::bad_alloc` by discarding payloads
+    and queuing `request_keyframe`, and skips unread `SDCU` cursor payloads when `clientCursor == false`.
+
+## 9. Self-process resource metrics & telemetry (`GET /sds/v1/metrics`)
+
+* **Host endpoint:** `GET /sds/v1/metrics` requires a paired client cert with an active stream
+  (`2 req/s` token bucket, `64 KiB` cap, no permission bit). `process_metrics_sampler_t` caches
+  samples for `1000 ms` on `sds-io`, inspecting **only** the Sunshine process (`self`, zero
+  subprocesses) and returning `200 {"cpu_percent":num|null,"gpu_percent":num|null,"ram_bytes":u64|null,"vram_bytes":u64|null}`:
+  * Linux: `/proc/self/stat` + `/proc/self/status` (`VmRSS`) + `/proc/self/fdinfo/*` DRM
+    `drm-engine-*` & `drm-resident-vram` (deduplicated by `drm-driver:drm-client-id`), with
+    per-PID `dlopen("libnvidia-ml.so.1")` fallback.
+  * Windows: `GetProcessTimes`, `GetProcessMemoryInfo` (`WorkingSetSize`), and DXGI
+    `IDXGIAdapter3::QueryVideoMemoryInfo` (`vram_bytes`).
+  * macOS: `proc_pid_rusage(getpid(), RUSAGE_INFO_V4)` (`cpu_percent`, `ri_phys_footprint`).
+* **Client telemetry:** `StreamSessionManager` polls `GET /sds/v1/metrics` and samples each child
+  stream PID every `2000 ms` via `processmetrics` (`proc_pid_rusage` on macOS, `/proc/<pid>` +
+  DRM `fdinfo` on Linux, Win32 APIs on Windows). On macOS, child Metal renderers emit
+  `SDS_CLIENT_GPU {"gpu_percent":...,"vram_bytes":...}` every `1.5 s` over `MOONLIGHT_METRICS_PIPE=1`.
+
+## 10. Client runtime, multi-stream isolation, hotkeys & hardening
+
+* **Multi-window streaming (`StreamSessionManager`, `StreamWindowLaunch`, `WindowActivation`):** When `separateStreamWindow` is active
+  (default `true` on desktop environments outside exclusive fullscreen / Big Picture), launching a
+  host spawns `<Moonlight> stream sdswindow.<hex(UTF-8 uuid)>.<hex(UTF-8 appName)>` (capped at
+  `kMaxConcurrentStreams = 8`, resolved strictly by exact saved UUID, child stderr sanitized and capped
+  at `300 chars`) so multiple hosts stream simultaneously without sharing SDL or `moonlight-common-c`
+  globals. `MOONLIGHT_CONTROL_PIPE=1` (`FOCUS\n`) + `WindowActivation::prepareAndRaiseProcess`/`raiseSdlWindow`
+  bring a running host window (and open file picker) to focus, while sanitized `MOONLIGHT_COMPUTER_NAME` /
+  `computerNameResolved` drive dynamic PC window titles (`<name>` on macOS, `<name> - Moonlight` elsewhere).
+* **Fleet updater & per-PC overrides (`UpdateManager`, `FleetUpdateDialog`, `StreamingPreferences`):** Overrides are keyed by the pinned host cert SHA-256 fingerprint (`-1` = global
+  default), covering encoder, render/capture GPU, resolution match/revert, codec, `VideoMode`
+  (`Standard`, `YUV 4:4:4`, `Adaptive Refinement` + `0..10%` tolerance slider, `HDR`, `HDR 4:4:4`,
+  `Bit-Exact Lossless`), client lossless decoder (Auto/GPU/CPU; host lossless encoder and hash mode are global), audio, `Display Backend (Linux)` (cleared cleanly by `clearHostOverrides()`), and macOS file-clipboard consent. `UpdateManager` + `FleetUpdateDialog` invoke `sds-installer fleet-status` / `fleet-update` (`--ndjson`) using paired `<sdsBuildCommit>`/`<sdsBuildVersion>` telemetry. UI follows live OS Light/Dark color scheme (`Material` + `TintedImageProvider`).
+* **In-stream hotkeys (`Ctrl+Alt+Shift+<Key>`, `Ctrl+Option+Shift+<Key>` on macOS):**
+  `Q` quit stream, `E` quit host app & exit stream/Moonlight process, `Z` ungrab input, `X` fullscreen, `S` stats
+  overlay (UDP video + HTTPS tiles / `SDLL` lossless stats), `M` mouse mode, `C` hide local
+  cursor, `D` minimize, `V` type clipboard text, `L` pointer region lock, `K` system key grab,
+  **`O`** download outbox, **`F`** send files via OS picker, **`U`** mute/unmute microphone.
+  Optional macOS `Cmd <-> Ctrl` key remap applies to remote key events after local hotkey checks.
+* **Protocol & platform hardening:**
+  * `moonlight-common-c`: deleted `SimpleStun.c` & `ConnectionTester.c`; `AI_NUMERICHOST` socket
+    resolution; strict `strncmp(..., "rtspenc://", 10)` (ENet RTSP refused); fail-closed
+    `ENCFLG_ALL` (`SS_ENC_CONTROL_V2 | SS_ENC_VIDEO | SS_ENC_AUDIO`); `LiSetPullVideoDecoderReady`
+    queue gating; `PltEncryptMessageAead` bounds & volatile `secureZeroMemory` key zeroization (`OPENSSL_cleanse` is used in `moonlight-qt`).
+  * Client: `StartupHardening` (macOS bundle scrubs 50 named code-loading env vars — 18 Qt + 10 SDL + 4 OpenSSL + 10 Vulkan + 8 VA-API/VDPAU/GL/EGL/GLX — plus `SDL*`/`VK_*` patterns, locks mapped non-system `libcrypto` via `OPENSSL_INIT_NO_LOAD_CONFIG`, restricts `QCoreApplication::libraryPaths` to `Contents/PlugIns`, forces Metal Qt Quick + disables shader/QML caches; argv-free `QGuiApplication` on all platforms), `QmlNetworkPolicy` (`qrc:`/`file:`/`data:` `GET`/`HEAD` only, `Text.PlainText` everywhere, sanitized host/adapter/app strings), built-in-resource-only shaders/fonts/`gamecontrollerdb.txt` (`Path::readBuiltinDataFile`), physical-LAN allowlisted WoL (`WakePlan` + OS socket binding), numeric `LanPolicy`, macOS Keychain client key (`kSecAttrSynchronizable = false`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), `<boxart>/<sha256(uuid)>/<appId>.png` containment, and Hardened Runtime signing without `allow-dyld-environment-variables` (`disable-library-validation` on ad-hoc builds motivates `StartupHardening`).
+  * Host: `lan_encryption_mode=2`, `wan_encryption_mode=2`, `origin_web_ui_allowed=pc`
+    (`127.0.0.1`/`::1` bind), `address_family=ipv4` (`both` logs `IPV6_FAIRNESS_WARNING`), `mdns_advertise=disabled`, `upnp=disabled`, mandatory pre-created
+    PBKDF2-SHA256 (`600000` rounds, `0600`) Web UI credentials with `sds_session` lockout continuation & atomic login reservation, zero
+    external URLs (`check-no-external-urls.sh`), no package `setcap`, `PREP_COMMAND_TIMEOUT = 60 s` process-tree kill (Windows no-breakaway Job Object), and fail-closed Linux `SUNSHINE_PRIVATE_WAYLAND_INPUT` (`zwlr_virtual_pointer_v1`/`zwp_virtual_keyboard_v1`) +
+    `SUNSHINE_PRIVATE_X11_INPUT` XTEST isolation (unconditionally disabling `libvirtualhid` /
+    `/dev/uinput`).
+
+## 11. Implementation map
 
 Host (`sunshine/`):
 
 | Path | Content |
 | --- | --- |
-| `src/sds/sds.h/.cpp` | module init/shutdown, config, the `sds`/`sds-io` worker threads, stream start/stop hooks, request dispatcher |
-| `src/sds/auth.h/.cpp` | live authorization and rate limiter; HTTP identity comes from the verified TLS connection |
-| `src/sds/permissions.h/.cpp` | permission enum and parsing (also used by nvhttp and confighttp) |
-| `src/sds/worker.h/.cpp`, `src/sds/reply.h` | worker thread with timers; transport-independent replies |
-| `src/sds/text.h/.cpp`, `src/sds/nfc_data.h` | UTF-8 validation and NFC (generated tables) |
-| `src/sds/clipboard_backend_none.cpp` | fallback `make_backend()` (nullptr), linked only when no `src/platform/*/clipboard*.cpp` is in the build |
-| `src/sds/events.h/.cpp` | per-client event queues, long-poll parking, wake on stream end |
-| `src/sds/clipboard.h/.cpp` | platform-independent clipboard core: validation, limits, seq, echo suppression |
-| `src/sds/files.h/.cpp` | upload sessions, outbox listing/ids, range reads, sanitizer |
-| `src/sds/fs.h`, `fs_common.cpp`, `fs_posix.cpp`, `fs_windows.cpp` | directory/file primitives (openat/O_NOFOLLOW; CreateFileW + impersonation + MOTW) |
-| `src/sds/http.h/.cpp` | registers `/sds/...` on the nvhttp HTTPS server only, and a 404 guard on the plain HTTP server |
-| `src/rtsp.h/.cpp`, `src/stream.cpp` | `rtsp_stream::has_running_session(cert)`, session observer notified on RUNNING / STOPPING |
-| `src/platform/linux/clipboard_x11.cpp` | X11 backend |
-| `src/platform/linux/clipboard_portal.cpp` | GNOME portal backend (shares the RemoteDesktop session with `portalgrab.cpp`) |
-| `src/platform/windows/clipboard.cpp` | Win32 backend |
-| `src/sds/mic.h/.cpp` | mic receive (port base+13), ping binding, rate limit, GCM verify, replay window, jitter buffer, decode, live paired-client permission checks |
-| `src/platform/linux/mic_linux.cpp`, `mic_pipewire.cpp`, `mic_sinks.h`; `src/platform/windows/mic_wasapi.cpp`; `src/sds/mic_sink_none.cpp` (macOS) | virtual microphone sinks (PipeWire, PulseAudio fallback, WASAPI cable, none) |
-| `tests/unit/sds/*` | gtest suites for all of the above |
+| `third-party/sds-http-rs/` | Rust Tokio + `rustls` (`aws-lc-rs`) PQ TLS 1.3 HTTP/HTTPS/Upgrade server & C++ header bridge |
+| `src/sds/sds.h/.cpp`, `http.h/.cpp`, `auth.h/.cpp`, `permissions.h/.cpp`, `worker.h/.cpp`, `build_info.h/.cpp` | 25-route dispatcher, transport/worker/staging budgets, revocable `authority_t`, `sds`/`sds-io` workers, sanitized build provenance |
+| `src/httpcommon.h/.cpp`, `src/process.h/.cpp` | Two-stage `connection_admission_t` fair-share eviction, IPv6 grouping, `host_state_mutex()`, `60 s` prep-command tree kill / Windows job containment |
+| `src/sds/events.h/.cpp`, `clipboard.h/.cpp`, `file_clipboard.h/.cpp`, `files.h/.cpp`, `fs*.cpp`, `text.h/.cpp` | Long-poll event hub, UTF-8/NFC/PNG/filename validation, inbox/outbox, `staging_budget_t` & `64 MiB` floor |
+| `src/sds/tile_refiner.h/.cpp`, `tile_qoi.h/.cpp` | `SDTR` v1 `64x64` settle, BT.601 chroma-error check, QOI encoder & invalidation queue |
+| `src/sds/lossless_codec.*`, `lossless_hash.*`, `lossless_stream.*`, `lossless_gpu_{vulkan,d3d11,metal}.*`, `src_assets/linux/assets/shaders/vulkan/sds_lossless_encode.comp` | `SDLL`/`SDCU`/`SDLC` v1 codecs, hybrid GPU+SIMD (`AVX-512`/`AVX2`/`NEON`), Wayland DMA-BUF Vulkan import, `cursor_send_budget_t`, `CRC32C` & `BLAKE3` |
+| `src/sds/metrics.h/.cpp` | Non-blocking `1000 ms`-cached self-process CPU/GPU/RAM/VRAM sampler (`/sds/v1/metrics`) |
+| `src/sds/mic.h/.cpp`, `src/platform/linux/{mic_linux.cpp,mic_pipewire.cpp,mic_pipewire_frames.h,mic_sinks.h}`, `src/platform/windows/mic_wasapi.cpp` | AES-128-GCM UDP mic receiver, exclusive endpoint binding, replay/rate gates, jitter buffer, PipeWire / isolated PulseAudio `PA_STREAM_DONT_MOVE` / WASAPI sinks |
+| `src/video_packed444.h/.cpp`, `src_assets/linux/assets/shaders/opengl/ConvertYCoCgRPack*.frag` | Layout A1 `1.5W x 2H` P010 luma packing & VAAPI HEVC Main10 validation |
+| `src/platform/virtualhid_input.{h,cpp}`, `src/platform/linux/protocols/virtual-keyboard-unstable-v1.xml`, `src/platform/linux/{clipboard_wayland.cpp,clipboard_x11.cpp,clipboard_portal.cpp,xdnd_x11.cpp,wayland_display_mode.cpp,wayland_cursor.*,wayland_virtual_input.h,x11_display_mode.cpp,x11_virtual_input.h,vulkan_device_select.*,wlgrab.cpp,x11grab.cpp}` | Wayland `wlr-data-control`/X11/Portal clipboards, XDND v5, `zwlr_output_manager_v1` & XRandR CVT modes, `ext-image-copy-capture-v1` & X11 `SDCU` cursors, Vulkan DRM pinning, confined `wlr`/XTEST input (`src/platform/linux/protocols/virtual-keyboard-unstable-v1.xml`, `src/platform/virtualhid_input.{h,cpp}`) |
+| `src/nvhttp.cpp`, `src/confighttp.cpp`, `src/webui_auth.cpp`, `src/rtsp.cpp` | mTLS keep-alive revocation, pairing caps, `/serverinfo` & `/launch` SDS overrides, loopback Web UI, `sds_session` cookies, atomic login limiter, `X-CSRF-Token`, RTSP mic |
 
-Clipboard backend interface (host):
-
-```cpp
-namespace sds::clipboard {
-  struct limits_t { std::size_t text_max; std::size_t image_max; };
-  struct item_t {
-    std::optional<std::string> text;           // valid UTF-8, no NUL
-    std::optional<std::vector<std::uint8_t>> png;  // PNG bytes
-  };
-  class backend_t {
-  public:
-    virtual ~backend_t() = default;
-    // Begin watching. on_change is called from any thread, ONLY for changes made by other
-    // applications (never for this backend's own writes: X11 owner == our window, Win32
-    // GetClipboardOwner() == our hwnd, portal session_is_owner == true).
-    virtual int start(std::function<void()> on_change) = 0;
-    virtual void stop() = 0;
-    // Current host clipboard content, converted to text and/or PNG, each within limits
-    // (oversized representations are dropped, not truncated). Blocks at most `timeout`.
-    virtual std::optional<item_t> read(const limits_t &limits, std::chrono::milliseconds timeout) = 0;
-    // Take clipboard ownership and offer `item` to local applications.
-    virtual int write(const item_t &item) = 0;
-    virtual std::string_view name() const = 0;
-  };
-  // Runtime choice: Windows -> win32; Linux -> portal if the portal RemoteDesktop session is
-  // available, else X11 if DISPLAY is set; otherwise nullptr (feature unavailable).
-  std::unique_ptr<backend_t> make_backend();
-}
-```
-
-Client (`moonlight-qt/`):
+Protocol, Client & Installer (`moonlight-common-c/`, `moonlight-qt/`, `installer/`):
 
 | Path | Content |
 | --- | --- |
-| `app/backend/sdsclient.h/.cpp` | worker QThread with its own pinned-mTLS QNetworkAccessManager: capabilities, event long-poll, clipboard GET/PUT, uploads, outbox downloads |
-| `app/streaming/sds/clipboard_mac.mm` | NSPasteboard read/write/changeCount (`clipboard_null.cpp` elsewhere) |
-| `app/streaming/sds/filesanitize.cpp` | sanitizer shared rules (6.4), download folder (part files, no-replace rename), quarantine xattr |
-| `app/streaming/sds/clipboardsync.cpp` | clipboard validation (5.1) and change-count echo guard |
-| `app/streaming/sds/sdscontroller.cpp` | main-thread controller: clipboard poll, start sequence, dropped files, overlay messages |
-| `app/streaming/sds/sdssession.cpp` | SDL glue: 300 ms tick timer, wake events, overlay arbitration, setup from settings and serverinfo |
-| `app/streaming/audio/miccapture_mac.mm` | AVAudioEngine capture (voice processing on) + macOS permission |
-| `app/streaming/audio/micstreamer.h/.cpp`, `micsession.h/.cpp`, `miccapture.h`, `miccapture_none.cpp` | Opus encoder thread, per-stream mic controller (permission flow, mute hotkey, overlay) |
-| `moonlight-common-c/src/SdsMic*.c`, `SdsMic.h` | mic RTSP SETUP, GCM framing, ping thread, `LiSendMicrophoneOpusData()` |
-| `tests/unit/*` | Qt Test suites |
-| `tests/sds/*` | Qt Test suites for clipboard and file transfer, plus `mock_sds_host.py` (mTLS mock of `/sds/v1`); run with `tools/run-client-sds-tests.sh` |
+| `moonlight-common-c/src/{RtspConnection.c,PlatformSockets.c,PlatformCrypto.c,VideoDepacketizer.c,VideoStream.c,SdsMic*}` | `AI_NUMERICHOST`, `rtspenc://` & `ENCFLG_ALL`, AEAD & key scrub, pull-decoder gate, `sdsLosslessVideo`, `SdsMic` |
+| `app/{startuphardening.*,main.cpp,path.*}`, `app/gui/{qmlnetworkpolicy.*,FleetUpdateDialog.qml,*.qml}` | Mac bundle env/OpenSSL/plugin/Metal hardening, argv-free `QGuiApplication`, `QmlNetworkPolicy`, built-in-only QRC data, `Text.PlainText` UI safety, fleet updater dialog |
+| `app/backend/{certpinning.*,lanpolicy.*,wakeplan.*,nvhttp.cpp,sdsclient.*,sdslaunchparams.h,streamsessionmanager.*,streamwindowlaunch.*,windowactivation*,updatemanager.*,processmetrics.*,keychain_mac.*,boxartmanager.cpp}` | PQ TLS 1.3 pinning, LAN/WoL policies, `/sds/v1/*` & tile workers, `/launch` param builders, UUID-encoded multi-stream, `FOCUS` window activation, `UpdateManager`, metrics polling, Keychain & box-art guards |
+| `app/streaming/sds/{sdscontroller.*,sdssession.*,sdsfilepicker.*,clipboardsync.*,clipboard_mac.mm,fileclipboard.*,filesanitize.*}`, `app/streaming/sessionquitfilter.h` | Focus-gated clipboard/lazy-offer sync, single-shot `FilePickerGate`, PNG/echo validation, Finder pasteboard provider, sanitizer (`CONIN$`/`CONOUT$`/`CLOCK$`), quarantined `DownloadDir` & XDND, clean Qt/SDL quit teardown |
+| `app/streaming/video/{packed444.*,adaptiverefinement*,clientgpumetrics.*,ffmpeg-renderers/vt_metal.mm}` & `app/shaders/vt_renderer.metal` | Packed YCoCg-R A1 & `SDTR` `cs_validate_tiles` Metal shaders, Metal GPU% & VRAM pipe |
+| `app/streaming/video/{lossless_client.*,lossless_decoder.*,lossless_cursor.*,lossless_codec.*,lossless_hash.*,lossless_metal.*,lossless_vulkan.*,lossless_d3d11.*}` & `app/shaders/sds_lossless*` | `SDLL`/`SDCU`/`SDLC` upgrade client, `128 pt` window-only `16 ms` cursor controller, scalar CPU decoder, Metal 3-slot async ring (`sds_lossless.metal`), Linux `VkSwapchainKHR`, D3D11 CS 5.0 |
+| `app/streaming/audio/{miccapture_mac.mm,miccapture_format_mac.h,micstreamer.*,micsession.*}` | `AVAudioEngine` App Nap assertion, VPIO->raw fallback, route-change restart, channel-0 map, Opus VOIP encoder |
+| `installer/src/{archive.rs,cli.rs,config_gen.rs,deps.rs,elevation.rs,fleet.rs,host_deps.rs,installer_ops.rs,native_gui.rs,platform.rs,probe.rs,signing.rs,tui.rs,ui_state.rs,uninstall.rs,validation.rs}` | `sds-installer` CLI/GUI/TUI (`iced 0.13` CPU + EN/RU + Dark/Light), dependency check/install, PQ probe & pairing, Linux/Windows profiles & stale drop-in cleanup, Ed25519 manifest signing & one-click `fleet-update`, and allowlist-enforced uninstaller (`uninstall`) |
 
-## 9. Security checks (each must have a test)
+## 12. Security checks & automated test coverage
 
-| # | Check | Where |
+| # | Invariant | Automated Test Coverage |
 | --- | --- | --- |
-| S1 | `/sds/v1/*` not routed on the plain HTTP server | host, nvhttp |
-| S2 | No/unknown/unpaired client cert -> rejected | host |
-| S3 | No active stream for that cert -> 409 | host |
-| S4 | Missing permission -> 403, per endpoint | host |
-| S5 | Global feature off -> 404 | host |
-| S6 | Body > limit -> 413; nothing buffered beyond `max(chunk_max, clipboard_image_max, clipboard_text_max) + 64 KiB` (connection closed) | host |
-| S7 | Name sanitization incl. `..`, `/`, `\`, NUL, reserved names, NFD, overlong | both |
-| S8 | Symlink/reparse inbox or outbox, symlinked `.part` target, symlink in outbox -> refused | host |
-| S9 | Never overwrite: collision -> `name (n)`; `O_EXCL` | both |
-| S10 | Upload session of client A not usable by client B | host |
-| S11 | Disk space floor (uploads, drops, client offers; on create and on every chunk), staging reservations and per-file max | host |
-| S12 | Concurrency and rate limits (drops and uploads share one cap) | host |
-| S13 | Clipboard: invalid UTF-8 / NUL / bad PNG header / oversized -> rejected | both |
-| S14 | Received files not executable; Windows MOTW; macOS quarantine xattr | both |
-| S15 | Mic: unauthenticated or replayed packets dropped; mic only with permission | host |
-| S16 | All new state cleared when the stream ends | host |
-| S17 | Lazy host image above min(`clipboard_image_max`, 64 MiB) refused; images never staged; PNG check before the pasteboard; lazy files need the 1 GiB floor and `X-SDS-File-Sha256` | client |
-| S18 | Lossless frames of another size than the negotiated one rejected before buffering; queue bounded; allocation failure drops the frame | client |
-| S19 | Host strings (labels, tool tips, dialogs, combo items) rendered as plain text; host, adapter and app names sanitized; the QML engine never loads remote URLs | client |
-| S20 | Shaders, overlay font and gamepad DB loaded only from the built-in resources; QML bytecode and Qt Quick pipeline caches never loaded from disk | client |
-| S21 | Bundled SDL3 built without its dynamic API (no pre-`main()` `SDL3_DYNAMIC_API` lookup); bundle-only environment scrub; no OpenSSL config ever read; Qt Quick Metal only; plugins only from the bundle (`qt.conf`, library paths); smoke test with canary plants | client |
-| S22 | SDCU cursor packets accepted only after the client requested cursor mode (otherwise skipped unread); version and flags checked, 1..256 pixels per side, image exactly width x height x 4 bytes, hotspot inside; re-checked at render time, drawn at most 128 points per side and only while inside the stream window; OS cursors created at most once per 16 ms | client |
-| S23 | Wake-on-LAN only on physical LAN interfaces (macOS `en<n>`; Linux `eth*`/`en*`/`wl*`; Windows hardware NICs with a connector; Ethernet or Wi-Fi, no tunnel, VPN, AWDL, bridge or point-to-point; a denylist as a second check), every socket bound to that interface (a failed bind skips the target): the host's known private address and its subnet's directed broadcast (computed as ip\|~mask), `ff02::1` only on the interface where the host was seen; a target inside a more specific non-LAN subnet is dropped; never 255.255.255.255 or other subnets the client is on | client |
+| S1 | `/sds/v1/*` returns `404` on plain HTTP (`47989`); `<sds*>` stripped on HTTP `/serverinfo` | `sunshine/tests/unit/sds/test_sds_http.cpp`, `test_nvhttp_https.cpp` |
+| S2 | PQ TLS 1.3 `X25519MLKEM768` enforced; TLS 1.2, classical ECDHE, unpaired certs & redirects rejected; zero HTTP fallback once paired | `sds-http-rs` (`src/http.rs`, `src/server.rs`, `tests/integration_tests.rs`), `tst_certpinning`, `tst_nvhttp`, `tst_sdsclient`, `installer` `probe` tests |
+| S3 | Live keep-alive revocation (`401` + close) & revocable worker `authority_t` on stream end / permission change | `test_nvhttp_verified_clients.cpp`, `test_sds_http.cpp`, `test_sds_module.cpp` |
+| S4 | Active stream (`409`), global switch (`404`), and per-endpoint permission (`403`) enforced | `test_sds_auth.cpp`, `test_sds_nvhttp_permissions.cpp`, `test_sds_lossless_nvhttp.cpp` |
+| S5 | Two-stage fair-share connection admission, IPv6 grouping, `2 s`/`5 s`/`10 s` transport deadlines, body/output/worker memory caps, `60 s` prep-command tree kill & Windows job containment | `sds-http-rs` (`http.rs`, `integration_tests.rs`), `test_sds_http.cpp`, `test_sds_worker.cpp`, `test_httpcommon.cpp`, `test_http_pairing.cpp`, `test_process.cpp`, `test_network.cpp` |
+| S6 | Strict Web UI loopback bind (`127.0.0.1:47990`), `X-CSRF-Token` required on POST/DELETE, atomic login reservation, `sds_session` lockout continuation, security headers on `500`, secret redaction | `test_confighttp.cpp`, `test_webui_auth.cpp`, `test_logging.cpp`, Vitest `tests/web/*.test.js` |
+| S7 | UTF-8/NFC/bidi/reserved-name (`CONIN$`/`CONOUT$`/`CLOCK$`) file & clipboard validation | `test_sds_sanitize.cpp`, `test_sds_text.cpp`, `tst_sanitizer` |
+| S8 | Symlink/reparse refusal, `openat`/`O_NOFOLLOW`, `0700`/`0600` confinement, POSIX ACL & Windows SDDL checks | `test_sds_fs.cpp`, `platform/windows/test_sds_fs.cpp`, `test_sds_files.cpp`, `tst_downloaddir`, `tst_fileclipboard` |
+| S9 | No-overwrite `O_EXCL` (`name (n)`), cross-client upload/drop & unified `404` lazy-offer isolation, duplicate `complete` `409`, `staging_budget_t` (`64 MiB` floor), shared `1 GiB` client floor, single-shot picker, X11 clipboard-manager blocking & source-mutation `409` | `test_sds_files.cpp`, `test_sds_module.cpp`, `test_clipboard_x11.cpp`, `tst_downloaddir`, `tst_sdsclient`, `tst_controller`, `tst_filepicker` |
+| S10–S13 | Upload/drop shared concurrency & rate limits (`S12`), clipboard UTF-8/PNG IHDR checks (`S13`), global switch `404` / auth caps (`S10`–`S11`) | `test_sds_clipboard.cpp`, `test_sds_auth.cpp`, `tst_clipboard`, `tst_sdsclient` |
+| S14 | Received files non-executable; mandatory Windows `Zone.Identifier` (`ZoneId=3`) + macOS `com.apple.quarantine` xattr (and host-string `Text.PlainText` / `QmlNetworkPolicy` confinement) | `test_sds_fs.cpp`, `platform/windows/test_sds_fs.cpp`, `tst_downloaddir`, `tst_sdsclient` |
+| S15–S16 | `SdsMic` AES-128-GCM tag/AAD, `128`-pkt replay window, exclusive ping binding, `PA_STREAM_DONT_MOVE`, `200 pkt/s` cap, full stream-end teardown, simultaneous macOS mic | `sds_hardening_test.c`, `sds_mic_test.c`, `sds_mic_stream_test.c`, `test_sds_mic.cpp`, `test_sds_rtsp.cpp`, `test_sds_module.cpp`, `moonlight-mic-tests` |
+| S17 | Lazy host image offers capped at `min(clipboard_image_max, 64 MiB)`, never staged, PNG-checked before pasteboard; lazy files enforce `1 GiB` floor & mandatory `X-SDS-File-Sha256` | `tst_sdsclient` (`lazyHostImageCappedAndAlwaysValidated`, `lazyFetchNeedsFileHashAndFreeSpace`), `tst_controller`, `tst_fileclipboard` |
+| S18 | `SDLL` frames mismatched to negotiated dimensions rejected before buffering; queue bounded (`4` / `64 MiB`); OOM drops frame & requests keyframe; Metal/Vulkan/D3D11 bounds & `3000 ms` grace + bounded keyframe desktop resize | `test_lossless_codec.cpp`, `test_metal_lossless.mm`, `test_vulkan_lossless.cpp`, `test_d3d11_lossless.cpp`, `test_lossless_dmabuf_hybrid.cpp`, `test_lossless_scroll_hashes.cpp`, `test_lossless_vulkan_select.cpp`, `test_video.cpp` |
+| S19–S20 | Host strings sanitized & rendered as `Text.PlainText`, `QmlNetworkPolicy` blocks remote URLs, zero external URLs (`S19`); shaders, `ModeSeven.ttf` & `gamecontrollerdb.txt` loaded only from `qrc:`/`:/data/`, QML & RHI pipeline caches disabled (`S20`) | `tst_qmlsafety`, `tst_startuphardening`, `tst_sourcepolicy`, `check-no-external-urls.sh` |
+| S21 | Hardened source-built `SDL3-3.4.22` & `sdl2-compat-2.32.74` with dynamic API compiled out (`@loader_path/libSDL3.dylib`-only lookup), 50-var bundle env scrub, `OPENSSL_INIT_NO_LOAD_CONFIG`, Metal-only Qt Quick, `qt.conf` plugin confinement, and direct + LaunchServices canary smoke | `tools/test_bundle_sdl_runtime.py`, `tst_startuphardening`, `tst_sourcepolicy`, `moonlight-qt/tests/smoke/macos-bundle-smoke.sh` |
+| S22 | `SDCU` hardware cursor accepted only when `clientCursor` enabled, `1..256` px BGRA8 + inside hotspot, drawn `<= 128` pt only while strictly inside stream window, `<= 16 ms` cursor update cadence | `test_wayland_cursor.cpp`, `tst_losslesscursor` / `test_metal_lossless.mm` |
+| S23–S24 | Physical-LAN-bound Wake-on-LAN (`WakePlan`, no `255.255.255.255` or non-LAN/VPN interfaces) + `AI_NUMERICHOST` + Keychain non-sync item (`S23`); dual Wayland/X11 switching, confined `zwlr_virtual_pointer_v1`/`zwp_virtual_keyboard_v1`, Wayland `zwlr_data_control_v1` `120 s` lazy clipboard & `/drops` inbox fallback, Packed `YCoCg-R` A1, `SDTR` `cs_validate_tiles`, self-process `/sds/v1/metrics` & `sds::build_info`, `SudoSecret` zeroization, Ed25519 fleet signing, & allowlist uninstaller (`S24`) | `sds_hardening_test.c`, `tst_lanpolicy`, `tst_streamsessionmanager`, `test_session_overrides_and_modes.cpp`, `test_sds_config.cpp`, `test_packed444.*`, `test_tile_refiner.cpp`, `test_metal_refinement.mm`, `test_sds_metrics.cpp`, `test_sds_build_info.cpp`, `tst_nvhttp`, `tst_preferences`, `tst_updatemanager`, `installer` Rust + bootstrap + `audit-pii` suites |
 
-Host tests live in `sunshine/tests/unit/sds` (`test_sds_*.cpp`: auth S2-S6/S12, http S1/S2/S6/S10
-over a real mTLS server, sanitize S7, files S8/S9/S10/S11/S14, clipboard S13, module S16,
-events, fs, rtsp, nvhttp permissions, config). Client-side tests live in `moonlight-qt/tests/sds`: S7 `tst_sanitizer`, S9 and S14
-`tst_downloaddir` and `tst_sdsclient`, S13 `tst_clipboard` and `tst_sdsclient`, plus server
-certificate pinning (`tst_sdsclient::pinningRejectsWrongServerCert`). S17 is covered by
-`tst_sdsclient` (`lazyHostImageCappedAndAlwaysValidated`, `lazyFetchNeedsFileHashAndFreeSpace`),
-`tst_controller` and `tst_fileclipboard`; S18-S22 live in `moonlight-qt/tests/unit`
-(`test_lossless_codec`, `test_metal_lossless`, `tst_qmlsafety`, `tst_startuphardening`,
-`tst_sourcepolicy`), S23 in `tst_lanpolicy` (`wake*`) and `tst_sourcepolicy`; S21 is also covered end to end by `tests/smoke/macos-bundle-smoke.sh`.
-The "send files" picker gate (files reach the host only from an open picker, once per opening,
-local paths only) is tested in `moonlight-qt/tests/sds/tst_filepicker`.
+## 13. Revision log
 
-## 10. Hardening (non-feature) changes, for reference
-
-Host: mDNS advertising off by default (`mdns_advertise`), UPnP off, `lan_encryption_mode=2`,
-`wan_encryption_mode=2`, `origin_web_ui_allowed=pc`, no unauthenticated first-run password
-setup (credentials must exist before the service starts: `sunshine --creds` or a
-pre-provisioned state file), web UI login rate limiting and lockout (each password check is
-reserved under the limiter lock, one at a time per source, and counts as a failure until it
-finishes; a loopback login does not clear the failures recorded for loopback, which every
-local user shares; a successful login sets an `sds_session` cookie (`HttpOnly`, `Secure`,
-`SameSite=Strict`, 256-bit random token, 1 h idle lifetime, bound to the Authorization header
-and the stored credentials, revoked by logout; re-sent with every authenticated response, so
-the browser's `Max-Age` is renewed together with the server-side lifetime). While a source is locked out only that token
-is accepted, so another local user's guesses cannot lock out a logged-in admin; every other
-attempt, a previously verified header included, is refused without evaluating a password and
-counted against the source), no external fetches from
-the web UI or the C++ code (igdb covers, GitHub release checks), no `setcap` in packages.
-
-Client: no update checks, no compatibility list or gamepad DB downloads, no STUN, no
-connection test servers, no Discord RPC. Wake-on-LAN packets stay on the host's physical LAN (S23). Optional mDNS discovery sends local multicast
-queries and listens for replies; it does not advertise the client as a Sunshine host.
-
-## 11. Revision log
-
-2026-11-21, client clipboard and file transfer (clarifications where v1 was ambiguous; the
-safest reading was chosen):
-
-* 3.1: client-side strict pinning described.
-* 4.2: `events` needs steps 1-4 only; client accepts only `version` 1 and clamps limits.
-* 4.4: `insufficient_space` -> `507`; the two `409`s are told apart by `error`; HTTP/1.1,
-  `Content-Length` on every body, no redirects.
-* 4.5 (new): event stream envelope, ids, `timeout` 0..30, `stream_ended`, optional
-  `capabilities` event, client backoff rules.
-* 5.3: client validation and supersede rules; `type` values.
-* 5.4: start sequence made explicit; the host enqueues an initial `clipboard` event per
-  stream session; host wins means the client does not push when the host announced content.
-* 6.2: client uploads (first-pass hash, sequential uploads, resume rules, acknowledged-bytes
-  hash, zero-byte files).
-* 6.3: client checks on download responses.
-* 6.4: client order of rules, bidi controls and DEL, overlong names shortened.
-* 6.5: hotkey is `Ctrl+Alt+Shift+O` (`D` is already minimize); download folder details.
-* 8a, 9: client file map and test locations.
-* After review: idle-poll backoff (4.5), `X-SDS-Host-Seq` required (5.3), `complete` retry and
-  acknowledged-hash scope (6.2), in-memory ranges and outbox caps (6.3), rename fallback (6.5).
-
-2026-11-21, host core (sunshine `feature/sds-host-core`):
-
-* 3.0: two worker threads (`sds`, `sds-io`); interim per-connection identity registry.
-* 3.1: `sdsFeatures` only lists available features; HTTPS only.
-* 4.1: `401 unauthorized`; dispatcher `404`/`405`/`400` before the pipeline; plain HTTP guard.
-* 4.2: `features` in capabilities; permissions filtered by availability; admin API and state
-  file details; permission changes take effect immediately.
-* 4.3: request buffer is `max(chunk, image, text) + 64 KiB` (16 MiB PNG PUTs); oversized
-  requests are dropped by closing the connection; config value syntax and ranges.
-* 4.4: codes `unauthorized`, `mismatch`; `410` uses `conflict`; `503` on shutdown.
-* 4.5: host details (clamping, `after > last_id`, coalescing, ids restart per stream).
-* 5.3, 5.4: optional `seq`, `404`/`410` details, PUT error statuses, watching rules.
-* 6.1-6.4: folder checks, upload/download error statuses, ownership `404`, stale part cleanup,
-  outbox baseline, sanitizer specifics.
-* 9: S6 wording; host test locations.
-
-2026-11-24, encoder/adapter override, host resolution switching, lazy clipboard & XDND drops:
-
-* 3.1: added `host_encoder`, `host_resolution`, `file_clipboard`, `lazy_clipboard`, `xdnd_drop`
-  discovery tokens; `/serverinfo` `<sdsEncoders>`, `<sdsAdapters>`, `<sdsSoftwareCodecModeSupport>`;
-  paired `/launch`/`/resume` parameters (`sdsEncoder`, `sdsAdapter`, `sdsHevc`, `sdsMatchRes`,
-  `sdsRevertRes`) scoped to active stream lifetime.
-* 4.3, 4.5, 6.6: `file_clipboard` generalized config toggle, lazy clipboard offers & 4 MiB
-  chunked streaming (`clipboard_offer`, `clipboard_pull`), clipboard-manager `SelectionRequest`
-  blocking, and unified `/sds/v1/drops` XDND v5 delivery with `~/Downloads/Moonlight` fallback.
-
-2026-12-02, client security review fixes (moonlight-qt `fix/sds-client-review-findings`):
-
-* 6.6: lazy host image offers capped at min(`clipboard_image_max`, 64 MiB), never staged,
-  always PNG-checked; lazy files need the 1 GiB free-space floor and a mandatory
-  `X-SDS-File-Sha256` on the last chunk.
-* 8: lossless frames must match the negotiated stream size (bounded queue, no crash on
-  allocation failure); host strings shown as plain text, host names sanitized, QML engine
-  refuses remote URLs; shaders only from built-in resources; Keychain attribute wording
-  corrected and the unrotated-key migration limitation documented.
-* 9: client checks S17-S20 and their test locations.
-* After re-review: combo box items are plain text and adapter/app names are sanitized (8);
-  in-flight transfers share the free-space floor (6.6); the overlay font and gamepad DB load
-  only from built-in resources (8); the QML disk cache is disabled (8, S20).
-* After re-review 3: Qt Quick pipeline cache off; process-start environment scrub, OpenSSL
-  config lock-down, bundle-only plugin paths and `qt.conf` (8, S21); missing QML `qmldir`
-  files deployed and a bundle startup smoke test added (8, S21).
-* After re-review 4: second layer limited to the macOS bundle, Qt Quick pinned to Metal,
-  shader disk cache off, canary plants in the smoke test (8, S21).
-* After re-review 5: no launcher (`CFBundleExecutable` is the app again); the bundled SDL3 and
-  sdl2-compat are built from pinned release sources with their dynamic APIs compiled out, and
-  sdl2-compat opens only the SDL3 next to it; the smoke test also starts the bundle through
-  LaunchServices and checks the mapped SDL images (8, S21).
-
-2026-12-02, host security review fixes (sunshine `fix/sds-host-review-findings`):
-
-* 3.0: the Rust HTTP server runs handlers in parallel; GameStream handlers and the Web UI's
-  state-changing handlers are serialized by one host-state mutex (`/sds` and `/pair` bypass
-  it). Connections first take a per-source-capped pre-authentication slot (32 total, 8 per
-  address, 2 s handshake/first-byte deadline) and are charged to the 64-connection budget only
-  after client verification or Web UI login.
-* 4.2, 6.6: drops and client offers reserve their declared size against global and per-client
-  staging budgets and re-check the free-space floor on every chunk; drops and uploads share
-  `file_uploads_max_concurrent`; only an offer's publisher can cancel it.
-* 7: a mic endpoint binds to one session only; the PulseAudio fallback reference-counts its
-  modules and uses `PA_STREAM_DONT_MOVE`.
-* 10: login attempts are reserved atomically; loopback logins keep the shared failure history.
-
-2026-12-02, host re-review fixes (same branch):
-
-* 3.0: pre-auth pool of 64, sources grouped by IPv6 /64 and loopback; newcomers evict the
-  oldest socket of their own over-share source or of the heaviest source instead of being
-  refused; unauthenticated connections live at most 10 s (47989: at most 4 requests each);
-  prep and undo commands are terminated after 60 s.
-* 10: verified (cached) Web UI logins are accepted before the lockout check.
-
-2026-12-02, host re-review 2 fixes (same branch):
-
-* 3.0: busy sockets (TLS handshake, request in flight, parked response) are never evicted; a
-  source may exceed its share only up to twice; on-link IPv6 peers are grouped by address and
-  scope; parked pairing responses may wait 5 min and are released when their peer closes;
-  prep and undo commands are killed with their process tree, with a bounded wait.
-* 3.0: pending pairing sessions are capped per source (4) and replaced instead of refused;
-  sessions whose connection closed are dropped.
-* 10: during a lockout only the session cookie of an earlier login passes; cached headers do
-  not, and refused attempts are counted.
-
-2026-12-02, host re-review 3 fixes (same branch):
-
-* 3.0: a newcomer is never refused again; TLS handshakes are no longer busy; busy sockets are
-  protected only within their source's share and below twice the pool size; pairing sessions
-  group on-link IPv6 hosts by address using the local address; on Windows a prep command's
-  descendants cannot break away from its job (documented limitation: `CREATE_BREAKAWAY_FROM_JOB`
-  then fails).
-* 10: the session cookie is re-sent whenever it is accepted.
-
-2026-12-02, host re-review 4 fixes (same branch):
-
-* 3.0: protection covers only a running handler or a parked response (busy is cleared once the
-  response is ready, so slow-read writes are evictable); a full pool evicts by the dynamic fair
-  share max(1, pool / active groups); on-link IPv6 addresses form groups capped at half the pool
-  and half the pairing store, with per-address fairness inside.
-
-2026-12-02, host re-review 5 fixes (same branch):
-
-* 3.0: a newcomer's group at the fair share only gives up an unprotected socket of its own
-  (otherwise the group most above the share pays); off-link IPv6 /56s are capped groups of /64
-  sources (half the pool, half the pairing store).
-
-2026-12-02, host re-review 6 notes (same branch):
-
-* 3.0: the many-IPv6-addresses limit of address-based fairness is an accepted limitation;
-  `address_family` defaults to `ipv4`, and `both` logs a startup warning.
-
-2026-12-03, client merge with main (async Metal ring, zero-copy receive, client cursor, file picker):
-
-* 8: full lossless client memory bound (queue, pending or in-progress packet, decoder-held
-  packet, 3-slot Metal ring, socket buffer, frame buffers); host cursor (SDCU) rules.
-* 9: S22 (SDCU cursor); test locations (`test_metal_lossless`, `tst_filepicker`).
-
-2026-12-03, client Wake-on-LAN (combined branch, rounds 3-5):
-
-* 9: S23 (Wake-on-LAN targets: physical LAN interfaces only, sockets bound to the interface, no limited broadcast).
-* 10: Wake-on-LAN noted under client hardening.
+* **`2026-11-21`:** Initial host/client v1 contract for `/sds/v1/{capabilities,events,clipboard,files/*}`, encrypted UDP `SdsMic`, sanitizer, `0700`/`0600` confinement, and hardening defaults.
+* **`2026-11-24`:** Added `/serverinfo` encoder/adapter discovery, `/launch` session overrides (`sdsEncoder`, `sdsAdapter`, `sdsHevc`, `sdsMatchRes`, `sdsRevertRes`), opt-in `file_clipboard` / `lazy_clipboard` (`/sds/v1/clipboard-offer*`), X11 clipboard-manager blocking, and `/sds/v1/drops*` XDND v5 delivery.
+* **`2026-12-03`:** Comprehensive sync with production codebase: documented `sds-http-rs` Rust Tokio/`rustls` PQ TLS 1.3 (`X25519MLKEM768`) server (replacing `Simple-Web-Server`), live keep-alive revocation, 4-layer memory budgets, strict Web UI `X-CSRF-Token`, all 25 `/sds/v1/*` routes, Hardware Packed YCoCg-R 4:4:4 (`ycocgr_p010_a1`), Adaptive Dirty-Tile Lossless QOI Refinement (`SDTR` v1 + Metal `cs_validate_tiles`), Bit-Exact Lossless Video (`SDLL`/`SDCU`/`SDLC` v1 + hybrid GPU/SIMD + X11 hardware cursor), self-process `/sds/v1/metrics` & client GPU telemetry, multi-window child-process isolation (`StreamSessionManager`), OS file picker (`Ctrl+Alt+Shift+F`), and full cross-repo test matrix.
+* **`2026-12-04` (Display Backend Switching):** Added dual headless Wayland (`labwc` + `wlr` DMA-BUF, default) + X11 (`:97` `dummy`, fallback) virtual Linux host support: `host_display_backend`, `<sdsDisplayBackends>`, `<sdsDefaultDisplayBackend>`, `/launch`/`/resume` `sdsDisplayBackend`, `zwlr_output_manager_v1` resize/revert, `zwlr_data_control_v1` Wayland clipboard/`file_clipboard`, private `zwlr_virtual_pointer_v1`/`zwp_virtual_keyboard_v1` input (no `/dev/uinput`), Moonlight per-host `Display Backend (Linux)` selector (shown only for Linux dual-backend hosts), and `sds-installer` `linux-virtual-wayland` + dual-display option.
+* **`2026-12-08` (Hardening, Wayland Zero-Copy, Focus & Fleet Update Sync):** Synced Sunshine PR #6/#8/#10/#11 + Wave 1/4 fixes (two-stage fair-share admission, IPv6 grouping, Web UI `sds_session` & atomic login limiter, `host_state_mutex`, `60 s` prep-command tree kill, `staging_budget_t`/`64 MiB` floor, unified `404` lazy-offer isolation, production `mic::sink_available()` probe, runtime `SUNSHINE_ASSETS_DIR` override & FreeBSD `KERN_PROC_PATHNAME` build-info lookup, Wayland DMA-BUF zero-copy `SDLL` & `ext-image-copy-capture-v1` `SDCU`, `VK_EXT_physical_device_drm` GPU pinning, paired `<sdsBuildCommit>`/`<sdsBuildVersion>` telemetry, 6 updated upstream CI workflows), Moonlight PR #5/#8/#10/#11 + Wave 1/4 fixes (`StartupHardening` 50-var env scrub, `QmlNetworkPolicy`, `WakePlan`, `StreamWindowLaunch` UUID argv, focus-gated clipboard, single-shot `FilePickerGate`, mandatory `X-SDS-File-Sha256` & shared `1 GiB` floor, client SDLL/cursor bounds, `MOONLIGHT_CONTROL_PIPE=1` `FOCUS` & titles, `StreamSessionManager` host-metrics stall watchdog & kill escalation, `SessionQuitFilter`, `AVAudioEngine` App Nap/VPIO-fallback/route-change resilience, `FleetUpdateDialog`/`UpdateManager` elide & `--dest-app`, v6.3.0 UI `buildCommit` display, hardened source-built `SDL3`/`sdl2-compat` passing `macos-bundle-smoke.sh`), and `sds-installer` signed fleet-update orchestrator + stale drop-in cleanup + `profiles/windows-host/` multi-controller firewall & SDDL hardening.
+* **`2026-12-09` (Dynamic Resolution Adaptation, UI Mutual Exclusivity & Patch Version Bump):** Added `<sdsStreamWidth>`/`<sdsStreamHeight>` negotiated stream dimensions on `/launch` & `/resume`, multi-head/multi-GPU `output_name` & `sdsCaptureAdapter` target output selection in Wayland/X11 mode switchers, Windows `sdsMatchRes`/`sdsRevertRes` session override integration, `SDTR` Wayland VRAM sidecar BGRA8 readback & aspect-preserving bilinear rescaling on mismatched capture/stream sizes, client bounded dynamic `SDLL` keyframe desktop resize (`64..7680x4320`) across all 4 renderers + `Session`/`SdlInputHandler`, even-dimension normalization, strict UI mutual exclusivity with explicit override notices & per-PC override badges (`SettingsView.qml` & `PcView.qml`), and patch version bumps (`Moonlight v6.3.1`, `sds-installer v0.1.1`, `sds-http-rs v0.1.1`).

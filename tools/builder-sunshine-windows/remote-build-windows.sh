@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
 # Cross-build a Sunshine checkout for Windows x64 on a remote Linux build host
 # (set SDS_BUILD_HOST=user@linux-builder) inside the sds-sunshine-windows-cross image.
+# Each worktree gets its own hard-linked source copy and build dir on the host,
+# serialized with the shared flock and CPU/memory capped.
 #
-# Usage: SDS_BUILD_HOST=user@linux-builder tools/builder-sunshine-windows/remote-build-windows.sh <sunshine-dir> [options]
+# Usage: SDS_BUILD_HOST=user@linux-builder tools/builder-sunshine-windows/remote-build-windows.sh <sunshine-worktree> [options]
 #   --package          cpack ZIP + NSIS installer and check DLL imports (default: build only)
 #   --tests            also build tests/test_sunshine.exe (runs only on Windows)
 #   --reconfigure      rerun the CMake configure step
-#   --fetch            copy the packages back to <repo>/out/windows/
+#   --fetch            copy the packages back to <repo>/out/windows/ (mind free disk space)
 #   --image=TAG        image tag (default: newest sds-sunshine-windows-cross tag on the host)
 #   --cpus=N           CPU cap (default 2)
+# Artifacts stay on the host in ~/build/sds/out/windows/<worktree-name>/.
 set -euo pipefail
 if (( $# < 1 )); then
-  echo "Usage: SDS_BUILD_HOST=user@linux-builder $0 <sunshine-dir> [--package] [--tests] [--reconfigure] [--fetch] [--image=TAG] [--cpus=N]" >&2
+  echo "Usage: SDS_BUILD_HOST=user@linux-builder $0 <sunshine-worktree> [options]" >&2
   exit 2
 fi
 WT=$(cd "$1" && pwd); shift
 BUILDER_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$BUILDER_DIR/../.." && pwd)
 HOST=${SDS_BUILD_HOST:-}
 if [[ -z "$HOST" ]]; then
   echo "error: SDS_BUILD_HOST is required (e.g. SDS_BUILD_HOST=user@linux-builder)" >&2
@@ -32,21 +36,27 @@ for a in "$@"; do
     *) echo "unknown arg $a" >&2; exit 2 ;;
   esac
 done
-NAME=$(basename "$WT")
+NAME=$(basename -- "$WT")
 REMOTE_BASE='build/sds/src'
 REMOTE="$REMOTE_BASE/$NAME"
 OUT_REMOTE="build/sds/out/windows/$NAME"
 BRANCH=$(git -C "$WT" rev-parse --abbrev-ref HEAD)
 COMMIT=$(git -C "$WT" rev-parse HEAD)
-VERSION=${BUILD_VERSION:-$(git -C "$WT" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')}
+COMMIT=$(printf '%s' "$COMMIT" | tr '[:upper:]' '[:lower:]')
+VERSION=${BUILD_VERSION:-$(git -C "$WT" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)}
+SDS_COMMIT=${SDS_BUILD_COMMIT:-$COMMIT}
+SDS_COMMIT=$(printf '%s' "$SDS_COMMIT" | tr '[:upper:]' '[:lower:]')
+SDS_VER=${SDS_BUILD_VERSION:-$(git -C "$WT" show -s --format=%cd --date=format:%Y.%m%d.%H%M%S HEAD 2>/dev/null || printf '%s' "$VERSION")}
 
-[[ $HOST =~ ^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?$ ]] || { echo "invalid host: $HOST" >&2; exit 2; }
-[[ $NAME =~ ^[A-Za-z0-9._-]+$ && $NAME != "." && $NAME != ".." ]] || { echo "invalid worktree name: $NAME" >&2; exit 2; }
+[[ $HOST =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?$ ]] || { echo "invalid host: $HOST" >&2; exit 2; }
+[[ $NAME =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $NAME != "." && $NAME != ".." ]] || { echo "invalid worktree name: $NAME" >&2; exit 2; }
 [[ $CPUS =~ ^[1-9][0-9]*$ ]] || { echo "invalid cpu count: $CPUS" >&2; exit 2; }
 [[ $MEM =~ ^[1-9][0-9]*[kmgKMG]?$ ]] || { echo "invalid memory limit: $MEM" >&2; exit 2; }
-[[ $BRANCH =~ ^[A-Za-z0-9._/-]+$ && $BRANCH != *..* ]] || { echo "invalid branch: $BRANCH" >&2; exit 2; }
+[[ $BRANCH =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && $BRANCH != *..* ]] || { echo "invalid branch: $BRANCH" >&2; exit 2; }
 [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo "invalid commit: $COMMIT" >&2; exit 2; }
-[[ -z $VERSION || $VERSION =~ ^[A-Za-z0-9.+_-]+$ ]] || { echo "invalid build version: $VERSION" >&2; exit 2; }
+[[ -z $VERSION || $VERSION =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]*$ ]] || { echo "invalid build version: $VERSION" >&2; exit 2; }
+[[ -z $SDS_COMMIT || $SDS_COMMIT =~ ^[0-9a-f]{7,64}$ ]] || { echo "invalid sds build commit: $SDS_COMMIT" >&2; exit 2; }
+[[ -z $SDS_VER || $SDS_VER =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$ ]] || { echo "invalid sds build version: $SDS_VER" >&2; exit 2; }
 [[ $AUTO_DEPS == 0 || $AUTO_DEPS == 1 ]] || { echo "invalid SDS_AUTO_INSTALL_DEPS: $AUTO_DEPS" >&2; exit 2; }
 
 SSH_OPTS=(
@@ -70,7 +80,7 @@ if [ -z "$TAG" ]; then
     [ -n "$TAG" ] || { echo "no sds-sunshine-windows-cross image on $HOST; run build-image.sh there first" >&2; exit 1; }
   fi
 fi
-[[ $TAG =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid image tag: $TAG" >&2; exit 2; }
+[[ $TAG =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "invalid image tag: $TAG" >&2; exit 2; }
 
 SDS_HELPER_FILES=(
   toolchain-mingw-ucrt64.cmake
@@ -112,26 +122,77 @@ EOF
   TAG="$DERIVED_TAG"
 fi
 
-# Ensure Rust + Windows GNU target exist on $HOST.
+# Ensure container-visible Rust + Windows GNU target exist on $HOST.
 ssh "${SSH_OPTS[@]}" -- "$HOST" "set -e
 export PATH=\"\$HOME/.cargo/bin:\$PATH\"
-if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
-  if [ '$AUTO_DEPS' = 1 ]; then
-    if ! command -v rustup >/dev/null 2>&1; then
-      sudo -n apt-get update -qq && sudo -n apt-get install -y --no-install-recommends rustup
+if docker run --rm --entrypoint bash sds-sunshine-windows-cross:$TAG -c 'cargo --version >/dev/null 2>&1 && rustc --version >/dev/null 2>&1'; then
+  :
+elif [ -d \"\$HOME/.rustup\" ] && [ -d \"\$HOME/.cargo\" ] && \"\$HOME/.cargo/bin/cargo\" --version >/dev/null 2>&1 && \"\$HOME/.cargo/bin/rustc\" --version >/dev/null 2>&1; then
+  if [ -x \"\$HOME/.cargo/bin/rustup\" ] && ! \"\$HOME/.cargo/bin/rustup\" target list --installed | grep -Fxq x86_64-pc-windows-gnu; then
+    if [ '$AUTO_DEPS' = 1 ]; then
+      \"\$HOME/.cargo/bin/rustup\" target add x86_64-pc-windows-gnu
+    else
+      echo 'Rust target x86_64-pc-windows-gnu missing on $HOST and SDS_AUTO_INSTALL_DEPS=0' >&2; exit 1
     fi
-    rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
-  else
-    echo 'Rust toolchain missing on $HOST and SDS_AUTO_INSTALL_DEPS=0' >&2; exit 1
   fi
-elif command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -Fxq x86_64-pc-windows-gnu; then
-  if [ '$AUTO_DEPS' = 1 ]; then
-    rustup target add x86_64-pc-windows-gnu
-  else
-    echo 'Rust target x86_64-pc-windows-gnu missing on $HOST and SDS_AUTO_INSTALL_DEPS=0' >&2; exit 1
+elif [ '$AUTO_DEPS' = 1 ]; then
+  if ! command -v rustup >/dev/null 2>&1; then
+    sudo -n apt-get update -qq && sudo -n apt-get install -y --no-install-recommends rustup
   fi
+  rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+  rustup default stable
+else
+  echo 'Container-visible Rust toolchain missing on $HOST and SDS_AUTO_INSTALL_DEPS=0' >&2; exit 1
 fi
 "
+
+# Ensure third-party/moonlight-common-c (and nested enet/nanors) is initialized in $WT.
+if [[ -f "$WT/third-party/moonlight-common-c/.git" ]] || git -C "$WT" ls-files --stage third-party/moonlight-common-c | grep -q '^160000 '; then
+  mcc_ready=1
+  [[ -f "$WT/third-party/moonlight-common-c/src/Limelight.h" ]] || mcc_ready=0
+  [[ -n "$(ls -A "$WT/third-party/moonlight-common-c/enet" 2>/dev/null || true)" ]] || mcc_ready=0
+  [[ -n "$(ls -A "$WT/third-party/moonlight-common-c/nanors" 2>/dev/null || true)" ]] || mcc_ready=0
+  if [[ "$mcc_ready" != 1 ]]; then
+    if [[ "$AUTO_DEPS" == 1 ]]; then
+      MCC_URL=$(git -C "$WT" config -f .gitmodules --get submodule.third-party/moonlight-common-c.url)
+      [[ -n "$MCC_URL" ]] || { echo "error: missing URL for third-party/moonlight-common-c in $WT/.gitmodules" >&2; exit 1; }
+      MCC_REF=""
+      for cand in "$ROOT/moonlight-common-c" "$ROOT/sunshine/third-party/moonlight-common-c"; do
+        if git -C "$cand" rev-parse --git-dir >/dev/null 2>&1; then
+          MCC_REF="$cand"
+          break
+        fi
+      done
+      if [[ ! -f "$WT/third-party/moonlight-common-c/src/Limelight.h" ]]; then
+        echo "-- initializing third-party/moonlight-common-c submodule in $WT"
+        if [[ -n "$MCC_REF" ]]; then
+          git -C "$WT" -c protocol.file.allow=always -c "submodule.third-party/moonlight-common-c.url=$MCC_URL" \
+            submodule update --init --reference "$MCC_REF" third-party/moonlight-common-c || \
+          git -C "$WT" -c protocol.file.allow=always -c "submodule.third-party/moonlight-common-c.url=$MCC_URL" \
+            submodule update --init third-party/moonlight-common-c
+        else
+          git -C "$WT" -c protocol.file.allow=always -c "submodule.third-party/moonlight-common-c.url=$MCC_URL" \
+            submodule update --init third-party/moonlight-common-c
+        fi
+      fi
+      for sub in enet nanors; do
+        if [[ -z "$(ls -A "$WT/third-party/moonlight-common-c/$sub" 2>/dev/null || true)" ]]; then
+          echo "-- initializing nested $sub submodule in $WT/third-party/moonlight-common-c"
+          if [[ -n "$MCC_REF" ]] && git -C "$MCC_REF/$sub" rev-parse --git-dir >/dev/null 2>&1; then
+            git -C "$WT/third-party/moonlight-common-c" -c protocol.file.allow=always \
+              submodule update --init --reference "$MCC_REF/$sub" "$sub" || \
+            git -C "$WT/third-party/moonlight-common-c" submodule update --init "$sub"
+          else
+            git -C "$WT/third-party/moonlight-common-c" submodule update --init "$sub"
+          fi
+        fi
+      done
+    else
+      echo "error: third-party/moonlight-common-c (or nested enet/nanors) is uninitialized in $WT and SDS_AUTO_INSTALL_DEPS=0" >&2
+      exit 1
+    fi
+  fi
+fi
 
 printf -v q_base '%q' "$REMOTE_BASE"
 printf -v q_name '%q' "$NAME"
@@ -142,6 +203,8 @@ printf -v q_mem '%q' "$MEM"
 printf -v q_version '%q' "$VERSION"
 printf -v q_branch '%q' "$BRANCH"
 printf -v q_commit '%q' "$COMMIT"
+printf -v q_sds_commit '%q' "$SDS_COMMIT"
+printf -v q_sds_ver '%q' "$SDS_VER"
 printf -v q_tag '%q' "$TAG"
 q_args=""
 if ((${#ARGS[@]})); then
@@ -151,17 +214,20 @@ if ((${#ARGS[@]})); then
   done
 fi
 
-ssh "${SSH_OPTS[@]}" -- "$HOST" "set -e; cd -- \"\$HOME/\"$q_base; if [ ! -d $q_name ]; then mkdir -- $q_name && rsync -a --exclude=/build --exclude=/node_modules --link-dest=\"\$HOME/\"$q_base/sunshine-base/ sunshine-base/ $q_name/; fi"
-( cd "$WT" && git ls-files --recurse-submodules -z ) | rsync -a -e "${RSH% }" --from0 --files-from=- -- "$WT"/ "$HOST:$REMOTE/"
-stale_prune=()
-[[ -e "$WT/src_assets/common/assets/web/Featured.vue" ]] || stale_prune+=("$REMOTE/src_assets/common/assets/web/Featured.vue")
-[[ -e "$WT/third-party/Simple-Web-Server" ]] || stale_prune+=("$REMOTE/third-party/Simple-Web-Server")
-if ((${#stale_prune[@]})); then
-  printf -v q_prune '%q ' "${stale_prune[@]}"
-  ssh "${SSH_OPTS[@]}" -- "$HOST" "rm -rf -- $q_prune"
+# 1. Hard-linked source copy from the pristine upstream clone (all submodules), prune stale files
+#    no longer tracked in $WT (preserving build caches, node_modules, .git, Cargo target, and
+#    uninitialized submodules inherited from sunshine-base), then overlay tracked files.
+ssh "${SSH_OPTS[@]}" -- "$HOST" "set -e; cd -- \"\$HOME/\"$q_base; if [ ! -d $q_name ]; then mkdir -p -- $q_name && rsync -a --exclude=/.git --exclude=/build --exclude=/node_modules --link-dest=\"\$HOME/\"$q_base/sunshine-base/ -- sunshine-base/ $q_name/; fi"
+PRUNE_B64=$(python3 -I "$ROOT/tools/remote_source_prune.py" remote-script-b64)
+python3 -I "$ROOT/tools/remote_source_prune.py" manifest "$WT" | \
+  ssh "${SSH_OPTS[@]}" -- "$HOST" "python3 -I -c 'import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))' '$PRUNE_B64' \"\$HOME/\"$q_remote"
+( cd -- "$WT" && git ls-files --recurse-submodules -z ) | rsync -a -e "${RSH% }" --from0 --files-from=- -- "$WT"/ "$HOST:$REMOTE/"
+if [[ -d "$WT/third-party/moonlight-common-c" ]]; then
+  rsync -a --delete --exclude=.git -e "${RSH% }" -- "$WT/third-party/moonlight-common-c/" "$HOST:$REMOTE/third-party/moonlight-common-c/"
 fi
 
-ssh "${SSH_OPTS[@]}" -- "$HOST" "mkdir -p -- \"\$HOME/\"$q_out_remote ~/build/sds/win-cross/cache/npm && cd ~/build/sds && {
+# 2. Build (serialized with the other SDS builds).
+ssh "${SSH_OPTS[@]}" -- "$HOST" "mkdir -p -- \"\$HOME/\"$q_out_remote ~/build/sds/win-cross/cache/npm && cd -- ~/build/sds && {
   RUST_ARGS=()
   if [ -d \"\$HOME/.rustup\" ] && [ -d \"\$HOME/.cargo\" ]; then
     RUST_ARGS+=(-e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -v \"\$HOME/.rustup:/rustup:ro\" -v \"\$HOME/.cargo:/cargo\")
@@ -170,6 +236,7 @@ ssh "${SSH_OPTS[@]}" -- "$HOST" "mkdir -p -- \"\$HOME/\"$q_out_remote ~/build/sd
     docker run --rm --user \"\$(id -u):\$(id -g)\" --cap-drop=ALL --security-opt=no-new-privileges --cpus=$q_cpus --memory=$q_mem --pids-limit=512 --cpu-shares=256 \
       -e HOME=/tmp -e npm_config_cache=/cache/npm \
       -e BUILD_VERSION=$q_version -e BRANCH=$q_branch -e COMMIT=$q_commit \
+      -e SDS_BUILD_COMMIT=$q_sds_commit -e SDS_BUILD_VERSION=$q_sds_ver -e CARGO_BUILD_JOBS=$q_cpus \
       \"\${RUST_ARGS[@]}\" \
       -v \"\$HOME/\"$q_remote:/src -v \"\$HOME/\"$q_out_remote:/out -v \"\$HOME/build/sds/win-cross/cache/npm:/cache/npm\" \
       sds-sunshine-windows-cross:$q_tag \
@@ -179,8 +246,8 @@ ssh "${SSH_OPTS[@]}" -- "$HOST" "mkdir -p -- \"\$HOME/\"$q_out_remote ~/build/sd
 echo "artifacts on $HOST:~/$OUT_REMOTE"
 ssh "${SSH_OPTS[@]}" -- "$HOST" "ls -la -- \"\$HOME/\"$q_out_remote"
 if [ "$FETCH" = 1 ]; then
-  OUT="$(cd "$(dirname "$0")/../.." && pwd)/out/windows"; mkdir -p "$OUT"
+  OUT="$(cd -- "$(dirname -- "$0")/../.." && pwd)/out/windows"; mkdir -p -- "$OUT"
   scp "${SSH_OPTS[@]}" -q -- "$HOST:$OUT_REMOTE/Sunshine-Windows-AMD64-*" "$HOST:$OUT_REMOTE/SHA256SUMS" "$OUT/"
-  (cd "$OUT" && shasum -a 256 -c SHA256SUMS)
-  ls -la "$OUT"
+  (cd -- "$OUT" && shasum -a 256 -c SHA256SUMS)
+  ls -la -- "$OUT"
 fi

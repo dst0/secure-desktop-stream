@@ -128,7 +128,7 @@ fi
 if [ "$component" = "all" ] || [ "$component" = "host" ]; then
   if [ "$os" = "Linux" ]; then
     if command -v systemctl >/dev/null 2>&1; then
-      for u in "${instance}-sunshine.service" "${instance}-display.service" "${instance}-audio.service"; do
+      for u in "${instance}-sunshine.service" "${instance}-wayland.service" "${instance}-display.service" "${instance}-audio.service"; do
         if [ "$dry_run" = 1 ]; then
           printf '[dry-run] systemctl --user disable --now %s\n' "$u"
         else
@@ -136,6 +136,7 @@ if [ "$component" = "all" ] || [ "$component" = "host" ]; then
         fi
         run_rm "$HOME/.config/systemd/user/$u"
       done
+      run_rm "$HOME/.config/systemd/user/${instance}-wayland.service.d"
       run_rm "$HOME/.config/systemd/user/${instance}-display.service.d"
       run_rm "$HOME/.config/systemd/user/${instance}-sunshine.service.d"
       [ "$dry_run" = 0 ] && systemctl --user daemon-reload >/dev/null 2>&1 || true

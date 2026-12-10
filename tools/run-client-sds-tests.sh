@@ -3,7 +3,8 @@
 #
 # Usage: tools/run-client-sds-tests.sh [moonlight-qt worktree] [extra test args...]
 #   default worktree: moonlight-qt
-#   SDS_TEST_ONLY=<suite>   run one suite: sanitizer, downloaddir, clipboard, controller, client
+#   SDS_TEST_ONLY=<suite>   run one suite: sanitizer, downloaddir, clipboard, fileclipboard,
+#                           filepicker, controller, client
 #   SDS_TEST_BUILD_DIR=...  build directory (default build/<worktree-name>/tests-sds, next to
 #                           the app build of tools/build-client-mac.sh)
 #
@@ -13,9 +14,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WT="${1:-$ROOT/moonlight-qt}"
-if [[ $# -gt 0 ]]; then
+if [[ $# -gt 0 && "$1" != -* ]]; then
+    WT="$1"
     shift
+else
+    WT="$ROOT/moonlight-qt"
 fi
 WT="$(cd "$WT" && pwd)"
 BUILD="${SDS_TEST_BUILD_DIR:-$ROOT/build/$(basename "$WT")/tests-sds}"
@@ -28,7 +31,7 @@ build() {
     "$ROOT/tools/ensure-mac-deps.sh" "$WT"
 
     local avail_mb
-    avail_mb=$(( $(df -k "$HOME" | awk 'NR==2 {print $4}') / 1024 ))
+    avail_mb=$(( $(df -k "$ROOT" | awk 'NR==2 {print $4}') / 1024 ))
     if (( avail_mb < 2048 )); then
         echo "error: only ${avail_mb} MB free on the data volume (need 2048 MB); not building" >&2
         exit 3
@@ -36,6 +39,14 @@ build() {
 
     local qmake
     qmake="${QMAKE:-$(command -v qmake6 || true)}"
+    if [[ -z "$qmake" ]]; then
+        for dir in /opt/homebrew/bin /usr/local/bin; do
+            if [[ -x "$dir/qmake6" ]]; then
+                qmake="$dir/qmake6"
+                break
+            fi
+        done
+    fi
     if [[ -z "$qmake" ]]; then
         echo "error: qmake6 not found (brew install qt)" >&2
         exit 2
@@ -48,10 +59,14 @@ build() {
     export PKG_CONFIG_PATH="${openssl_pkgconfig}${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     # No debug info: the Mac this runs on is short on disk
     export CFLAGS="-g0" CXXFLAGS="-g0"
+    # Match Homebrew bottle deployment target to eliminate macOS version mismatch ld warnings.
+    local mac_deployment_target="${SDS_MACOSX_DEPLOYMENT_TARGET:-$(sw_vers -productVersion | cut -d. -f1).0}"
 
     mkdir -p "$BUILD"
     cd "$BUILD"
-    "$qmake" "$WT/tests/sds/sds.pro" CONFIG+=release
+    "$qmake" "$WT/tests/sds/sds.pro" CONFIG+=release \
+        "QMAKE_MACOSX_DEPLOYMENT_TARGET=$mac_deployment_target" \
+        -after "CONFIG-=force_debug_info"
     make -j"${MAKE_JOBS:-6}"
 }
 
@@ -60,9 +75,13 @@ if [[ "${SDS_TEST_BUILD_PHASE:-}" == "1" ]]; then
     exit 0
 fi
 
-mkdir -p "$ROOT/build"
-env SDS_TEST_BUILD_PHASE=1 /usr/bin/lockf -k "$ROOT/build/.mac-build.lock" "$0" "$WT"
+if [[ "${SDS_MAC_BUILD_LOCKED:-}" != "1" ]]; then
+    mkdir -p "$ROOT/build"
+    env SDS_TEST_BUILD_PHASE=1 SDS_MAC_BUILD_LOCKED=1 /usr/bin/lockf -k "$ROOT/build/.mac-build.lock" "$0" "$WT"
+else
+    ( build )
+fi
 
 echo "== running $BUILD/sds_tests"
 cd "$BUILD"
-./sds_tests "$@"
+./sds_tests ${@+"$@"}

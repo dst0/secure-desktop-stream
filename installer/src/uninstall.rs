@@ -302,14 +302,16 @@ pub fn is_safe_sds_removal_path(candidate: &Path, home: &Path, purge_config: boo
         }
     }
 
-    // ~/.config/systemd/user/<valid_slug>-{display,audio,sunshine}.service or drop-in dir
+    // ~/.config/systemd/user/<valid_slug>-{display,wayland,audio,sunshine}.service or drop-in dir
     let systemd_user = home.join(".config/systemd/user");
     if candidate.parent() == Some(systemd_user.as_path()) {
         if let Some(name) = candidate.file_name().and_then(|n| n.to_str()) {
             if has_valid_slug_suffix(name, "", "-display.service")
+                || has_valid_slug_suffix(name, "", "-wayland.service")
                 || has_valid_slug_suffix(name, "", "-audio.service")
                 || has_valid_slug_suffix(name, "", "-sunshine.service")
                 || has_valid_slug_suffix(name, "", "-display.service.d")
+                || has_valid_slug_suffix(name, "", "-wayland.service.d")
                 || has_valid_slug_suffix(name, "", "-sunshine.service.d")
             {
                 return true;
@@ -329,6 +331,23 @@ pub fn is_safe_sds_removal_path(candidate: &Path, home: &Path, purge_config: boo
                 || is_win_versions_child(candidate, &root.join("versions"))
             {
                 return true;
+            }
+        }
+        // Direct Windows Sunshine payload layout (alongside current/versions), keeping Sunshine/config intact unless purge_config.
+        let win_sunshine = win_prog.join("Sunshine");
+        if candidate
+            .parent()
+            .is_some_and(|parent| path_eq_win(parent, &win_sunshine))
+        {
+            if let Some(fname) = candidate.file_name().and_then(|n| n.to_str()) {
+                let lower = fname.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "sunshine.exe" | "assets" | "tools" | "scripts" | "configure-windows-host.ps1"
+                ) || lower.ends_with(".dll")
+                {
+                    return true;
+                }
             }
         }
         if purge_config
@@ -460,6 +479,7 @@ pub async fn run_uninstall(
         let trimmed = raw_ssh.trim();
         if !trimmed.is_empty() {
             let ssh = validate_ssh_target(trimmed).map_err(|e| e.to_string())?;
+            crate::fleet::verify_ssh_target_is_lan(&ssh).await?;
             return run_remote_linux_uninstall(req, &ssh, &instance, emit).await;
         }
     }
@@ -572,7 +592,12 @@ pub async fn run_uninstall_for_home(
         }
         for inst in &active_instances {
             if os == "linux" {
-                for suffix in ["display.service", "audio.service", "sunshine.service"] {
+                for suffix in [
+                    "display.service",
+                    "wayland.service",
+                    "audio.service",
+                    "sunshine.service",
+                ] {
                     let u = format!("{inst}-{suffix}");
                     candidate_paths.insert(home.join(".config/systemd/user").join(&u));
                     systemd_units.insert(u);
@@ -580,6 +605,10 @@ pub async fn run_uninstall_for_home(
                 candidate_paths.insert(
                     home.join(".config/systemd/user")
                         .join(format!("{inst}-display.service.d")),
+                );
+                candidate_paths.insert(
+                    home.join(".config/systemd/user")
+                        .join(format!("{inst}-wayland.service.d")),
                 );
                 candidate_paths.insert(
                     home.join(".config/systemd/user")
@@ -606,10 +635,29 @@ pub async fn run_uninstall_for_home(
                     if req.purge_config {
                         candidate_paths.insert(local.join("Programs/SecureDesktopStream/Sunshine"));
                     } else {
-                        candidate_paths
-                            .insert(local.join("Programs/SecureDesktopStream/Sunshine/current"));
-                        candidate_paths
-                            .insert(local.join("Programs/SecureDesktopStream/Sunshine/versions"));
+                        let win_sun = local.join("Programs/SecureDesktopStream/Sunshine");
+                        candidate_paths.insert(win_sun.join("current"));
+                        candidate_paths.insert(win_sun.join("versions"));
+                        for entry_name in [
+                            "sunshine.exe",
+                            "assets",
+                            "tools",
+                            "scripts",
+                            "configure-windows-host.ps1",
+                        ] {
+                            candidate_paths.insert(win_sun.join(entry_name));
+                        }
+                        if let Ok(entries) = fs::read_dir(&win_sun) {
+                            for ent in entries.flatten() {
+                                let p = ent.path();
+                                if p.extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                                {
+                                    candidate_paths.insert(p);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1022,8 +1070,8 @@ async fn run_remote_linux_uninstall(
         );
     }
     let mut user_cmds = vec![
-        format!("systemctl --user disable --now {instance}-sunshine.service {instance}-display.service {instance}-audio.service >/dev/null 2>&1 || true"),
-        format!("rm -rf -- \"$HOME/.config/systemd/user/{instance}-sunshine.service\" \"$HOME/.config/systemd/user/{instance}-display.service\" \"$HOME/.config/systemd/user/{instance}-audio.service\" \"$HOME/.config/systemd/user/{instance}-display.service.d\" \"$HOME/.config/systemd/user/{instance}-sunshine.service.d\" \"$HOME/.local/share/sds-installer-stage/{instance}\""),
+        format!("systemctl --user disable --now {instance}-sunshine.service {instance}-wayland.service {instance}-display.service {instance}-audio.service >/dev/null 2>&1 || true"),
+        format!("rm -rf -- \"$HOME/.config/systemd/user/{instance}-sunshine.service\" \"$HOME/.config/systemd/user/{instance}-wayland.service\" \"$HOME/.config/systemd/user/{instance}-display.service\" \"$HOME/.config/systemd/user/{instance}-audio.service\" \"$HOME/.config/systemd/user/{instance}-wayland.service.d\" \"$HOME/.config/systemd/user/{instance}-display.service.d\" \"$HOME/.config/systemd/user/{instance}-sunshine.service.d\" \"$HOME/.local/share/sds-installer-stage/{instance}\""),
         "systemctl --user daemon-reload >/dev/null 2>&1 || true".into(),
     ];
     if req.purge_config {
@@ -1058,25 +1106,7 @@ async fn run_remote_linux_uninstall(
         });
     }
 
-    let mut args = vec![
-        "-o".into(),
-        "BatchMode=yes".into(),
-        "-o".into(),
-        "ConnectTimeout=10".into(),
-        "-o".into(),
-        format!(
-            "StrictHostKeyChecking={}",
-            if req.strict_ssh_host_key {
-                "yes"
-            } else {
-                "accept-new"
-            }
-        ),
-    ];
-    if req.require_pq_ssh {
-        args.push("-o".into());
-        args.push("KexAlgorithms=mlkem768x25519-sha256".into());
-    }
+    let mut args = crate::installer_ops::ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
     args.push("--".into());
     args.push(ssh_target.to_string());
     let mut full = user_cmds.join(" && ");
@@ -1090,9 +1120,10 @@ async fn run_remote_linux_uninstall(
     }
     args.push(full);
 
-    let out = Command::new("ssh")
-        .args(&args)
-        .stdin(Stdio::null())
+    let mut cmd = Command::new("ssh");
+    cmd.args(&args).stdin(Stdio::null());
+    crate::platform::configure_tokio_cmd_env(&mut cmd);
+    let out = cmd
         .output()
         .await
         .map_err(|e| format!("ssh uninstall failed: {e}"))?;

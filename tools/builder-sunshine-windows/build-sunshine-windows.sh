@@ -75,14 +75,14 @@ FFMPEG_SHA256=${FFMPEG_SHA256:-5e644e2446ceb6c243eefb88788eadcad454a73f30410f110
   exit 2
 }
 FFMPEG_DIR=$BUILD/_deps/ffmpeg-$FFMPEG_TAG
-mkdir -p "$FFMPEG_DIR"
+mkdir -p -- "$FFMPEG_DIR"
 [ ! -L "$FFMPEG_DIR" ] || { echo "refusing a symlink for the FFmpeg cache" >&2; exit 2; }
-FFMPEG_DIR=$(cd "$FFMPEG_DIR" && pwd -P)
+FFMPEG_DIR=$(cd -- "$FFMPEG_DIR" && pwd -P)
 FFMPEG_ARCHIVE=$FFMPEG_DIR/ffmpeg.tar.gz
 if [[ ! -e $FFMPEG_ARCHIVE && ! -L $FFMPEG_ARCHIVE ]]; then
   FFMPEG_DOWNLOAD=$(mktemp "$FFMPEG_DIR/.ffmpeg-download-XXXXXXXX")
   trap 'rm -f -- "$FFMPEG_DOWNLOAD"' EXIT
-  curl -fsSL --retry 3 -o "$FFMPEG_DOWNLOAD" \
+  curl -fsSL --proto '=https' --tlsv1.2 --max-time 300 --retry 3 -o "$FFMPEG_DOWNLOAD" -- \
     "https://github.com/LizardByte/build-deps/releases/download/$FFMPEG_TAG/Windows-AMD64-ffmpeg.tar.gz"
   printf '%s  %s\n' "$FFMPEG_SHA256" "$FFMPEG_DOWNLOAD" | sha256sum -c --quiet -
   ln -T -- "$FFMPEG_DOWNLOAD" "$FFMPEG_ARCHIVE"
@@ -97,6 +97,14 @@ export npm_config_cache=${npm_config_cache:-$HOME/.npm}
 export BUILD_VERSION=${BUILD_VERSION:-}
 export BRANCH=${BRANCH:-}
 export COMMIT=${COMMIT:-}
+export SDS_BUILD_COMMIT=${SDS_BUILD_COMMIT:-$COMMIT}
+export SDS_BUILD_VERSION=${SDS_BUILD_VERSION:-$BUILD_VERSION}
+[[ -z $BUILD_VERSION || $BUILD_VERSION =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]*$ ]] || { echo "invalid BUILD_VERSION: $BUILD_VERSION" >&2; exit 2; }
+[[ -z $BRANCH || ( $BRANCH =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && $BRANCH != *..* ) ]] || { echo "invalid BRANCH: $BRANCH" >&2; exit 2; }
+[[ -z $COMMIT || $COMMIT =~ ^[0-9a-fA-F]{7,64}$ ]] || { echo "invalid COMMIT: $COMMIT" >&2; exit 2; }
+[[ -z $SDS_BUILD_COMMIT || $SDS_BUILD_COMMIT =~ ^[0-9a-fA-F]{7,64}$ ]] || { echo "invalid SDS_BUILD_COMMIT: $SDS_BUILD_COMMIT" >&2; exit 2; }
+[[ -z $SDS_BUILD_VERSION || $SDS_BUILD_VERSION =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$ ]] || { echo "invalid SDS_BUILD_VERSION: $SDS_BUILD_VERSION" >&2; exit 2; }
+SDS_BUILD_COMMIT=$(printf '%s' "$SDS_BUILD_COMMIT" | tr '[:upper:]' '[:lower:]')
 
 # Windows-SDK spellings (Windows.h, WinSock2.h, D3DCompiler, ...) -> MinGW's lower-case files.
 ALIAS=$BUILD/case-aliases
@@ -177,22 +185,39 @@ static_openssl_cached || { echo "Windows build did not resolve pinned static Ope
 
 python3 -I "$TOOLS/case-aliases.py" libs "$BUILD/build.ninja" /ucrt64/lib "$ALIAS/lib"
 
+if [ -n "$SDS_BUILD_COMMIT" ] || [ -n "$SDS_BUILD_VERSION" ]; then
+  mkdir -p -- "$BUILD/generated"
+  new_hdr=$(printf '#pragma once\n#define SDS_BUILD_COMMIT "%s"\n#define SDS_BUILD_VERSION "%s"\n' "$SDS_BUILD_COMMIT" "$SDS_BUILD_VERSION")
+  old_hdr=$(cat -- "$BUILD/generated/sds_build_info.h" 2>/dev/null || true)
+  if [ "$new_hdr" != "$old_hdr" ]; then
+    printf '%s\n' "$new_hdr" > "$BUILD/generated/sds_build_info.h.tmp"
+    mv -f -- "$BUILD/generated/sds_build_info.h.tmp" "$BUILD/generated/sds_build_info.h"
+  fi
+fi
+
 targets=(sunshine sunshinesvc audio-info dxgi-info web-ui)
 [ "$TESTS" = 1 ] && targets+=(test_sunshine)
 ninja -C "$BUILD" -j"$JOBS" "${targets[@]}"
 
+PACKAGE_DIR=""
+check_dir=""
+cleanup_pkg_dirs() {
+  [ -z "${PACKAGE_DIR:-}" ] || rm -rf -- "$PACKAGE_DIR"
+  [ -z "${check_dir:-}" ] || rm -rf -- "$check_dir"
+}
+trap cleanup_pkg_dirs EXIT
+
 if [ "$PACKAGE" = 1 ]; then
   PACKAGE_DIR=$(mktemp -d "$BUILD/cpack-XXXXXXXX")
-  PACKAGE_DIR=$(cd "$PACKAGE_DIR" && pwd -P)
-  (cd "$BUILD" && cpack -B "$PACKAGE_DIR" -G ZIP)
+  PACKAGE_DIR=$(cd -- "$PACKAGE_DIR" && pwd -P)
+  (cd -- "$BUILD" && cpack -B "$PACKAGE_DIR" -G ZIP)
   check_dir=$(mktemp -d)
-  trap 'rm -rf -- "$check_dir"' EXIT
-  unzip -q "$PACKAGE_DIR/Sunshine.zip" -d "$check_dir"
+  unzip -q -- "$PACKAGE_DIR/Sunshine.zip" -d "$check_dir"
   "$TOOLS/check-windows-deps.sh" "$check_dir"
   rm -rf -- "$check_dir"
-  trap - EXIT
+  check_dir=""
   if [ "$INSTALLER" = 1 ]; then
-    (cd "$BUILD" && cpack -B "$PACKAGE_DIR" -G NSIS)
+    (cd -- "$BUILD" && cpack -B "$PACKAGE_DIR" -G NSIS)
   fi
 fi
 
@@ -205,9 +230,9 @@ if [ -n "$BUNDLE_MANIFEST" ]; then
 fi
 
 if [ -n "$OUT" ] && [ "${#ARTIFACTS[@]}" -gt 0 ]; then
-  mkdir -p "$OUT"
+  mkdir -p -- "$OUT"
   if [ "$PACKAGE" = 1 ]; then
-    cp "$PACKAGE_DIR/Sunshine.zip" "$OUT/Sunshine-Windows-AMD64-portable.zip"
+    cp -- "$PACKAGE_DIR/Sunshine.zip" "$OUT/Sunshine-Windows-AMD64-portable.zip"
   fi
   if [ "$INSTALLER" = 1 ]; then
     install_sources=("$PACKAGE_DIR"/Sunshine*.exe)
@@ -215,8 +240,11 @@ if [ -n "$OUT" ] && [ "${#ARTIFACTS[@]}" -gt 0 ]; then
       echo "expected one NSIS installer output" >&2
       exit 2
     }
-    cp "${install_sources[0]}" "$OUT/Sunshine-Windows-AMD64-installer.exe"
+    cp -- "${install_sources[0]}" "$OUT/Sunshine-Windows-AMD64-installer.exe"
   fi
-  (cd "$OUT" && sha256sum "${ARTIFACTS[@]}" > SHA256SUMS && cat SHA256SUMS)
+  (cd -- "$OUT" && sha256sum -- "${ARTIFACTS[@]}" > SHA256SUMS && cat -- SHA256SUMS)
 fi
+[ -z "${PACKAGE_DIR:-}" ] || rm -rf -- "$PACKAGE_DIR"
+PACKAGE_DIR=""
+trap - EXIT
 echo SDS_WINDOWS_BUILD_OK

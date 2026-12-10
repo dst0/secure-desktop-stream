@@ -1,27 +1,29 @@
 //! Pure native terminal UI (`ratatui` + `crossterm`) for headless Linux / SSH sessions
-//! and explicit `tui` invocations. Zero HTML, zero WebView, zero HTTP server.
+//! and explicit `--tui` invocations. Zero HTML, zero WebView, zero HTTP server.
 
-use crate::config_gen::{generate_host_bundle, GeneratedBundle};
+use crate::config_gen::{generate_host_bundle, GeneratedBundle, HostProfileKind};
 use crate::deps::{
     check_dependencies, install_missing_dependencies, DependencyCheckReport,
     DependencyInstallResult,
 };
+use crate::elevation::{launch_terminal_script, ElevationOutcome, SudoSecret};
 use crate::installer_ops::{
-    close_pairing_session, deploy_host_ssh, install_client, install_host_local,
-    open_pairing_session, submit_pairing_pin, ActionResult, ClosePairingRequest,
-    ClosePairingResponse, InstallScope, OpenPairingResponse, PairingManager, ProgressEmitter,
-    ProgressEvent,
+    apply_staged_elevated_local, apply_staged_elevated_ssh, close_pairing_session, deploy_host_ssh,
+    install_client, install_host_local, open_pairing_session, run_pairing_firewall_ssh_with_auth,
+    submit_pairing_pin, ActionResult, ClosePairingRequest, ClosePairingResponse, InstallScope,
+    OpenPairingResponse, PairingManager, ProgressEmitter, ProgressEvent,
 };
 use crate::platform::{collect_preflight, current_os, PreflightReport};
 use crate::probe::{probe_host, HostProbeReport, HostProbeVerdict};
 use crate::ui_state::{
-    cycle_encoder, cycle_firewall, cycle_profile, tr, ClientFormState, DepsFormState,
-    HostDeployMode, HostFormState, PendingConfirmation, ProbePairFormState, UiLang, UiTab,
-    UninstallFormState,
+    cycle_desktop_privileges, cycle_encoder, cycle_firewall, cycle_profile,
+    desktop_privileges_label, tr, ClientFormState, ClientSourceKind, DepsFormState, HostDeployMode,
+    HostFormState, PendingConfirmation, PendingSudoAction, ProbePairFormState, SudoPromptState,
+    UiLang, UiTab, UninstallFormState,
 };
 use crate::uninstall::{run_uninstall, UninstallResult};
 use crossterm::cursor::Show;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -34,6 +36,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::{Frame, Terminal};
 use std::io::{self, Stdout};
 use std::panic;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -57,6 +60,7 @@ enum TuiAction {
     HostPreview,
     HostDryRun,
     HostDeploy,
+    HostRetrySudo,
     ProbeHost,
     DeployMissingServer,
     OpenPairing,
@@ -98,15 +102,11 @@ enum RowId {
     HostIp,
     HostControllerIp,
     HostProfile,
-    HostFirewall,
-    HostAutoDeps,
-    HostRequirePqSsh,
-    HostExecuteSudo,
-    HostToggleAdvancedBtn,
     HostInstanceName,
     HostDisplay,
     HostResolution,
     HostEncoder,
+    HostFirewall,
     HostRenderDevice,
     HostArchivePath,
     HostArchiveSha256,
@@ -115,15 +115,25 @@ enum RowId {
     HostFileTransfer,
     HostNativeFileClipboard,
     HostMic,
+    HostStorageTools,
+    HostDualDisplay,
+    HostDesktopPrivileges,
+    HostRequirePqSsh,
+    HostStrictSshHostKey,
+    HostAutoDeps,
+    HostExecuteSudo,
+    HostToggleAdvancedBtn,
     HostPreview,
     HostDryRun,
     HostDeploy,
+    HostRetrySudo,
 
     VerifyHost,
     VerifySshTarget,
     VerifyControllerIp,
     VerifyFirewall,
     VerifyRequirePqSsh,
+    VerifyStrictSshHostKey,
     VerifyExecuteSudoFw,
     VerifyProbeBtn,
     VerifyDeployMissingBtn,
@@ -146,6 +156,7 @@ enum RowId {
     UninstallPurgeConfig,
     UninstallRemoveFirewall,
     UninstallRequirePqSsh,
+    UninstallStrictSshHostKey,
     UninstallExecuteSudo,
     UninstallDryRunBtn,
     UninstallRunBtn,
@@ -184,6 +195,7 @@ pub struct TuiApp {
     pub preview_bundle: Option<GeneratedBundle>,
     pub preview_scroll: u16,
     pub pending_confirm: Option<PendingConfirmation>,
+    pub sudo_prompt: Option<SudoPromptState>,
     pub status_line: String,
     pub busy: bool,
     pub logs: Vec<String>,
@@ -209,7 +221,10 @@ impl TuiApp {
         if preflight.os != "macos" {
             client.local_signing_identity.clear();
         }
-        let host = HostFormState::default();
+        let host = HostFormState {
+            firewall_backend: crate::config_gen::FirewallBackend::Auto,
+            ..Default::default()
+        };
         let initial_log = format!(
             "[init] Native TUI ready: {} / {} (zero HTML/WebView)",
             preflight.os, preflight.arch
@@ -233,6 +248,7 @@ impl TuiApp {
             preview_bundle: None,
             preview_scroll: 0,
             pending_confirm: None,
+            sudo_prompt: None,
             status_line: "Ready (headless / SSH native TUI)".into(),
             busy: false,
             logs: vec![initial_log],
@@ -248,6 +264,24 @@ impl TuiApp {
             let excess = self.logs.len() - 250;
             self.logs.drain(0..excess);
         }
+    }
+
+    /// Wipes all ephemeral credentials (pairing PIN/admin password and sudo prompt secret).
+    pub fn clear_all_secrets(&mut self) {
+        self.probe_pair.clear_secrets();
+        if let Some(ref mut prompt) = self.sudo_prompt {
+            prompt.clear_secret();
+        }
+        self.sudo_prompt = None;
+    }
+
+    /// Resolves the active repository root, falling back to the editable Client tab repo path
+    /// when no CLI/launch `repo_root` was discovered (matching `GuiApp::resolved_repo_root`).
+    pub fn resolved_repo_root(&self, ctx_repo_root: Option<&Path>) -> Option<String> {
+        ctx_repo_root.map(|p| p.display().to_string()).or_else(|| {
+            (!self.client.repo_root.trim().is_empty())
+                .then(|| self.client.repo_root.trim().to_string())
+        })
     }
 
     fn current_rows(&self) -> Vec<RenderedRow> {
@@ -274,20 +308,20 @@ impl TuiApp {
                 });
                 rows.push(RenderedRow {
                     id: RowId::OverviewDepsPqSsh,
-                    label: "Require PQ SSH".into(),
-                    value: self.deps.require_pq_ssh.to_string(),
+                    label: "Deps Require PQ SSH".into(),
+                    value: yes_no(self.deps.require_pq_ssh).into(),
                     kind: RowKind::ToggleOrCycle,
                 });
                 rows.push(RenderedRow {
                     id: RowId::OverviewDepsOptional,
                     label: "Include Optional Deps".into(),
-                    value: self.deps.include_optional.to_string(),
+                    value: yes_no(self.deps.include_optional).into(),
                     kind: RowKind::ToggleOrCycle,
                 });
                 rows.push(RenderedRow {
                     id: RowId::OverviewDepsSudo,
-                    label: "sudo -n (Linux)".into(),
-                    value: self.deps.execute_sudo.to_string(),
+                    label: "Deps sudo -n (Linux)".into(),
+                    value: yes_no(self.deps.execute_sudo).into(),
                     kind: RowKind::ToggleOrCycle,
                 });
                 rows.push(RenderedRow {
@@ -353,37 +387,49 @@ impl TuiApp {
                 rows.push(RenderedRow {
                     id: RowId::ClientAutoDeps,
                     label: "Auto-check/install deps".into(),
-                    value: self.client.auto_deps.to_string(),
+                    value: yes_no(self.client.auto_deps).into(),
                     kind: RowKind::ToggleOrCycle,
                 });
-                rows.push(RenderedRow {
-                    id: RowId::ClientRepoRoot,
-                    label: "Repo Root".into(),
-                    value: self.client.repo_root.clone(),
-                    kind: RowKind::Text { masked: false },
-                });
-                rows.push(RenderedRow {
-                    id: RowId::ClientArchiveLoc,
-                    label: "Archive / HTTPS URL".into(),
-                    value: self.client.archive_location.clone(),
-                    kind: RowKind::Text { masked: false },
-                });
-                rows.push(RenderedRow {
-                    id: RowId::ClientSha256,
-                    label: "SHA-256 (64 hex)".into(),
-                    value: self.client.sha256.clone(),
-                    kind: RowKind::Text { masked: false },
-                });
-                rows.push(RenderedRow {
-                    id: RowId::ClientSignId,
-                    label: "macOS Local Sign SHA-1".into(),
-                    value: self.client.local_signing_identity.clone(),
-                    kind: RowKind::Text { masked: false },
-                });
+                match self.client.source_kind {
+                    ClientSourceKind::FromSource => {
+                        rows.push(RenderedRow {
+                            id: RowId::ClientRepoRoot,
+                            label: "Repo Root".into(),
+                            value: self.client.repo_root.clone(),
+                            kind: RowKind::Text { masked: false },
+                        });
+                    }
+                    ClientSourceKind::Archive | ClientSourceKind::ReleaseUrl => {
+                        rows.push(RenderedRow {
+                            id: RowId::ClientArchiveLoc,
+                            label: if self.client.source_kind == ClientSourceKind::Archive {
+                                "Archive Path".into()
+                            } else {
+                                "Release HTTPS URL".into()
+                            },
+                            value: self.client.archive_location.clone(),
+                            kind: RowKind::Text { masked: false },
+                        });
+                        rows.push(RenderedRow {
+                            id: RowId::ClientSha256,
+                            label: "Expected SHA-256".into(),
+                            value: self.client.sha256.clone(),
+                            kind: RowKind::Text { masked: false },
+                        });
+                    }
+                }
+                if self.preflight.os == "macos" {
+                    rows.push(RenderedRow {
+                        id: RowId::ClientSignId,
+                        label: "Local Signing Identity (opt)".into(),
+                        value: self.client.local_signing_identity.clone(),
+                        kind: RowKind::Text { masked: false },
+                    });
+                }
                 rows.push(RenderedRow {
                     id: RowId::ClientAllowUnnotarized,
-                    label: "Allow Unnotarized".into(),
-                    value: self.client.allow_unnotarized.to_string(),
+                    label: "Opt-in Remove Quarantine/MOTW".into(),
+                    value: yes_no(self.client.allow_unnotarized).into(),
                     kind: RowKind::ToggleOrCycle,
                 });
                 rows.push(RenderedRow {
@@ -395,42 +441,44 @@ impl TuiApp {
                 rows.push(RenderedRow {
                     id: RowId::ClientInstall,
                     label: tr(self.lang, "btn_install_client").into(),
-                    value: "[Confirm]".into(),
+                    value: "[Confirm & Run]".into(),
                     kind: RowKind::Action(TuiAction::ClientInstall),
                 });
             }
             UiTab::Host => {
                 rows.push(RenderedRow {
                     id: RowId::HostDeployMode,
-                    label: "Deploy Mode".into(),
+                    label: "Deploy Target Mode".into(),
                     value: match self.host.deploy_mode {
-                        HostDeployMode::Ssh => "PQ SSH",
-                        HostDeployMode::Local => "Local",
+                        HostDeployMode::Ssh => "Remote PQ SSH",
+                        HostDeployMode::Local => "Local This Machine",
                     }
                     .into(),
                     kind: RowKind::ToggleOrCycle,
                 });
-                rows.push(RenderedRow {
-                    id: RowId::HostSshTarget,
-                    label: "SSH Target (user@host)".into(),
-                    value: self.host.ssh_target.clone(),
-                    kind: RowKind::Text { masked: false },
-                });
-                rows.push(RenderedRow {
-                    id: RowId::HostIp,
-                    label: "Host LAN IP".into(),
-                    value: self.host.host_ip.clone(),
-                    kind: RowKind::Text { masked: false },
-                });
+                if self.host.deploy_mode == HostDeployMode::Ssh {
+                    rows.push(RenderedRow {
+                        id: RowId::HostSshTarget,
+                        label: "SSH Target (user@host)".into(),
+                        value: self.host.ssh_target.clone(),
+                        kind: RowKind::Text { masked: false },
+                    });
+                    rows.push(RenderedRow {
+                        id: RowId::HostIp,
+                        label: "Host IP / Hostname".into(),
+                        value: self.host.host_ip.clone(),
+                        kind: RowKind::Text { masked: false },
+                    });
+                }
                 rows.push(RenderedRow {
                     id: RowId::HostControllerIp,
-                    label: "Controller IP (allow)".into(),
+                    label: "Controller IP (Firewall Allow)".into(),
                     value: self.host.controller_ip.clone(),
                     kind: RowKind::Text { masked: false },
                 });
                 rows.push(RenderedRow {
                     id: RowId::HostProfile,
-                    label: "Profile".into(),
+                    label: "Host Profile".into(),
                     value: self.host.profile.as_str().into(),
                     kind: RowKind::ToggleOrCycle,
                 });
@@ -443,19 +491,27 @@ impl TuiApp {
                 rows.push(RenderedRow {
                     id: RowId::HostAutoDeps,
                     label: "Auto-check/install deps".into(),
-                    value: self.host.auto_deps.to_string(),
+                    value: yes_no(self.host.auto_deps).into(),
                     kind: RowKind::ToggleOrCycle,
                 });
-                rows.push(RenderedRow {
-                    id: RowId::HostRequirePqSsh,
-                    label: "Require PQ SSH".into(),
-                    value: self.host.require_pq_ssh.to_string(),
-                    kind: RowKind::ToggleOrCycle,
-                });
+                if self.host.deploy_mode == HostDeployMode::Ssh {
+                    rows.push(RenderedRow {
+                        id: RowId::HostRequirePqSsh,
+                        label: "Require PQ SSH KEX".into(),
+                        value: yes_no(self.host.require_pq_ssh).into(),
+                        kind: RowKind::ToggleOrCycle,
+                    });
+                    rows.push(RenderedRow {
+                        id: RowId::HostStrictSshHostKey,
+                        label: "Strict SSH Host Key".into(),
+                        value: yes_no(self.host.strict_ssh_host_key).into(),
+                        kind: RowKind::ToggleOrCycle,
+                    });
+                }
                 rows.push(RenderedRow {
                     id: RowId::HostExecuteSudo,
-                    label: "Execute sudo -n".into(),
-                    value: self.host.execute_sudo.to_string(),
+                    label: tr(self.lang, "lbl_execute_sudo").into(),
+                    value: yes_no(self.host.execute_sudo).into(),
                     kind: RowKind::ToggleOrCycle,
                 });
                 rows.push(RenderedRow {
@@ -470,85 +526,107 @@ impl TuiApp {
                     kind: RowKind::Action(TuiAction::HostToggleAdvanced),
                 });
                 if self.host.show_advanced {
-                    rows.extend([
-                        RenderedRow {
-                            id: RowId::HostInstanceName,
-                            label: "Instance Slug".into(),
-                            value: self.host.instance_name.clone(),
-                            kind: RowKind::Text { masked: false },
-                        },
-                        RenderedRow {
-                            id: RowId::HostDisplay,
-                            label: "X11 Display".into(),
-                            value: self.host.display.clone(),
-                            kind: RowKind::Text { masked: false },
-                        },
-                        RenderedRow {
-                            id: RowId::HostResolution,
-                            label: "Resolution".into(),
-                            value: self.host.resolution.clone(),
-                            kind: RowKind::Text { masked: false },
-                        },
-                        RenderedRow {
-                            id: RowId::HostEncoder,
-                            label: "Encoder".into(),
-                            value: format!("{:?}", self.host.encoder),
-                            kind: RowKind::ToggleOrCycle,
-                        },
-                        RenderedRow {
-                            id: RowId::HostRenderDevice,
-                            label: "DRM Render Node (opt)".into(),
-                            value: self.host.render_device.clone(),
-                            kind: RowKind::Text { masked: false },
-                        },
-                        RenderedRow {
-                            id: RowId::HostArchivePath,
-                            label: "Host Archive Path (opt)".into(),
-                            value: self.host.archive_path.clone(),
-                            kind: RowKind::Text { masked: false },
-                        },
-                        RenderedRow {
-                            id: RowId::HostArchiveSha256,
-                            label: "Host Archive SHA-256".into(),
-                            value: self.host.archive_sha256.clone(),
-                            kind: RowKind::Text { masked: false },
-                        },
-                        RenderedRow {
+                    rows.push(RenderedRow {
+                        id: RowId::HostInstanceName,
+                        label: "Instance Name".into(),
+                        value: self.host.instance_name.clone(),
+                        kind: RowKind::Text { masked: false },
+                    });
+                    rows.push(RenderedRow {
+                        id: RowId::HostDisplay,
+                        label: "X11 Display".into(),
+                        value: self.host.display.clone(),
+                        kind: RowKind::Text { masked: false },
+                    });
+                    rows.push(RenderedRow {
+                        id: RowId::HostResolution,
+                        label: "Resolution".into(),
+                        value: self.host.resolution.clone(),
+                        kind: RowKind::Text { masked: false },
+                    });
+                    rows.push(RenderedRow {
+                        id: RowId::HostEncoder,
+                        label: "Encoder".into(),
+                        value: format!("{:?}", self.host.encoder),
+                        kind: RowKind::ToggleOrCycle,
+                    });
+                    rows.push(RenderedRow {
+                        id: RowId::HostRenderDevice,
+                        label: "DRI Render Device".into(),
+                        value: self.host.render_device.clone(),
+                        kind: RowKind::Text { masked: false },
+                    });
+                    rows.push(RenderedRow {
+                        id: RowId::HostArchivePath,
+                        label: "Host Archive Path (opt)".into(),
+                        value: self.host.archive_path.clone(),
+                        kind: RowKind::Text { masked: false },
+                    });
+                    rows.push(RenderedRow {
+                        id: RowId::HostArchiveSha256,
+                        label: "Host Archive SHA-256 (opt)".into(),
+                        value: self.host.archive_sha256.clone(),
+                        kind: RowKind::Text { masked: false },
+                    });
+                    if self.host.deploy_mode == HostDeployMode::Local {
+                        rows.push(RenderedRow {
                             id: RowId::HostFromSource,
-                            label: "Build Host from Source".into(),
-                            value: self.host.from_source.to_string(),
+                            label: "Build Host From Source".into(),
+                            value: yes_no(self.host.from_source).into(),
                             kind: RowKind::ToggleOrCycle,
-                        },
-                        RenderedRow {
-                            id: RowId::HostClipboard,
-                            label: "Clipboard".into(),
-                            value: self.host.enable_clipboard.to_string(),
+                        });
+                    }
+                    rows.push(RenderedRow {
+                        id: RowId::HostClipboard,
+                        label: "Clipboard Sync".into(),
+                        value: yes_no(self.host.enable_clipboard).into(),
+                        kind: RowKind::ToggleOrCycle,
+                    });
+                    rows.push(RenderedRow {
+                        id: RowId::HostFileTransfer,
+                        label: "File Transfer".into(),
+                        value: yes_no(self.host.enable_file_transfer).into(),
+                        kind: RowKind::ToggleOrCycle,
+                    });
+                    rows.push(RenderedRow {
+                        id: RowId::HostNativeFileClipboard,
+                        label: "Native File Clipboard".into(),
+                        value: yes_no(self.host.enable_native_file_clipboard).into(),
+                        kind: RowKind::ToggleOrCycle,
+                    });
+                    rows.push(RenderedRow {
+                        id: RowId::HostMic,
+                        label: "Microphone Passthrough".into(),
+                        value: yes_no(self.host.enable_mic).into(),
+                        kind: RowKind::ToggleOrCycle,
+                    });
+                    if self.host.profile != HostProfileKind::WindowsHost {
+                        rows.push(RenderedRow {
+                            id: RowId::HostStorageTools,
+                            label: tr(self.lang, "lbl_storage_tools").into(),
+                            value: yes_no(self.host.include_storage_tools).into(),
                             kind: RowKind::ToggleOrCycle,
-                        },
-                        RenderedRow {
-                            id: RowId::HostFileTransfer,
-                            label: "File Transfer".into(),
-                            value: self.host.enable_file_transfer.to_string(),
+                        });
+                    }
+                    if self.host.profile.is_virtual_linux() {
+                        rows.push(RenderedRow {
+                            id: RowId::HostDualDisplay,
+                            label: "Install Both Wayland & X11".into(),
+                            value: yes_no(self.host.enable_dual_display).into(),
                             kind: RowKind::ToggleOrCycle,
-                        },
-                        RenderedRow {
-                            id: RowId::HostNativeFileClipboard,
-                            label: "File Copy/Paste".into(),
-                            value: self.host.enable_native_file_clipboard.to_string(),
+                        });
+                        rows.push(RenderedRow {
+                            id: RowId::HostDesktopPrivileges,
+                            label: "Desktop Privileges".into(),
+                            value: desktop_privileges_label(self.host.desktop_privileges).into(),
                             kind: RowKind::ToggleOrCycle,
-                        },
-                        RenderedRow {
-                            id: RowId::HostMic,
-                            label: "Mic 48002".into(),
-                            value: self.host.enable_mic.to_string(),
-                            kind: RowKind::ToggleOrCycle,
-                        },
-                    ]);
+                        });
+                    }
                 }
                 rows.push(RenderedRow {
                     id: RowId::HostPreview,
                     label: tr(self.lang, "btn_preview").into(),
-                    value: "[Modal]".into(),
+                    value: "[Action]".into(),
                     kind: RowKind::Action(TuiAction::HostPreview),
                 });
                 rows.push(RenderedRow {
@@ -560,141 +638,157 @@ impl TuiApp {
                 rows.push(RenderedRow {
                     id: RowId::HostDeploy,
                     label: tr(self.lang, "btn_deploy_host").into(),
-                    value: "[Confirm]".into(),
+                    value: "[Confirm & Run]".into(),
                     kind: RowKind::Action(TuiAction::HostDeploy),
                 });
+                if self.last_action.as_ref().is_some_and(|r| {
+                    !r.dry_run
+                        && !r.elevated_applied
+                        && (!r.elevated_commands.is_empty() || r.terminal_launcher_path.is_some())
+                }) {
+                    rows.push(RenderedRow {
+                        id: RowId::HostRetrySudo,
+                        label: tr(self.lang, "btn_sudo_exec").into(),
+                        value: "[Elevate / Terminal]".into(),
+                        kind: RowKind::Action(TuiAction::HostRetrySudo),
+                    });
+                }
             }
             UiTab::VerifyPair => {
-                rows.extend([
-                    RenderedRow {
-                        id: RowId::VerifyHost,
-                        label: "Host LAN IP / Hostname".into(),
-                        value: self.probe_pair.host.clone(),
-                        kind: RowKind::Text { masked: false },
-                    },
-                    RenderedRow {
-                        id: RowId::VerifySshTarget,
-                        label: "SSH Target".into(),
-                        value: self.probe_pair.ssh_target.clone(),
-                        kind: RowKind::Text { masked: false },
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyControllerIp,
-                        label: "Controller IP (47989)".into(),
-                        value: self.probe_pair.controller_ip.clone(),
-                        kind: RowKind::Text { masked: false },
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyFirewall,
-                        label: "Firewall Backend".into(),
-                        value: format!("{:?}", self.probe_pair.firewall_backend),
-                        kind: RowKind::ToggleOrCycle,
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyRequirePqSsh,
-                        label: "Require PQ SSH".into(),
-                        value: self.probe_pair.require_pq_ssh.to_string(),
-                        kind: RowKind::ToggleOrCycle,
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyExecuteSudoFw,
-                        label: "sudo -n for 47989".into(),
-                        value: self.probe_pair.execute_sudo_firewall.to_string(),
-                        kind: RowKind::ToggleOrCycle,
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyProbeBtn,
-                        label: tr(self.lang, "btn_probe").into(),
-                        value: "[Action]".into(),
-                        kind: RowKind::Action(TuiAction::ProbeHost),
-                    },
-                ]);
-                if self
-                    .probe_report
-                    .as_ref()
-                    .is_some_and(|r| r.verdict == HostProbeVerdict::HostNotInstalledOrUnreachable)
-                {
+                rows.push(RenderedRow {
+                    id: RowId::VerifyHost,
+                    label: "Host IP / Hostname".into(),
+                    value: self.probe_pair.host.clone(),
+                    kind: RowKind::Text { masked: false },
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifySshTarget,
+                    label: "SSH Target (for FP & tunnel)".into(),
+                    value: self.probe_pair.ssh_target.clone(),
+                    kind: RowKind::Text { masked: false },
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyControllerIp,
+                    label: "Controller IP".into(),
+                    value: self.probe_pair.controller_ip.clone(),
+                    kind: RowKind::Text { masked: false },
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyFirewall,
+                    label: "Firewall Backend".into(),
+                    value: format!("{:?}", self.probe_pair.firewall_backend),
+                    kind: RowKind::ToggleOrCycle,
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyRequirePqSsh,
+                    label: "Require PQ SSH".into(),
+                    value: yes_no(self.probe_pair.require_pq_ssh).into(),
+                    kind: RowKind::ToggleOrCycle,
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyStrictSshHostKey,
+                    label: "Strict SSH Host Key".into(),
+                    value: yes_no(self.probe_pair.strict_ssh_host_key).into(),
+                    kind: RowKind::ToggleOrCycle,
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyExecuteSudoFw,
+                    label: "Auto sudo open/close 47989/tcp".into(),
+                    value: yes_no(self.probe_pair.execute_sudo_firewall).into(),
+                    kind: RowKind::ToggleOrCycle,
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyProbeBtn,
+                    label: tr(self.lang, "btn_probe").into(),
+                    value: "[Action]".into(),
+                    kind: RowKind::Action(TuiAction::ProbeHost),
+                });
+                if matches!(
+                    self.probe_report.as_ref().map(|r| &r.verdict),
+                    Some(
+                        HostProbeVerdict::HostNotInstalledOrUnreachable
+                            | HostProbeVerdict::InsecureConfiguration
+                    )
+                ) {
                     rows.push(RenderedRow {
                         id: RowId::VerifyDeployMissingBtn,
                         label: tr(self.lang, "btn_deploy_missing").into(),
-                        value: "[Jump Host]".into(),
+                        value: "[Go to Host Tab]".into(),
                         kind: RowKind::Action(TuiAction::DeployMissingServer),
                     });
                 }
-                rows.extend([
-                    RenderedRow {
-                        id: RowId::VerifyOpenPairingBtn,
-                        label: tr(self.lang, "btn_open_pair").into(),
-                        value: "[Action]".into(),
-                        kind: RowKind::Action(TuiAction::OpenPairing),
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyPin,
-                        label: "Moonlight PIN (4 digits)".into(),
-                        value: self.probe_pair.pin.clone(),
-                        kind: RowKind::Text { masked: false },
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyClientName,
-                        label: "Client Name".into(),
-                        value: self.probe_pair.client_name.clone(),
-                        kind: RowKind::Text { masked: false },
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyAdminUser,
-                        label: "Sunshine Admin User".into(),
-                        value: self.probe_pair.admin_user.clone(),
-                        kind: RowKind::Text { masked: false },
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyAdminPass,
-                        label: "Admin Password (ephemeral)".into(),
-                        value: "*".repeat(self.probe_pair.admin_pass.chars().count()),
-                        kind: RowKind::Text { masked: true },
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyPermClipRead,
-                        label: "Perm: clipboard_read".into(),
-                        value: self.probe_pair.perm_clipboard_read.to_string(),
-                        kind: RowKind::ToggleOrCycle,
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyPermClipWrite,
-                        label: "Perm: clipboard_write".into(),
-                        value: self.probe_pair.perm_clipboard_write.to_string(),
-                        kind: RowKind::ToggleOrCycle,
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyPermFileUpload,
-                        label: "Perm: file_upload".into(),
-                        value: self.probe_pair.perm_file_upload.to_string(),
-                        kind: RowKind::ToggleOrCycle,
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyPermFileDownload,
-                        label: "Perm: file_download".into(),
-                        value: self.probe_pair.perm_file_download.to_string(),
-                        kind: RowKind::ToggleOrCycle,
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyPermMic,
-                        label: "Perm: mic".into(),
-                        value: self.probe_pair.perm_mic.to_string(),
-                        kind: RowKind::ToggleOrCycle,
-                    },
-                    RenderedRow {
-                        id: RowId::VerifySubmitPinBtn,
-                        label: tr(self.lang, "btn_submit_pin").into(),
-                        value: "[Action]".into(),
-                        kind: RowKind::Action(TuiAction::SubmitPin),
-                    },
-                    RenderedRow {
-                        id: RowId::VerifyClosePairingBtn,
-                        label: tr(self.lang, "btn_close_pair").into(),
-                        value: "[Action]".into(),
-                        kind: RowKind::Action(TuiAction::ClosePairing),
-                    },
-                ]);
+                rows.push(RenderedRow {
+                    id: RowId::VerifyPin,
+                    label: "Moonlight PIN (4 digits)".into(),
+                    value: "*".repeat(self.probe_pair.pin.chars().count()),
+                    kind: RowKind::Text { masked: true },
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyClientName,
+                    label: "Client Display Name".into(),
+                    value: self.probe_pair.client_name.clone(),
+                    kind: RowKind::Text { masked: false },
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyAdminUser,
+                    label: "Sunshine Admin Username".into(),
+                    value: self.probe_pair.admin_user.clone(),
+                    kind: RowKind::Text { masked: false },
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyAdminPass,
+                    label: "Sunshine Admin Password".into(),
+                    value: "*".repeat(self.probe_pair.admin_pass.chars().count()),
+                    kind: RowKind::Text { masked: true },
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyPermClipRead,
+                    label: "Perm: clipboard_read".into(),
+                    value: yes_no(self.probe_pair.perm_clipboard_read).into(),
+                    kind: RowKind::ToggleOrCycle,
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyPermClipWrite,
+                    label: "Perm: clipboard_write".into(),
+                    value: yes_no(self.probe_pair.perm_clipboard_write).into(),
+                    kind: RowKind::ToggleOrCycle,
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyPermFileUpload,
+                    label: "Perm: file_upload".into(),
+                    value: yes_no(self.probe_pair.perm_file_upload).into(),
+                    kind: RowKind::ToggleOrCycle,
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyPermFileDownload,
+                    label: "Perm: file_download".into(),
+                    value: yes_no(self.probe_pair.perm_file_download).into(),
+                    kind: RowKind::ToggleOrCycle,
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyPermMic,
+                    label: "Perm: mic".into(),
+                    value: yes_no(self.probe_pair.perm_mic).into(),
+                    kind: RowKind::ToggleOrCycle,
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyOpenPairingBtn,
+                    label: tr(self.lang, "btn_open_pair").into(),
+                    value: "[Action]".into(),
+                    kind: RowKind::Action(TuiAction::OpenPairing),
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifySubmitPinBtn,
+                    label: tr(self.lang, "btn_submit_pin").into(),
+                    value: "[Action]".into(),
+                    kind: RowKind::Action(TuiAction::SubmitPin),
+                });
+                rows.push(RenderedRow {
+                    id: RowId::VerifyClosePairingBtn,
+                    label: tr(self.lang, "btn_close_pair").into(),
+                    value: "[Action]".into(),
+                    kind: RowKind::Action(TuiAction::ClosePairing),
+                });
             }
             UiTab::Uninstall => {
                 rows.extend([
@@ -719,25 +813,31 @@ impl TuiApp {
                     RenderedRow {
                         id: RowId::UninstallPurgeConfig,
                         label: "Purge configs/keys/certs".into(),
-                        value: self.uninstall.purge_config.to_string(),
+                        value: yes_no(self.uninstall.purge_config).into(),
                         kind: RowKind::ToggleOrCycle,
                     },
                     RenderedRow {
                         id: RowId::UninstallRemoveFirewall,
                         label: "Remove SDS firewall rules".into(),
-                        value: self.uninstall.remove_firewall.to_string(),
+                        value: yes_no(self.uninstall.remove_firewall).into(),
                         kind: RowKind::ToggleOrCycle,
                     },
                     RenderedRow {
                         id: RowId::UninstallRequirePqSsh,
                         label: "Require PQ SSH".into(),
-                        value: self.uninstall.require_pq_ssh.to_string(),
+                        value: yes_no(self.uninstall.require_pq_ssh).into(),
+                        kind: RowKind::ToggleOrCycle,
+                    },
+                    RenderedRow {
+                        id: RowId::UninstallStrictSshHostKey,
+                        label: "Strict SSH Host Key".into(),
+                        value: yes_no(self.uninstall.strict_ssh_host_key).into(),
                         kind: RowKind::ToggleOrCycle,
                     },
                     RenderedRow {
                         id: RowId::UninstallExecuteSudo,
                         label: "Execute sudo -n".into(),
-                        value: self.uninstall.execute_sudo.to_string(),
+                        value: yes_no(self.uninstall.execute_sudo).into(),
                         kind: RowKind::ToggleOrCycle,
                     },
                     RenderedRow {
@@ -756,6 +856,14 @@ impl TuiApp {
             }
         }
         rows
+    }
+
+    fn clamped_index(&self, len: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            self.selected_idx.min(len - 1)
+        }
     }
 
     fn text_field_mut(&mut self, id: RowId) -> Option<&mut String> {
@@ -798,77 +906,115 @@ impl TuiApp {
                 self.client.scope = match self.client.scope {
                     InstallScope::User => InstallScope::System,
                     InstallScope::System => InstallScope::User,
-                }
+                };
             }
             RowId::ClientAutoDeps => self.client.auto_deps = !self.client.auto_deps,
             RowId::ClientAllowUnnotarized => {
-                self.client.allow_unnotarized = !self.client.allow_unnotarized
+                self.client.allow_unnotarized = !self.client.allow_unnotarized;
             }
-            RowId::HostDeployMode => self.host.deploy_mode = self.host.deploy_mode.toggle(),
-            RowId::HostProfile => self.host.profile = cycle_profile(self.host.profile),
+            RowId::HostDeployMode => {
+                self.host.deploy_mode = self.host.deploy_mode.toggle();
+            }
+            RowId::HostProfile => {
+                self.host.profile = cycle_profile(self.host.profile);
+                self.host.enable_dual_display = self.host.profile.default_dual_display();
+                if self.host.profile == HostProfileKind::WindowsHost {
+                    self.host.firewall_backend = crate::config_gen::FirewallBackend::Windows;
+                } else if self.host.firewall_backend == crate::config_gen::FirewallBackend::Windows
+                {
+                    self.host.firewall_backend = crate::config_gen::FirewallBackend::Auto;
+                }
+            }
             RowId::HostEncoder => self.host.encoder = cycle_encoder(self.host.encoder),
             RowId::HostFirewall => {
-                self.host.firewall_backend = cycle_firewall(self.host.firewall_backend)
+                self.host.firewall_backend = cycle_firewall(self.host.firewall_backend);
             }
             RowId::HostAutoDeps => self.host.auto_deps = !self.host.auto_deps,
             RowId::HostFromSource => self.host.from_source = !self.host.from_source,
-            RowId::HostClipboard => self.host.enable_clipboard = !self.host.enable_clipboard,
+            RowId::HostClipboard => {
+                self.host.enable_clipboard = !self.host.enable_clipboard;
+            }
             RowId::HostFileTransfer => {
-                self.host.enable_file_transfer = !self.host.enable_file_transfer
+                self.host.enable_file_transfer = !self.host.enable_file_transfer;
             }
             RowId::HostNativeFileClipboard => {
-                self.host.enable_native_file_clipboard = !self.host.enable_native_file_clipboard
+                self.host.enable_native_file_clipboard = !self.host.enable_native_file_clipboard;
             }
             RowId::HostMic => self.host.enable_mic = !self.host.enable_mic,
+            RowId::HostStorageTools => {
+                self.host.include_storage_tools = !self.host.include_storage_tools;
+            }
+            RowId::HostDualDisplay => {
+                self.host.enable_dual_display = !self.host.enable_dual_display;
+            }
+            RowId::HostDesktopPrivileges => {
+                self.host.desktop_privileges =
+                    cycle_desktop_privileges(self.host.desktop_privileges);
+            }
             RowId::HostRequirePqSsh => self.host.require_pq_ssh = !self.host.require_pq_ssh,
+            RowId::HostStrictSshHostKey => {
+                self.host.strict_ssh_host_key = !self.host.strict_ssh_host_key;
+            }
             RowId::HostExecuteSudo => self.host.execute_sudo = !self.host.execute_sudo,
             RowId::VerifyFirewall => {
-                self.probe_pair.firewall_backend = cycle_firewall(self.probe_pair.firewall_backend)
+                self.probe_pair.firewall_backend = cycle_firewall(self.probe_pair.firewall_backend);
             }
             RowId::VerifyRequirePqSsh => {
-                self.probe_pair.require_pq_ssh = !self.probe_pair.require_pq_ssh
+                self.probe_pair.require_pq_ssh = !self.probe_pair.require_pq_ssh;
+            }
+            RowId::VerifyStrictSshHostKey => {
+                self.probe_pair.strict_ssh_host_key = !self.probe_pair.strict_ssh_host_key;
             }
             RowId::VerifyExecuteSudoFw => {
-                self.probe_pair.execute_sudo_firewall = !self.probe_pair.execute_sudo_firewall
+                self.probe_pair.execute_sudo_firewall = !self.probe_pair.execute_sudo_firewall;
             }
             RowId::VerifyPermClipRead => {
-                self.probe_pair.perm_clipboard_read = !self.probe_pair.perm_clipboard_read
+                self.probe_pair.perm_clipboard_read = !self.probe_pair.perm_clipboard_read;
             }
             RowId::VerifyPermClipWrite => {
-                self.probe_pair.perm_clipboard_write = !self.probe_pair.perm_clipboard_write
+                self.probe_pair.perm_clipboard_write = !self.probe_pair.perm_clipboard_write;
             }
             RowId::VerifyPermFileUpload => {
-                self.probe_pair.perm_file_upload = !self.probe_pair.perm_file_upload
+                self.probe_pair.perm_file_upload = !self.probe_pair.perm_file_upload;
             }
             RowId::VerifyPermFileDownload => {
-                self.probe_pair.perm_file_download = !self.probe_pair.perm_file_download
+                self.probe_pair.perm_file_download = !self.probe_pair.perm_file_download;
             }
             RowId::VerifyPermMic => self.probe_pair.perm_mic = !self.probe_pair.perm_mic,
             RowId::UninstallComponent => {
-                self.uninstall.component = self.uninstall.component.cycle()
+                self.uninstall.component = self.uninstall.component.cycle();
             }
             RowId::UninstallPurgeConfig => {
-                self.uninstall.purge_config = !self.uninstall.purge_config
+                self.uninstall.purge_config = !self.uninstall.purge_config;
             }
             RowId::UninstallRemoveFirewall => {
-                self.uninstall.remove_firewall = !self.uninstall.remove_firewall
+                self.uninstall.remove_firewall = !self.uninstall.remove_firewall;
             }
             RowId::UninstallRequirePqSsh => {
-                self.uninstall.require_pq_ssh = !self.uninstall.require_pq_ssh
+                self.uninstall.require_pq_ssh = !self.uninstall.require_pq_ssh;
+            }
+            RowId::UninstallStrictSshHostKey => {
+                self.uninstall.strict_ssh_host_key = !self.uninstall.strict_ssh_host_key;
             }
             RowId::UninstallExecuteSudo => {
-                self.uninstall.execute_sudo = !self.uninstall.execute_sudo
+                self.uninstall.execute_sudo = !self.uninstall.execute_sudo;
             }
             _ => {}
         }
     }
+}
 
-    fn clamped_index(&self, len: usize) -> usize {
-        if len == 0 {
-            0
-        } else {
-            self.selected_idx.min(len - 1)
-        }
+impl Drop for TuiApp {
+    fn drop(&mut self) {
+        self.clear_all_secrets();
+    }
+}
+
+fn yes_no(val: bool) -> &'static str {
+    if val {
+        "[x] true"
+    } else {
+        "[ ] false"
     }
 }
 
@@ -912,6 +1058,10 @@ enum WorkerMsg {
     SubmitPin(Result<(bool, Option<String>, Vec<String>, String), String>),
     ClosePairing(Result<ClosePairingResponse, String>),
     Uninstall(Result<UninstallResult, String>),
+    PairingFwRetry(
+        PendingSudoAction,
+        Result<(ElevationOutcome, Option<String>), String>,
+    ),
 }
 
 struct WorkerCtx {
@@ -960,7 +1110,9 @@ pub fn run_tui(repo_root: Option<PathBuf>) -> Result<(), String> {
 
         if event::poll(Duration::from_millis(80)).map_err(|e| format!("TUI poll error: {e}"))? {
             if let Event::Key(key) = event::read().map_err(|e| format!("TUI read error: {e}"))? {
-                handle_key_event(&mut app, &ctx, key);
+                if key.kind == KeyEventKind::Press {
+                    handle_key_event(&mut app, &mut ctx, key);
+                }
             }
         }
     }
@@ -976,9 +1128,9 @@ fn drain_worker_messages(app: &mut TuiApp, ctx: &mut WorkerCtx) {
                 app.push_log(format!("[{}:{}] {}", ev.level, ev.step, ev.message));
                 app.status_line = format!("[{}] {}", ev.step, ev.message);
             }
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
                 app.push_log(format!(
-                    "[warn] skipped {n} log event(s) during high log throughput"
+                    "[warn:log] Skipped {skipped} intermediate log events"
                 ));
             }
             Err(_) => break,
@@ -1023,11 +1175,49 @@ fn drain_worker_messages(app: &mut TuiApp, ctx: &mut WorkerCtx) {
                 if let Some(p) = &res.probe_report {
                     app.probe_report = Some(p.clone());
                 }
+                if res.elevated_applied {
+                    if let Some(ref mut prompt) = app.sudo_prompt {
+                        prompt.clear_secret();
+                    }
+                    app.sudo_prompt = None;
+                } else if res.needs_sudo_prompt && !res.dry_run {
+                    let existing_cmds = app
+                        .sudo_prompt
+                        .as_ref()
+                        .map(|p| p.commands_summary.clone())
+                        .unwrap_or_default();
+                    let cmds = if res.elevated_commands.is_empty() {
+                        existing_cmds
+                    } else {
+                        res.elevated_commands.clone()
+                    };
+                    app.sudo_prompt = Some(SudoPromptState {
+                        action: match app.host.deploy_mode {
+                            HostDeployMode::Local => PendingSudoAction::HostLocal,
+                            HostDeployMode::Ssh => PendingSudoAction::HostSsh,
+                        },
+                        target_label: res.sudo_target_label.clone().unwrap_or_else(|| {
+                            match app.host.deploy_mode {
+                                HostDeployMode::Local => "localhost".into(),
+                                HostDeployMode::Ssh => app.host.ssh_target.clone(),
+                            }
+                        }),
+                        commands_summary: cmds,
+                        script_path: res.elevation_script_path.clone(),
+                        launcher_path: res.terminal_launcher_path.clone(),
+                        error_message: res.auth_error.clone(),
+                        password_input: String::new(),
+                    });
+                }
                 app.last_action = Some(res);
             }
             WorkerMsg::Action(Err(e)) => {
                 app.status_line = format!("Action error: {e}");
                 app.push_log(format!("[error] {e}"));
+                if let Some(ref mut prompt) = app.sudo_prompt {
+                    prompt.clear_secret();
+                    prompt.error_message = Some(e);
+                }
             }
             WorkerMsg::Probe(Ok(rep)) => {
                 let summary = format!(
@@ -1048,43 +1238,69 @@ fn drain_worker_messages(app: &mut TuiApp, ctx: &mut WorkerCtx) {
             }
             WorkerMsg::OpenPairing(Ok(open)) => {
                 app.pairing_status = Some(format!(
-                    "Tunnel 127.0.0.1:{} ready | SHA-256={} ({})",
+                    "Tunnel localhost:{} ready | FP={:?} ({})",
                     open.local_tunnel_port,
                     open.cert_sha256_hex,
                     open.open_firewall_commands.join("; ")
                 ));
+                if open.needs_sudo_prompt && !open.open_firewall_commands.is_empty() {
+                    app.sudo_prompt = Some(SudoPromptState {
+                        action: PendingSudoAction::OpenPairingFirewall,
+                        target_label: app.probe_pair.ssh_target.clone(),
+                        commands_summary: open.open_firewall_commands.clone(),
+                        script_path: None,
+                        launcher_path: open.terminal_launcher_path.clone(),
+                        error_message: open.auth_error.clone(),
+                        password_input: String::new(),
+                    });
+                }
                 app.pairing_open = Some(open);
                 app.status_line = "Pairing tunnel open; enter PIN + admin creds".into();
             }
             WorkerMsg::OpenPairing(Err(e)) => {
-                app.status_line = format!("Open pairing error: {e}");
+                app.pairing_status = Some(format!("Open tunnel failed: {e}"));
+                app.status_line = format!("Open tunnel failed: {e}");
                 app.push_log(format!("[error] {e}"));
             }
-            WorkerMsg::SubmitPin(Ok((paired, uuid, perms, message))) => {
-                app.probe_pair.clear_secrets();
-                app.pairing_status = Some(format!(
-                    "paired={paired} | uuid={uuid:?} | perms={perms:?} | {message}"
-                ));
-                app.status_line = message;
+            WorkerMsg::SubmitPin(Ok((paired, uuid, perms, msg))) => {
+                let s = format!("Paired={paired} | UUID={uuid:?} | Perms={perms:?} | {msg}");
+                app.pairing_status = Some(s.clone());
+                app.status_line = msg;
+                app.push_log(format!("[pair] {s}"));
             }
             WorkerMsg::SubmitPin(Err(e)) => {
-                app.probe_pair.clear_secrets();
-                app.status_line = format!("Submit PIN error: {e}");
+                app.pairing_status = Some(format!("Submit PIN failed: {e}"));
+                app.status_line = format!("Submit PIN failed: {e}");
                 app.push_log(format!("[error] {e}"));
             }
-            WorkerMsg::ClosePairing(Ok(close)) => {
+            WorkerMsg::ClosePairing(Ok(c)) => {
                 app.pairing_open = None;
-                app.pairing_status = Some(format!(
-                    "Closed tunnel | 47989_closed={}",
-                    close.firewall_closed_automatically
-                ));
-                if let Some(pr) = close.post_lockdown_probe {
-                    app.probe_report = Some(pr);
+                let s = format!(
+                    "Closed tunnel | 47989 auto-closed={} | {}",
+                    c.firewall_closed_automatically,
+                    c.close_firewall_commands.join("; ")
+                );
+                app.pairing_status = Some(s.clone());
+                app.status_line = "Pairing session closed".into();
+                app.push_log(format!("[pair] {s}"));
+                if c.needs_sudo_prompt && !c.close_firewall_commands.is_empty() {
+                    app.sudo_prompt = Some(SudoPromptState {
+                        action: PendingSudoAction::ClosePairingFirewall,
+                        target_label: app.probe_pair.ssh_target.clone(),
+                        commands_summary: c.close_firewall_commands.clone(),
+                        script_path: None,
+                        launcher_path: c.terminal_launcher_path.clone(),
+                        error_message: c.auth_error.clone(),
+                        password_input: String::new(),
+                    });
                 }
-                app.status_line = "Pairing lockdown finalized".into();
+                if let Some(p) = c.post_lockdown_probe {
+                    app.probe_report = Some(p);
+                }
             }
             WorkerMsg::ClosePairing(Err(e)) => {
-                app.status_line = format!("Close pairing error: {e}");
+                app.pairing_status = Some(format!("Close error: {e}"));
+                app.status_line = format!("Close error: {e}");
                 app.push_log(format!("[error] {e}"));
             }
             WorkerMsg::Uninstall(Ok(res)) => {
@@ -1096,19 +1312,101 @@ fn drain_worker_messages(app: &mut TuiApp, ctx: &mut WorkerCtx) {
                 app.status_line = format!("Uninstall error: {e}");
                 app.push_log(format!("[error] {e}"));
             }
+            WorkerMsg::PairingFwRetry(action, res) => match res {
+                Ok((outcome, launcher)) if outcome.applied => {
+                    if let Some(ref mut prompt) = app.sudo_prompt {
+                        prompt.clear_secret();
+                    }
+                    app.sudo_prompt = None;
+                    let _ = launcher;
+                    let msg = if action == PendingSudoAction::ClosePairingFirewall {
+                        "47989/tcp closed via sudo cleanly"
+                    } else {
+                        "47989/tcp opened for pairing via sudo cleanly"
+                    };
+                    app.pairing_status = Some(msg.into());
+                    app.status_line = "Pairing firewall updated".into();
+                    app.push_log(format!("[pair] {msg}"));
+                    if action == PendingSudoAction::ClosePairingFirewall {
+                        dispatch_probe(app, ctx);
+                    }
+                }
+                Ok((outcome, launcher)) => {
+                    if let Some(ref mut prompt) = app.sudo_prompt {
+                        prompt.clear_secret();
+                        if launcher.is_some() {
+                            prompt.launcher_path = launcher;
+                        }
+                        prompt.error_message = outcome.auth_error.or_else(|| {
+                            Some("Sudo authentication failed; retry or launch Terminal".into())
+                        });
+                    }
+                }
+                Err(e) => {
+                    app.status_line = format!("Pairing firewall error: {e}");
+                    app.push_log(format!("[error] {e}"));
+                    if let Some(ref mut prompt) = app.sudo_prompt {
+                        prompt.clear_secret();
+                        prompt.error_message = Some(e);
+                    }
+                }
+            },
         }
     }
 }
 
-fn handle_key_event(app: &mut TuiApp, ctx: &WorkerCtx, key: KeyEvent) {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+enum KeyDispatch {
+    Consumed,
+    Action(TuiAction),
+    Confirm(PendingConfirmation),
+    SudoSubmit,
+    SudoLaunchTerminal(String),
+}
+
+/// Processes non-async key events directly on `TuiApp` (ignoring KeyRelease/Repeat events).
+pub fn handle_tui_key_for_test(app: &mut TuiApp, key: KeyEvent) {
+    match handle_key_state(app, key) {
+        KeyDispatch::Consumed
+        | KeyDispatch::Confirm(_)
+        | KeyDispatch::SudoSubmit
+        | KeyDispatch::SudoLaunchTerminal(_) => {}
+        KeyDispatch::Action(TuiAction::GoClient) => {
+            app.tab = UiTab::Client;
+            app.selected_idx = 0;
+        }
+        KeyDispatch::Action(TuiAction::GoHost) => {
+            app.tab = UiTab::Host;
+            app.selected_idx = 0;
+        }
+        KeyDispatch::Action(TuiAction::GoVerify) => {
+            app.tab = UiTab::VerifyPair;
+            app.selected_idx = 0;
+        }
+        KeyDispatch::Action(TuiAction::GoUninstall) => {
+            app.tab = UiTab::Uninstall;
+            app.selected_idx = 0;
+        }
+        KeyDispatch::Action(TuiAction::HostToggleAdvanced) => {
+            app.host.show_advanced = !app.host.show_advanced;
+        }
+        KeyDispatch::Action(_) => {}
+    }
+}
+
+fn handle_key_state(app: &mut TuiApp, key: KeyEvent) -> KeyDispatch {
+    if key.kind != KeyEventKind::Press {
+        return KeyDispatch::Consumed;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
+        app.clear_all_secrets();
         app.should_quit = true;
-        return;
+        return KeyDispatch::Consumed;
     }
 
     if app.preview_bundle.is_some() {
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
+            KeyCode::Esc | KeyCode::Char('q') => {
                 app.preview_bundle = None;
                 app.preview_scroll = 0;
             }
@@ -1126,32 +1424,58 @@ fn handle_key_event(app: &mut TuiApp, ctx: &WorkerCtx, key: KeyEvent) {
             }
             _ => {}
         }
-        return;
+        return KeyDispatch::Consumed;
+    }
+
+    if let Some(ref mut prompt) = app.sudo_prompt {
+        match key.code {
+            KeyCode::Esc => {
+                prompt.clear_secret();
+                app.sudo_prompt = None;
+            }
+            KeyCode::F(4) => {
+                if let Some(path) = prompt.launcher_path.clone() {
+                    return KeyDispatch::SudoLaunchTerminal(path);
+                }
+            }
+            KeyCode::Char('t') | KeyCode::Char('T')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                if let Some(path) = prompt.launcher_path.clone() {
+                    return KeyDispatch::SudoLaunchTerminal(path);
+                }
+            }
+            KeyCode::Char('u') | KeyCode::Char('U')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                prompt.clear_secret();
+            }
+            KeyCode::Backspace => {
+                prompt.password_input.pop();
+            }
+            KeyCode::Enter => {
+                return KeyDispatch::SudoSubmit;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                prompt.password_input.push(c);
+            }
+            _ => {}
+        }
+        return KeyDispatch::Consumed;
     }
 
     if let Some(confirm) = app.pending_confirm {
         match key.code {
-            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
-                app.pending_confirm = None;
-                match confirm {
-                    PendingConfirmation::InstallDeps => dispatch_deps_install(app, ctx, false),
-                    PendingConfirmation::InstallClient => {
-                        dispatch_client_install(app, ctx, false);
-                    }
-                    PendingConfirmation::InstallHostLocal => dispatch_host_local(app, ctx, false),
-                    PendingConfirmation::DeployHostSsh => dispatch_host_ssh(app, ctx, false),
-                    PendingConfirmation::Uninstall | PendingConfirmation::UninstallPurge => {
-                        dispatch_uninstall(app, ctx, false);
-                    }
-                }
-            }
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
                 app.pending_confirm = None;
-                app.status_line = "Cancelled".into();
+            }
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                app.pending_confirm = None;
+                return KeyDispatch::Confirm(confirm);
             }
             _ => {}
         }
-        return;
+        return KeyDispatch::Consumed;
     }
 
     let rows = app.current_rows();
@@ -1160,8 +1484,15 @@ fn handle_key_event(app: &mut TuiApp, ctx: &WorkerCtx, key: KeyEvent) {
     if app.editing {
         if let Some(row) = rows.get(idx) {
             match key.code {
-                KeyCode::Enter | KeyCode::Esc => {
+                KeyCode::Esc | KeyCode::Enter => {
                     app.editing = false;
+                }
+                KeyCode::Char('u') | KeyCode::Char('U')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    if let Some(buf) = app.text_field_mut(row.id) {
+                        crate::elevation::zeroize_string(buf);
+                    }
                 }
                 KeyCode::Backspace => {
                     if let Some(buf) = app.text_field_mut(row.id) {
@@ -1178,11 +1509,14 @@ fn handle_key_event(app: &mut TuiApp, ctx: &WorkerCtx, key: KeyEvent) {
         } else {
             app.editing = false;
         }
-        return;
+        return KeyDispatch::Consumed;
     }
 
     match key.code {
-        KeyCode::Char('q') => app.should_quit = true,
+        KeyCode::Char('q') => {
+            app.clear_all_secrets();
+            app.should_quit = true;
+        }
         KeyCode::F(2) => app.lang = app.lang.toggle(),
         KeyCode::Tab | KeyCode::Right => {
             app.tab = app.tab.next();
@@ -1207,7 +1541,7 @@ fn handle_key_event(app: &mut TuiApp, ctx: &WorkerCtx, key: KeyEvent) {
                     RowKind::ToggleOrCycle => {
                         app.toggle_row(row.id);
                     }
-                    RowKind::Action(action) => run_tui_action(app, ctx, action),
+                    RowKind::Action(action) => return KeyDispatch::Action(action),
                 }
             }
         }
@@ -1222,6 +1556,36 @@ fn handle_key_event(app: &mut TuiApp, ctx: &WorkerCtx, key: KeyEvent) {
             app.selected_idx = 0;
         }
         _ => {}
+    }
+    KeyDispatch::Consumed
+}
+
+fn handle_key_event(app: &mut TuiApp, ctx: &mut WorkerCtx, key: KeyEvent) {
+    match handle_key_state(app, key) {
+        KeyDispatch::Consumed => {}
+        KeyDispatch::Action(action) => run_tui_action(app, ctx, action),
+        KeyDispatch::Confirm(confirm) => match confirm {
+            PendingConfirmation::InstallDeps => dispatch_deps_install(app, ctx, false),
+            PendingConfirmation::InstallClient => dispatch_client_install(app, ctx, false),
+            PendingConfirmation::InstallHostLocal => dispatch_host_local(app, ctx, false),
+            PendingConfirmation::DeployHostSsh => dispatch_host_ssh(app, ctx, false),
+            PendingConfirmation::Uninstall | PendingConfirmation::UninstallPurge => {
+                dispatch_uninstall(app, ctx, false);
+            }
+        },
+        KeyDispatch::SudoSubmit => dispatch_sudo_submit(app, ctx),
+        KeyDispatch::SudoLaunchTerminal(path_str) => {
+            match launch_terminal_script(Path::new(&path_str)) {
+                Ok(msg) => {
+                    app.status_line = msg.clone();
+                    app.push_log(format!("[terminal] {msg}"));
+                }
+                Err(e) => {
+                    app.status_line = format!("Terminal launch failed: {e}");
+                    app.push_log(format!("[error] {e}"));
+                }
+            }
+        }
     }
 }
 
@@ -1299,8 +1663,8 @@ fn run_tui_action(app: &mut TuiApp, ctx: &WorkerCtx, action: TuiAction) {
         },
         TuiAction::HostDeploy => match app.host.deploy_mode {
             HostDeployMode::Local => {
-                let root = ctx.repo_root.as_ref().map(|p| p.display().to_string());
-                if let Err(e) = app.host.to_local_host_request(false, root) {
+                let repo_str = app.resolved_repo_root(ctx.repo_root.as_deref());
+                if let Err(e) = app.host.to_local_host_request(false, repo_str) {
                     app.status_line = e.clone();
                     app.push_log(format!("[validation] {e}"));
                 } else {
@@ -1318,13 +1682,17 @@ fn run_tui_action(app: &mut TuiApp, ctx: &WorkerCtx, action: TuiAction) {
         },
         TuiAction::ProbeHost => dispatch_probe(app, ctx),
         TuiAction::DeployMissingServer => {
-            app.host.deploy_mode = HostDeployMode::Ssh;
-            if let Some(ref rep) = app.probe_report {
-                app.host.host_ip = rep.host.clone();
+            if !app.probe_pair.host.trim().is_empty() {
+                app.host.host_ip = app.probe_pair.host.clone();
             }
             if !app.probe_pair.ssh_target.trim().is_empty() {
                 app.host.ssh_target = app.probe_pair.ssh_target.clone();
             }
+            if !app.probe_pair.controller_ip.trim().is_empty() {
+                app.host.controller_ip = app.probe_pair.controller_ip.clone();
+            }
+            app.host.strict_ssh_host_key = app.probe_pair.strict_ssh_host_key;
+            app.host.deploy_mode = HostDeployMode::Ssh;
             app.tab = UiTab::Host;
             app.selected_idx = 0;
         }
@@ -1344,6 +1712,7 @@ fn run_tui_action(app: &mut TuiApp, ctx: &WorkerCtx, action: TuiAction) {
                 });
             }
         }
+        TuiAction::HostRetrySudo => dispatch_staged_sudo_host(app, ctx, None),
     }
 }
 
@@ -1405,7 +1774,8 @@ fn dispatch_client_install(app: &mut TuiApp, ctx: &WorkerCtx, dry_run: bool) {
     let tx = ctx.tx.clone();
     let emit = ProgressEmitter::new(Some(ctx.events_tx.clone()));
     ctx.rt.spawn(async move {
-        let _ = tx.send(WorkerMsg::Action(install_client(&req, &emit).await));
+        let res = install_client(&req, &emit).await;
+        let _ = tx.send(WorkerMsg::Action(res));
     });
 }
 
@@ -1413,8 +1783,8 @@ fn dispatch_host_local(app: &mut TuiApp, ctx: &WorkerCtx, dry_run: bool) {
     if app.busy {
         return;
     }
-    let root = ctx.repo_root.as_ref().map(|p| p.display().to_string());
-    let req = match app.host.to_local_host_request(dry_run, root) {
+    let repo_str = app.resolved_repo_root(ctx.repo_root.as_deref());
+    let req = match app.host.to_local_host_request(dry_run, repo_str) {
         Ok(r) => r,
         Err(e) => {
             app.status_line = e.clone();
@@ -1426,7 +1796,8 @@ fn dispatch_host_local(app: &mut TuiApp, ctx: &WorkerCtx, dry_run: bool) {
     let tx = ctx.tx.clone();
     let emit = ProgressEmitter::new(Some(ctx.events_tx.clone()));
     ctx.rt.spawn(async move {
-        let _ = tx.send(WorkerMsg::Action(install_host_local(&req, &emit).await));
+        let res = install_host_local(&req, &emit).await;
+        let _ = tx.send(WorkerMsg::Action(res));
     });
 }
 
@@ -1446,8 +1817,107 @@ fn dispatch_host_ssh(app: &mut TuiApp, ctx: &WorkerCtx, dry_run: bool) {
     let tx = ctx.tx.clone();
     let emit = ProgressEmitter::new(Some(ctx.events_tx.clone()));
     ctx.rt.spawn(async move {
-        let _ = tx.send(WorkerMsg::Action(deploy_host_ssh(&req, &emit).await));
+        let res = deploy_host_ssh(&req, &emit).await;
+        let _ = tx.send(WorkerMsg::Action(res));
     });
+}
+
+fn dispatch_staged_sudo_host(app: &mut TuiApp, ctx: &WorkerCtx, sudo_pw: Option<SudoSecret>) {
+    if app.busy {
+        return;
+    }
+    let tx = ctx.tx.clone();
+    let emit = ProgressEmitter::new(Some(ctx.events_tx.clone()));
+    match app.host.deploy_mode {
+        HostDeployMode::Local => {
+            let repo_str = app.resolved_repo_root(ctx.repo_root.as_deref());
+            let req = match app.host.to_local_host_request(false, repo_str) {
+                Ok(r) => r,
+                Err(e) => {
+                    app.status_line = e.clone();
+                    app.push_log(format!("[validation] {e}"));
+                    return;
+                }
+            };
+            app.busy = true;
+            app.status_line = "Applying staged local elevated setup...".into();
+            ctx.rt.spawn(async move {
+                let res = apply_staged_elevated_local(
+                    &req.config.instance_name,
+                    req.config.profile,
+                    sudo_pw,
+                    &emit,
+                )
+                .await;
+                let _ = tx.send(WorkerMsg::Action(res));
+            });
+        }
+        HostDeployMode::Ssh => {
+            let req = match app.host.to_ssh_deploy_request(false) {
+                Ok(r) => r,
+                Err(e) => {
+                    app.status_line = e.clone();
+                    app.push_log(format!("[validation] {e}"));
+                    return;
+                }
+            };
+            app.busy = true;
+            app.status_line = "Applying staged remote sudo setup...".into();
+            ctx.rt.spawn(async move {
+                let res = apply_staged_elevated_ssh(&req, sudo_pw, &emit).await;
+                let _ = tx.send(WorkerMsg::Action(res));
+            });
+        }
+    }
+}
+
+fn dispatch_sudo_submit(app: &mut TuiApp, ctx: &WorkerCtx) {
+    if app.busy {
+        return;
+    }
+    let Some(mut prompt) = app.sudo_prompt.take() else {
+        return;
+    };
+    let raw_pw = std::mem::take(&mut prompt.password_input);
+    prompt.clear_secret();
+    let secret = SudoSecret::from_owned(raw_pw);
+    prompt.error_message = None;
+    let action = prompt.action;
+    let cmds = prompt.commands_summary.clone();
+    app.sudo_prompt = Some(prompt);
+
+    match action {
+        PendingSudoAction::HostLocal | PendingSudoAction::HostSsh => {
+            dispatch_staged_sudo_host(app, ctx, secret);
+        }
+        PendingSudoAction::OpenPairingFirewall | PendingSudoAction::ClosePairingFirewall => {
+            let ssh_target = app.probe_pair.ssh_target.clone();
+            let require_pq = app.probe_pair.require_pq_ssh;
+            let strict_host_key = app.probe_pair.strict_ssh_host_key;
+            let launcher_name = if action == PendingSudoAction::OpenPairingFirewall {
+                "ssh-pairing-open"
+            } else {
+                "ssh-pairing-close"
+            };
+            app.busy = true;
+            app.status_line = format!("Running firewall sudo on {ssh_target}...");
+            let tx = ctx.tx.clone();
+            let emit = ProgressEmitter::new(Some(ctx.events_tx.clone()));
+            ctx.rt.spawn(async move {
+                let (outcome, launcher) = run_pairing_firewall_ssh_with_auth(
+                    &ssh_target,
+                    require_pq,
+                    strict_host_key,
+                    &cmds,
+                    launcher_name,
+                    secret,
+                    &emit,
+                )
+                .await;
+                let _ = tx.send(WorkerMsg::PairingFwRetry(action, Ok((outcome, launcher))));
+            });
+        }
+    }
 }
 
 fn dispatch_probe(app: &mut TuiApp, ctx: &WorkerCtx) {
@@ -1465,7 +1935,8 @@ fn dispatch_probe(app: &mut TuiApp, ctx: &WorkerCtx) {
     app.busy = true;
     let tx = ctx.tx.clone();
     ctx.rt.spawn(async move {
-        let _ = tx.send(WorkerMsg::Probe(probe_host(&req).await));
+        let res = probe_host(&req).await;
+        let _ = tx.send(WorkerMsg::Probe(res));
     });
 }
 
@@ -1486,9 +1957,8 @@ fn dispatch_open_pairing(app: &mut TuiApp, ctx: &WorkerCtx) {
     let tx = ctx.tx.clone();
     let emit = ProgressEmitter::new(Some(ctx.events_tx.clone()));
     ctx.rt.spawn(async move {
-        let _ = tx.send(WorkerMsg::OpenPairing(
-            open_pairing_session(&mgr, &req, &emit).await,
-        ));
+        let res = open_pairing_session(&mgr, &req, &emit).await;
+        let _ = tx.send(WorkerMsg::OpenPairing(res));
     });
 }
 
@@ -1496,11 +1966,13 @@ fn dispatch_submit_pin(app: &mut TuiApp, ctx: &WorkerCtx) {
     if app.busy {
         return;
     }
-    let sid = app
-        .pairing_open
-        .as_ref()
-        .map(|o| o.session_id.clone())
-        .unwrap_or_default();
+    let sid = match &app.pairing_open {
+        Some(o) => o.session_id.clone(),
+        None => {
+            app.status_line = "Open a pairing tunnel first".into();
+            return;
+        }
+    };
     let req = match app.probe_pair.to_submit_pin_request(&sid) {
         Ok(r) => r,
         Err(e) => {
@@ -1509,7 +1981,9 @@ fn dispatch_submit_pin(app: &mut TuiApp, ctx: &WorkerCtx) {
             return;
         }
     };
+    // Immediately wipe credentials from TUI state after building request
     app.probe_pair.clear_secrets();
+
     app.busy = true;
     let mgr = ctx.pairing_mgr.clone();
     let tx = ctx.tx.clone();
@@ -1526,13 +2000,12 @@ fn dispatch_close_pairing(app: &mut TuiApp, ctx: &WorkerCtx) {
     if app.busy {
         return;
     }
-    let Some(open) = &app.pairing_open else {
-        app.status_line = "No active pairing session to close".into();
-        app.push_log("[pairing] No active pairing session open".into());
-        return;
+    let sid = match &app.pairing_open {
+        Some(o) => o.session_id.clone(),
+        None => return,
     };
     let req = ClosePairingRequest {
-        session_id: open.session_id.clone(),
+        session_id: sid,
         execute_sudo_firewall: app.probe_pair.execute_sudo_firewall,
         dry_run: false,
     };
@@ -1541,9 +2014,8 @@ fn dispatch_close_pairing(app: &mut TuiApp, ctx: &WorkerCtx) {
     let tx = ctx.tx.clone();
     let emit = ProgressEmitter::new(Some(ctx.events_tx.clone()));
     ctx.rt.spawn(async move {
-        let _ = tx.send(WorkerMsg::ClosePairing(
-            close_pairing_session(&mgr, &req, &emit).await,
-        ));
+        let res = close_pairing_session(&mgr, &req, &emit).await;
+        let _ = tx.send(WorkerMsg::ClosePairing(res));
     });
 }
 
@@ -1625,8 +2097,10 @@ pub fn render_tui_frame(frame: &mut Frame, app: &TuiApp) {
     render_body(frame, app, root_chunks[2]);
     render_logs(frame, app, root_chunks[3]);
 
-    let help_text = if app.editing {
-        "EDIT MODE: type text | Backspace: erase | Enter / Esc: finish editing"
+    let help_text = if app.sudo_prompt.is_some() {
+        "SUDO MODAL: type password (masked) | Enter: execute sudo | Ctrl+T / F4: Run in Terminal | Esc: cancel"
+    } else if app.editing {
+        "EDIT MODE: type text | Ctrl+U: clear | Backspace: erase | Enter / Esc: finish"
     } else {
         "Tab/1-5: switch tab | Up/Down: select | Enter/Space: edit/toggle/run | F2: RU/EN | q: quit"
     };
@@ -1637,6 +2111,8 @@ pub fn render_tui_frame(frame: &mut Frame, app: &TuiApp) {
 
     if let Some(bundle) = &app.preview_bundle {
         render_preview_modal(frame, bundle, app.preview_scroll);
+    } else if let Some(prompt) = &app.sudo_prompt {
+        render_sudo_modal(frame, app.lang, prompt);
     } else if let Some(confirm) = app.pending_confirm {
         render_confirm_modal(frame, app, confirm);
     }
@@ -1658,59 +2134,143 @@ fn render_body(frame: &mut Frame, app: &TuiApp, area: Rect) {
             let cursor = if selected { "> " } else { "  " };
             let edit_suffix = if selected && app.editing { "_" } else { "" };
             let line = match row.kind {
-                RowKind::Action(_) => format!("{cursor}[ {} ] {}", row.label, row.value),
+                RowKind::Action(_) => format!("{cursor}[ {} ]", row.label),
                 RowKind::Text { .. } | RowKind::ToggleOrCycle => {
                     format!("{cursor}{}: {}{edit_suffix}", row.label, row.value)
                 }
             };
             let style = if selected {
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(if app.editing {
+                        Color::Green
+                    } else {
+                        Color::Yellow
+                    })
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
-            ListItem::new(Line::from(line)).style(style)
+            ListItem::new(line).style(style)
         })
         .collect();
 
-    let form_list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Controls & Form "),
-    );
+    let left_block = Block::default()
+        .borders(Borders::ALL)
+        .title("Controls / Fields");
     let mut list_state = ListState::default();
     if !rows.is_empty() {
         list_state.select(Some(idx));
     }
-    frame.render_stateful_widget(form_list, cols[0], &mut list_state);
+    frame.render_stateful_widget(List::new(items).block(left_block), cols[0], &mut list_state);
 
-    let detail_text = build_detail_text(app);
-    let details = Paragraph::new(detail_text).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Preflight / Deps / Details "),
-    );
-    frame.render_widget(details, cols[1]);
+    let detail_text = build_detail_panel_text(app);
+    let right_block = Block::default()
+        .borders(Borders::ALL)
+        .title("Diagnostics & Status");
+    let right = Paragraph::new(detail_text)
+        .block(right_block)
+        .wrap(Wrap { trim: true });
+    frame.render_widget(right, cols[1]);
 }
 
-fn build_detail_text(app: &TuiApp) -> String {
+fn build_detail_panel_text(app: &TuiApp) -> String {
     let mut out = String::new();
     match app.tab {
         UiTab::Overview => {
             let p = &app.preflight;
             out.push_str(&format!(
-                "OS: {} ({}) | Version: {}\nSSH: {:?} | PQ KEX: {}\nCargo: {} ({:?})\nRepo: {}\n",
-                p.os,
-                p.arch,
-                p.os_version,
-                p.ssh_version,
-                p.pq_ssh_supported,
-                p.cargo_available,
-                p.rustc_version,
+                "OS / Arch: {} / {} ({})\n",
+                p.os, p.arch, p.os_version
+            ));
+            out.push_str(&format!(
+                "Repo Root: {}\n",
                 p.repo_checkout
                     .as_ref()
-                    .map_or("not found", |r| r.root.as_str()),
+                    .map(|r| r.root.as_str())
+                    .unwrap_or("(not detected)")
+            ));
+            out.push_str(&format!(
+                "OpenSSH PQ: {} | {}\n",
+                p.pq_ssh_supported,
+                p.ssh_version.as_deref().unwrap_or("-")
+            ));
+            if let Some(lin) = &p.linux {
+                out.push_str(&format!(
+                    "Linux ({}): display={} | DRI={:?} | FW={}\nLinger={:?} | uinput(rw={}) | pkexec={}\n",
+                    lin.distro_family,
+                    lin.display_server,
+                    lin.render_devices,
+                    lin.firewall_backend,
+                    lin.linger_enabled,
+                    lin.uinput_rw,
+                    lin.pkexec_available
+                ));
+                out.push_str(&format!(
+                    "Missing host pkgs: {}\n",
+                    if lin.missing_host_packages.is_empty() {
+                        "none".into()
+                    } else {
+                        lin.missing_host_packages.join(", ")
+                    }
+                ));
+                out.push_str(&format!(
+                    "Storage tools: installed=[{}] missing=[{}]\n",
+                    if lin.installed_storage_tools.is_empty() {
+                        "none".into()
+                    } else {
+                        lin.installed_storage_tools.join(", ")
+                    },
+                    if lin.missing_storage_packages.is_empty() {
+                        "none".into()
+                    } else {
+                        lin.missing_storage_packages.join(", ")
+                    }
+                ));
+            }
+            if let Some(mac) = &p.macos {
+                let free_disk = mac
+                    .free_disk_mb
+                    .map(|mb| format!("{mb} MiB"))
+                    .unwrap_or_else(|| "-".into());
+                out.push_str(&format!(
+                    "macOS: Rosetta2={} | Brew={} | qmake6={}\nLocal certs: {} | Free Disk: {}\n",
+                    p.is_rosetta2,
+                    mac.homebrew_prefix.as_deref().unwrap_or("-"),
+                    mac.qmake6_path.as_deref().unwrap_or("-"),
+                    mac.local_signing_identities_count,
+                    free_disk
+                ));
+            }
+            if let Some(win) = &p.windows {
+                out.push_str(&format!(
+                    "Windows: admin={} | firewall_svc={}\n",
+                    win.is_admin, win.firewall_service_running
+                ));
+            }
+            let clients: Vec<&str> = p
+                .existing_installs
+                .client_paths
+                .iter()
+                .map(|c| c.path.as_str())
+                .collect();
+            let hosts: Vec<&str> = p
+                .existing_installs
+                .host_paths
+                .iter()
+                .map(|h| h.path.as_str())
+                .collect();
+            out.push_str(&format!(
+                "Installed Client: {}\nInstalled Host: {}\n",
+                if clients.is_empty() {
+                    "(none)".into()
+                } else {
+                    clients.join(", ")
+                },
+                if hosts.is_empty() {
+                    "(none)".into()
+                } else {
+                    hosts.join(", ")
+                }
             ));
             for w in &p.warnings {
                 let (title, detail) = match app.lang {
@@ -1747,10 +2307,19 @@ fn build_detail_text(app: &TuiApp) -> String {
                 out.push_str("\n\n");
             }
             if let Some(res) = &app.last_action {
-                out.push_str(&format!("OK={} | DryRun={}\n", res.ok, res.dry_run));
+                out.push_str(&format!(
+                    "OK={} | DryRun={} | Elevated={}\n",
+                    res.ok, res.dry_run, res.elevated_applied
+                ));
                 out.push_str(&format!("Summary: {}\n", res.summary));
                 if let Some(path) = &res.installed_path {
                     out.push_str(&format!("Installed: {path}\n"));
+                }
+                if !res.missing_packages_detected.is_empty() {
+                    out.push_str(&format!(
+                        "Missing pkgs: {}\n",
+                        res.missing_packages_detected.join(", ")
+                    ));
                 }
                 if !res.elevated_commands.is_empty() {
                     out.push_str("\nElevated Commands:\n");
@@ -1758,9 +2327,15 @@ fn build_detail_text(app: &TuiApp) -> String {
                         out.push_str(&format!("  {c}\n"));
                     }
                 }
+                if let Some(ref lp) = res.terminal_launcher_path {
+                    out.push_str(&format!("\nTerminal Launcher: {lp}\n"));
+                }
+                if let Some(ref err) = res.auth_error {
+                    out.push_str(&format!("Auth note: {err}\n"));
+                }
             } else {
                 out.push_str(
-                    "Select Dry-Run Plan first to inspect commands and files before applying.",
+                    "Select Dry-Run Plan first to inspect commands/files before applying.",
                 );
             }
         }
@@ -1770,7 +2345,7 @@ fn build_detail_text(app: &TuiApp) -> String {
             }
             if let Some(open) = &app.pairing_open {
                 out.push_str(&format!(
-                    "Active Session: {}\nLocal Port: 127.0.0.1:{}\nCert FP: {}\n\n",
+                    "Active Session: {}\nLocal Port: 127.0.0.1:{}\nCert FP: {:?}\n\n",
                     open.session_id, open.local_tunnel_port, open.cert_sha256_hex
                 ));
             }
@@ -1896,6 +2471,53 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp, confirm: PendingConfirm
     frame.render_widget(modal, area);
 }
 
+fn render_sudo_modal(frame: &mut Frame, lang: UiLang, prompt: &SudoPromptState) {
+    let area = centered_rect(78, 54, frame.area());
+    frame.render_widget(Clear, area);
+
+    let masked: String = "*".repeat(prompt.password_input.chars().count());
+    let mut text = format!(
+        "{} ({})\n",
+        tr(lang, "sudo_prompt_title"),
+        prompt.target_label
+    );
+    if !prompt.commands_summary.is_empty() {
+        text.push_str("\nElevated commands:\n");
+        for cmd in prompt.commands_summary.iter().take(5) {
+            text.push_str(&format!("  {cmd}\n"));
+        }
+        if prompt.commands_summary.len() > 5 {
+            text.push_str(&format!(
+                "  ... (+{} more)\n",
+                prompt.commands_summary.len() - 5
+            ));
+        }
+    }
+    if let Some(ref sp) = prompt.script_path {
+        text.push_str(&format!("Script: {sp}\n"));
+    }
+    if let Some(ref lp) = prompt.launcher_path {
+        text.push_str(&format!("Terminal launcher: {lp}\n"));
+    }
+    if let Some(ref err) = prompt.error_message {
+        text.push_str(&format!("\nAuth/Elevation note: {err}\n"));
+    }
+    text.push_str(&format!("\nsudo password: {masked}_\n"));
+    text.push_str(
+        "\n[Enter] Execute via stdin pipe (RAM only) | [Ctrl+T / F4] Launch Terminal | [Esc] Cancel",
+    );
+
+    let modal = Paragraph::new(text)
+        .style(Style::default().fg(Color::Yellow))
+        .wrap(Wrap { trim: true })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Sudo / Terminal Elevation "),
+        );
+    frame.render_widget(modal, area);
+}
+
 fn render_preview_modal(frame: &mut Frame, bundle: &GeneratedBundle, scroll: u16) {
     let area = centered_rect(86, 80, frame.area());
     frame.render_widget(Clear, area);
@@ -1941,4 +2563,202 @@ fn centered_rect(pct_x: u16, pct_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - pct_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quit_on_q_and_ctrl_c_wipes_all_ephemeral_secrets() {
+        let mut app = TuiApp::new(None);
+        app.probe_pair.admin_pass = "SuperSecretAdminPass".into();
+        app.probe_pair.pin = "4821".into();
+
+        let _ = handle_key_state(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+        );
+        assert!(app.should_quit);
+        assert!(app.probe_pair.admin_pass.is_empty());
+        assert!(app.probe_pair.pin.is_empty());
+
+        app.should_quit = false;
+        app.probe_pair.admin_pass = "AnotherPass".into();
+        app.probe_pair.pin = "9999".into();
+        app.sudo_prompt = Some(SudoPromptState {
+            action: PendingSudoAction::OpenPairingFirewall,
+            target_label: "user@host".into(),
+            commands_summary: vec![],
+            script_path: None,
+            launcher_path: None,
+            error_message: None,
+            password_input: "SudoSecretPass".into(),
+        });
+        let _ = handle_key_state(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        assert!(app.should_quit);
+        assert!(app.probe_pair.admin_pass.is_empty());
+        assert!(app.probe_pair.pin.is_empty());
+        assert!(app.sudo_prompt.is_none());
+    }
+
+    #[test]
+    fn ctrl_u_zeroizes_edited_secret_fields_and_drop_runs_cleanly() {
+        let mut app = TuiApp::new(None);
+        app.tab = UiTab::VerifyPair;
+        app.probe_pair.admin_pass = "EditModeAdminPass".into();
+        app.probe_pair.pin = "1234".into();
+
+        // Select VerifyPin row and press Ctrl+U in editing mode
+        let rows = app.current_rows();
+        let pin_idx = rows
+            .iter()
+            .position(|r| r.id == RowId::VerifyPin)
+            .expect("VerifyPin row exists");
+        app.selected_idx = pin_idx;
+        app.editing = true;
+        let _ = handle_key_state(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        assert!(app.probe_pair.pin.is_empty());
+
+        // Select VerifyAdminPass row and press Ctrl+U in editing mode
+        let pass_idx = rows
+            .iter()
+            .position(|r| r.id == RowId::VerifyAdminPass)
+            .expect("VerifyAdminPass row exists");
+        app.selected_idx = pass_idx;
+        app.editing = true;
+        let _ = handle_key_state(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('U'), KeyModifiers::CONTROL),
+        );
+        assert!(app.probe_pair.admin_pass.is_empty());
+
+        // Sudo modal Ctrl+U also wipes password_input
+        app.sudo_prompt = Some(SudoPromptState {
+            action: PendingSudoAction::HostLocal,
+            target_label: "localhost".into(),
+            commands_summary: vec![],
+            script_path: None,
+            launcher_path: None,
+            error_message: None,
+            password_input: "ModalSudoPass".into(),
+        });
+        let _ = handle_key_state(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        assert!(app
+            .sudo_prompt
+            .as_ref()
+            .is_some_and(|p| p.password_input.is_empty()));
+
+        // Drop clears any remaining secrets cleanly
+        app.probe_pair.admin_pass = "DropSecret".into();
+        app.probe_pair.pin = "9876".into();
+        drop(app);
+    }
+
+    #[test]
+    fn tui_strict_ssh_host_key_pin_masking_uppercase_ctrl_c_and_repo_root_fallback() {
+        let mut app = TuiApp::new(None);
+        app.client.repo_root = " /tmp/sds-repo-fallback ".into();
+        assert_eq!(
+            app.resolved_repo_root(None).as_deref(),
+            Some("/tmp/sds-repo-fallback")
+        );
+        assert_eq!(
+            app.resolved_repo_root(Some(Path::new("/explicit/repo")))
+                .as_deref(),
+            Some("/explicit/repo")
+        );
+
+        app.tab = UiTab::Host;
+        app.host.deploy_mode = HostDeployMode::Ssh;
+        let host_rows = app.current_rows();
+        assert!(host_rows
+            .iter()
+            .any(|r| r.id == RowId::HostStrictSshHostKey));
+        assert!(!app.host.strict_ssh_host_key);
+        app.toggle_row(RowId::HostStrictSshHostKey);
+        assert!(app.host.strict_ssh_host_key);
+
+        app.host.deploy_mode = HostDeployMode::Local;
+        assert!(!app
+            .current_rows()
+            .iter()
+            .any(|r| r.id == RowId::HostStrictSshHostKey));
+
+        app.tab = UiTab::VerifyPair;
+        app.probe_pair.pin = "7391".into();
+        let verify_rows = app.current_rows();
+        assert!(verify_rows
+            .iter()
+            .any(|r| r.id == RowId::VerifyStrictSshHostKey));
+        app.toggle_row(RowId::VerifyStrictSshHostKey);
+        assert!(app.probe_pair.strict_ssh_host_key);
+
+        let pin_row = verify_rows
+            .iter()
+            .find(|r| r.id == RowId::VerifyPin)
+            .expect("VerifyPin row exists");
+        assert_eq!(pin_row.value, "****");
+        assert_eq!(pin_row.kind, RowKind::Text { masked: true });
+
+        let _ = handle_key_state(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+        );
+        assert!(app.should_quit);
+        assert!(app.probe_pair.pin.is_empty());
+    }
+
+    #[test]
+    fn tui_lang_toggle_uninstall_tab_and_host_advanced_toggle() {
+        let mut app = TuiApp::new(None);
+        assert_eq!(app.lang, UiLang::En);
+        let _ = handle_key_state(&mut app, KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert_eq!(app.lang, UiLang::Ru);
+
+        let _ = handle_key_state(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.tab, UiTab::Uninstall);
+        let uninstall_rows = app.current_rows();
+        assert!(uninstall_rows
+            .iter()
+            .any(|r| r.id == RowId::UninstallStrictSshHostKey));
+
+        let _ = handle_key_state(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.tab, UiTab::Host);
+        assert!(!app.host.show_advanced);
+        assert!(!app
+            .current_rows()
+            .iter()
+            .any(|r| r.id == RowId::HostInstanceName));
+        handle_tui_key_for_test(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        app.selected_idx = app
+            .current_rows()
+            .iter()
+            .position(|r| r.id == RowId::HostToggleAdvancedBtn)
+            .expect("HostToggleAdvancedBtn exists");
+        handle_tui_key_for_test(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.host.show_advanced);
+        assert!(app
+            .current_rows()
+            .iter()
+            .any(|r| r.id == RowId::HostInstanceName));
+    }
 }

@@ -1,0 +1,18 @@
+# Hardened Secure Desktop Stream Sunshine configuration (default: sds-host / Wayland + VAAPI)
+# Run `sds-installer gen-config --profile linux-virtual-wayland` to render a concrete bundle.
+# Leave `capture` unset when enabling dual Wayland+X11 switching so Sunshine selects wlr or x11 automatically.
+origin_web_ui_allowed = pc
+lan_encryption_mode = 2
+wan_encryption_mode = 2
+upnp = disabled
+mdns_advertise = disabled
+sds_default_permissions =
+stream_audio = enabled
+audio_sink = sds-host-output
+clipboard = enabled
+file_transfer = enabled
+file_clipboard = enabled
+mic_passthrough = enabled
+capture = wlr
+encoder = vaapi
+# Optional: adapter_name = /dev/dri/renderD128

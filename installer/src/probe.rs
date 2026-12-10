@@ -6,7 +6,7 @@
 
 use crate::validation::{
     constant_time_hex_eq, is_private_or_loopback_ip, shell_single_quote, validate_ip_or_host,
-    validate_port, validate_ssh_target,
+    validate_port, validate_ssh_target, validate_unix_abs_path, PQ_SSH_KEX_ALGS,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{
@@ -17,7 +17,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureSc
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::BufReader;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -223,24 +223,55 @@ fn server_name_for(host: &str) -> Result<ServerName<'static>, String> {
     }
 }
 
-async fn check_tcp_open(host: &str, port: u16) -> bool {
-    let addr = format_host_port(host, port);
-    tokio::time::timeout(TCP_TIMEOUT, TcpStream::connect(&addr))
+async fn resolve_lan_ips(host: &str, port: u16) -> Result<Vec<IpAddr>, bool> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_private_or_loopback_ip(ip) {
+            return Ok(vec![ip]);
+        }
+        return Err(true);
+    }
+    let lookup = tokio::time::timeout(TCP_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
-        .is_ok_and(|res| res.is_ok())
+        .ok()
+        .and_then(|res| res.ok());
+    let Some(addrs_iter) = lookup else {
+        return Err(false);
+    };
+    let ips: Vec<IpAddr> = addrs_iter.map(|a| a.ip()).collect();
+    if ips.is_empty() {
+        return Err(false);
+    }
+    if ips.iter().any(|ip| !is_private_or_loopback_ip(*ip)) {
+        return Err(true);
+    }
+    Ok(ips)
 }
 
-fn format_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
+fn addrs_for_port(ips: &[IpAddr], port: u16) -> Vec<SocketAddr> {
+    ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect()
+}
+
+async fn check_tcp_open_addrs(addrs: &[SocketAddr]) -> bool {
+    for addr in addrs {
+        if tokio::time::timeout(TCP_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .is_ok_and(|res| {
+                res.is_ok_and(|s| {
+                    s.peer_addr()
+                        .is_ok_and(|p| is_private_or_loopback_ip(p.ip()))
+                })
+            })
+        {
+            return true;
+        }
     }
+    false
 }
 
 #[derive(Debug)]
 struct TlsProbeOutcome {
     handshake_completed: bool,
+    tls_handshake_rejected: bool,
     client_cert_rejected_alert: bool,
     server_sig_verified: bool,
     captured_der: Option<Vec<u8>>,
@@ -252,6 +283,7 @@ struct TlsProbeOutcome {
 fn empty_outcome(error_note: impl Into<String>) -> TlsProbeOutcome {
     TlsProbeOutcome {
         handshake_completed: false,
+        tls_handshake_rejected: false,
         client_cert_rejected_alert: false,
         server_sig_verified: false,
         captured_der: None,
@@ -263,16 +295,37 @@ fn empty_outcome(error_note: impl Into<String>) -> TlsProbeOutcome {
 
 async fn run_tls_probe(
     host: &str,
-    port: u16,
+    addrs: &[SocketAddr],
     provider: Arc<CryptoProvider>,
     versions: &[&'static rustls::SupportedProtocolVersion],
     allow_tls12_sig: bool,
 ) -> TlsProbeOutcome {
-    let addr = format_host_port(host, port);
-    let tcp = match tokio::time::timeout(TCP_TIMEOUT, TcpStream::connect(&addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return empty_outcome(format!("TCP connect error: {e}")),
-        Err(_) => return empty_outcome("TCP connect timed out"),
+    if addrs.is_empty() {
+        return empty_outcome("No LAN addresses resolved for TLS probe");
+    }
+    let mut tcp_opt = None;
+    let mut last_err = String::from("TCP connect failed");
+    for addr in addrs {
+        if !is_private_or_loopback_ip(addr.ip()) {
+            return empty_outcome("Refusing non-LAN / public IP address resolution");
+        }
+        match tokio::time::timeout(TCP_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => {
+                if !s
+                    .peer_addr()
+                    .is_ok_and(|p| is_private_or_loopback_ip(p.ip()))
+                {
+                    return empty_outcome("Refusing non-LAN peer IP address");
+                }
+                tcp_opt = Some(s);
+                break;
+            }
+            Ok(Err(e)) => last_err = format!("TCP connect error: {e}"),
+            Err(_) => last_err = "TCP connect timed out".to_string(),
+        }
+    }
+    let Some(tcp) = tcp_opt else {
+        return empty_outcome(last_err);
     };
 
     let verifier = Arc::new(CapturingServerCertVerifier::new(
@@ -320,6 +373,7 @@ async fn run_tls_probe(
             );
             TlsProbeOutcome {
                 handshake_completed: true,
+                tls_handshake_rejected: false,
                 client_cert_rejected_alert,
                 server_sig_verified: verifier.sig_verified.load(Ordering::SeqCst),
                 captured_der: verifier.captured_der.lock().ok().and_then(|g| g.clone()),
@@ -328,17 +382,31 @@ async fn run_tls_probe(
                 error_note: None,
             }
         }
-        Ok(Err(e)) => TlsProbeOutcome {
-            handshake_completed: false,
-            client_cert_rejected_alert: false,
-            server_sig_verified: verifier.sig_verified.load(Ordering::SeqCst),
-            captured_der: verifier.captured_der.lock().ok().and_then(|g| g.clone()),
-            negotiated_kx: None,
-            negotiated_version: None,
-            error_note: Some(format!("TLS handshake rejected: {e}")),
-        },
+        Ok(Err(e)) => {
+            let is_tls_rejection = e.kind() != std::io::ErrorKind::TimedOut
+                && (e.get_ref().is_some_and(|inner| inner.is::<rustls::Error>())
+                    || matches!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidData
+                            | std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    ));
+            TlsProbeOutcome {
+                handshake_completed: false,
+                tls_handshake_rejected: is_tls_rejection,
+                client_cert_rejected_alert: false,
+                server_sig_verified: verifier.sig_verified.load(Ordering::SeqCst),
+                captured_der: verifier.captured_der.lock().ok().and_then(|g| g.clone()),
+                negotiated_kx: None,
+                negotiated_version: None,
+                error_note: Some(format!("TLS handshake rejected: {e}")),
+            }
+        }
         Err(_) => TlsProbeOutcome {
             handshake_completed: false,
+            tls_handshake_rejected: false,
             client_cert_rejected_alert: false,
             server_sig_verified: verifier.sig_verified.load(Ordering::SeqCst),
             captured_der: verifier.captured_der.lock().ok().and_then(|g| g.clone()),
@@ -392,24 +460,24 @@ fn tls12_provider() -> Arc<CryptoProvider> {
 /// Wraps an explicit remote `.pem` certificate lookup in a POSIX `sh -c` invocation so
 /// non-POSIX login shells (e.g., `zsh`, `fish`) execute cleanly and expand `~/`.
 pub fn explicit_remote_cert_lookup_script(trimmed: &str) -> String {
-    let inner = if let Some(rest) = trimmed.strip_prefix("~/") {
+    if let Some(rest) = trimmed.strip_prefix("~/") {
         format!(
-            "f=\"$HOME\"/{}; [ -f \"$f\" ] && cat \"$f\" || exit 42",
+            "sh -c 'f=\"$HOME\"/\"$1\"; [ -f \"$f\" ] && cat -- \"$f\" || exit 42' _ {}",
             shell_single_quote(rest)
         )
     } else {
         format!(
-            "f={}; [ -f \"$f\" ] && cat \"$f\" || exit 42",
+            "sh -c 'f=\"$1\"; [ -f \"$f\" ] && cat -- \"$f\" || exit 42' _ {}",
             shell_single_quote(trimmed)
         )
-    };
-    format!("sh -c {}", shell_single_quote(&inner))
+    }
 }
 
-/// Returns a POSIX `sh -c` command used over SSH to read a host's public Sunshine certificate
-/// (`cacert.pem`, `server.pem`, or `cert = ...` inside `sunshine.conf`, excluding private keys).
+/// Returns the POSIX `sh -c` command used over SSH to read a host's public Sunshine certificate
+/// (`cacert.pem`, `server.pem`, or `cert = ...` inside `sunshine.conf`, strictly excluding private keys).
 pub fn default_remote_cert_lookup_script() -> String {
     let inner = concat!(
+        "[ -n \"${ZSH_VERSION:-}\" ] && setopt local_options nullglob 2>/dev/null || true; ",
         "for f in ",
         "\"$HOME/.config/sds-host-sunshine/config/sunshine/credentials/cacert.pem\" ",
         "\"$HOME/.config/sds-\"*\"-sunshine/config/sunshine/credentials/cacert.pem\" ",
@@ -418,22 +486,41 @@ pub fn default_remote_cert_lookup_script() -> String {
         "\"$HOME/.config/\"*\"-sunshine/server.pem\" ",
         "\"$HOME/.config/sunshine/credentials/cacert.pem\" ",
         "\"/etc/sunshine/cacert.pem\"; ",
-        "do if [ -f \"$f\" ]; then cat \"$f\"; exit 0; fi; done; ",
+        "do if [ -f \"$f\" ]; then cat -- \"$f\"; exit 0; fi; done; ",
         "for conf in \"$HOME/.config/\"*\"-sunshine/sunshine.conf\" \"$HOME/.config/sunshine/sunshine.conf\"; do ",
         "[ -f \"$conf\" ] || continue; ",
-        "while IFS= read -r line || [ -n \"$line\" ]; do ",
-        "l=$(printf \"%s\" \"$line\" | sed -e \"s/^[[:space:]]*//\"); ",
-        "case \"$l\" in cert[[:space:]]*=*|cert=*) ",
-        "c=${l#*=}; ",
+        "cert_line=$(grep -E '^[[:space:]]*cert[[:space:]]*=' \"$conf\" 2>/dev/null | tail -n 1 || true); ",
+        "if [ -n \"$cert_line\" ]; then ",
+        "c=${cert_line#*=}; ",
         "c=$(printf \"%s\" \"$c\" | tr -d \"\\r\" | sed -e \"s/^[[:space:]]*//\" -e \"s/[[:space:]]*$//\"); ",
         "case \"$c\" in \"~/\"*) c=\"$HOME${c#?}\" ;; esac; ",
-        "case \"$c\" in \"\"|*..*|*cakey.pem) continue ;; *.pem) if [ -f \"$c\" ]; then cat \"$c\"; exit 0; fi ;; esac ",
-        ";; esac; ",
-        "done < \"$conf\"; ",
+        "case \"$c\" in \"\"|*..*) ;; *.pem) cb=$(basename \"$c\"); case \"$cb\" in *key*.pem|*cakey.pem) ;; *) if [ -f \"$c\" ]; then cat -- \"$c\"; exit 0; fi ;; esac ;; esac; ",
+        "fi; ",
         "done; ",
         "exit 42"
     );
     format!("sh -c {}", shell_single_quote(inner))
+}
+
+pub(crate) fn is_safe_remote_cert_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let clean = if let Some(rest) = trimmed.strip_prefix("~/") {
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err("invalid remote certificate path".to_string());
+        }
+        let validated = validate_unix_abs_path(&format!("/{rest}"))
+            .map_err(|_| "invalid remote certificate path".to_string())?;
+        format!("~{validated}")
+    } else {
+        validate_unix_abs_path(trimmed)
+            .map_err(|_| "invalid remote certificate path".to_string())?
+    };
+    let lower = clean.to_ascii_lowercase();
+    let fname = lower.rsplit('/').next().unwrap_or("");
+    if !lower.ends_with(".pem") || fname.contains("key") || lower.ends_with("cakey.pem") {
+        return Err("invalid remote certificate path".to_string());
+    }
+    Ok(clean)
 }
 
 /// Fetches the public Sunshine `cacert.pem` over SSH (optionally enforcing PQ KEX) and returns SHA-256 hex.
@@ -445,12 +532,25 @@ pub async fn fetch_remote_cert_sha256_via_ssh(
 ) -> Result<String, (SshFingerprintStatus, String)> {
     let target = validate_ssh_target(ssh_target)
         .map_err(|e| (SshFingerprintStatus::SshFailed, e.to_string()))?;
+    crate::fleet::verify_ssh_target_is_lan(&target)
+        .await
+        .map_err(|e| (SshFingerprintStatus::SshFailed, e))?;
 
     let mut args = vec![
         "-o".to_string(),
         "BatchMode=yes".to_string(),
         "-o".to_string(),
         "ConnectTimeout=8".to_string(),
+        "-o".to_string(),
+        "ForwardAgent=no".to_string(),
+        "-o".to_string(),
+        "ClearAllForwardings=yes".to_string(),
+        "-o".to_string(),
+        "PermitLocalCommand=no".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=15".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
         "-o".to_string(),
         format!(
             "StrictHostKeyChecking={}",
@@ -459,51 +559,41 @@ pub async fn fetch_remote_cert_sha256_via_ssh(
     ];
     if require_pq_ssh {
         args.push("-o".to_string());
-        args.push("KexAlgorithms=mlkem768x25519-sha256".to_string());
+        args.push(format!("KexAlgorithms={PQ_SSH_KEX_ALGS}"));
     }
     args.push("--".to_string());
     args.push(target);
 
     let remote_script = if let Some(custom) = explicit_cert_path {
-        let trimmed = custom.trim();
-        if trimmed.is_empty()
-            || trimmed.contains('\0')
-            || !trimmed.ends_with(".pem")
-            || trimmed.contains("..")
-            || trimmed == "~/"
-        {
-            return Err((
-                SshFingerprintStatus::SshFailed,
-                "invalid remote certificate path".into(),
-            ));
-        }
-        explicit_remote_cert_lookup_script(trimmed)
+        let clean = is_safe_remote_cert_path(custom)
+            .map_err(|msg| (SshFingerprintStatus::SshFailed, msg))?;
+        explicit_remote_cert_lookup_script(&clean)
     } else {
         // Check standard Secure Desktop Stream and Sunshine public cert paths (never cakey.pem).
         default_remote_cert_lookup_script()
     };
     args.push(remote_script);
 
-    let output = tokio::time::timeout(
-        SSH_TIMEOUT,
-        Command::new("ssh")
-            .args(&args)
-            .stdin(std::process::Stdio::null())
-            .output(),
-    )
-    .await
-    .map_err(|_| {
-        (
-            SshFingerprintStatus::SshFailed,
-            "SSH command timed out".to_string(),
-        )
-    })?
-    .map_err(|e| {
-        (
-            SshFingerprintStatus::SshFailed,
-            format!("failed to spawn ssh: {e}"),
-        )
-    })?;
+    let mut cmd = Command::new(crate::fleet::ssh_binary());
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    crate::fleet::configure_cmd_env(&mut cmd);
+
+    let output = tokio::time::timeout(SSH_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            (
+                SshFingerprintStatus::SshFailed,
+                "SSH command timed out".to_string(),
+            )
+        })?
+        .map_err(|e| {
+            (
+                SshFingerprintStatus::SshFailed,
+                format!("failed to spawn ssh: {e}"),
+            )
+        })?;
 
     if !output.status.success() {
         let code = output.status.code().unwrap_or(-1);
@@ -550,9 +640,10 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
     let webui_port = validate_port(req.webui_port).map_err(|e| e.to_string())?;
     let rtsp_port = validate_port(req.rtsp_port).map_err(|e| e.to_string())?;
 
-    let public_ip_warning = host
-        .parse::<IpAddr>()
-        .is_ok_and(|ip| !is_private_or_loopback_ip(ip));
+    let (resolved_ips, public_ip_warning) = match resolve_lan_ips(&host, https_port).await {
+        Ok(ips) => (ips, false),
+        Err(is_public) => (Vec::new(), is_public),
+    };
 
     let mut findings = Vec::new();
     let mut notes = Vec::new();
@@ -560,15 +651,22 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
         findings.push(ProbeFinding {
             severity: "warning".into(),
             code: "public_ip_target".into(),
-            message_ru: "Целевой адрес не относится к частным подсетям LAN — Secure Desktop Stream предназначен только для LAN.".into(),
-            message_en: "Target IP is not in private LAN space; Secure Desktop Stream is designed for LAN only.".into(),
+            message_ru: "Целевой адрес не относится к частным LAN/VPN подсетям — Secure Desktop Stream предназначен только для LAN/VPN.".into(),
+            message_en: "Target IP is not in private LAN/VPN space; Secure Desktop Stream is designed for LAN/VPN only.".into(),
         });
     }
 
-    let https_port_open = check_tcp_open(&host, https_port).await;
-    let port_47989_http_open = check_tcp_open(&host, http_port).await;
-    let port_47990_webui_open = check_tcp_open(&host, webui_port).await;
-    let port_48010_rtsp_open = check_tcp_open(&host, rtsp_port).await;
+    let https_addrs = addrs_for_port(&resolved_ips, https_port);
+    let http_addrs = addrs_for_port(&resolved_ips, http_port);
+    let webui_addrs = addrs_for_port(&resolved_ips, webui_port);
+    let rtsp_addrs = addrs_for_port(&resolved_ips, rtsp_port);
+
+    let (https_port_open, port_47989_http_open, port_47990_webui_open, port_48010_rtsp_open) = tokio::join!(
+        check_tcp_open_addrs(&https_addrs),
+        check_tcp_open_addrs(&http_addrs),
+        check_tcp_open_addrs(&webui_addrs),
+        check_tcp_open_addrs(&rtsp_addrs),
+    );
 
     if !https_port_open {
         let mut ssh_fingerprint_status = SshFingerprintStatus::Skipped;
@@ -576,25 +674,29 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
         let mut ssh_detail = None;
         if let Some(ref ssh) = req.ssh_target {
             if !ssh.trim().is_empty() {
-                match fetch_remote_cert_sha256_via_ssh(
-                    ssh,
-                    req.require_pq_ssh,
-                    req.strict_ssh_host_key,
-                    req.ssh_cert_path.as_deref(),
-                )
-                .await
-                {
-                    Ok(digest) => {
-                        ssh_fingerprint_status = SshFingerprintStatus::CertFetchedPortClosed;
-                        ssh_cert_sha256_hex = Some(digest);
-                        ssh_detail = Some(
-                            "Certificate file exists over SSH, but HTTPS port is closed/stopped"
-                                .into(),
-                        );
-                    }
-                    Err((status, msg)) => {
-                        ssh_fingerprint_status = status;
-                        ssh_detail = Some(msg);
+                if public_ip_warning {
+                    ssh_detail = Some("Skipped SSH certificate lookup for non-LAN target".into());
+                } else {
+                    match fetch_remote_cert_sha256_via_ssh(
+                        ssh,
+                        req.require_pq_ssh,
+                        req.strict_ssh_host_key,
+                        req.ssh_cert_path.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(digest) => {
+                            ssh_fingerprint_status = SshFingerprintStatus::CertFetchedPortClosed;
+                            ssh_cert_sha256_hex = Some(digest);
+                            ssh_detail = Some(
+                                "Certificate file exists over SSH, but HTTPS port is closed/stopped"
+                                    .into(),
+                            );
+                        }
+                        Err((status, msg)) => {
+                            ssh_fingerprint_status = status;
+                            ssh_detail = Some(msg);
+                        }
                     }
                 }
             }
@@ -632,7 +734,7 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
     // 1. Positive PQ TLS 1.3 probe (X25519MLKEM768 only)
     let pq = run_tls_probe(
         &host,
-        https_port,
+        &https_addrs,
         pq_only_provider(),
         &[&rustls::version::TLS13],
         false,
@@ -697,7 +799,7 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
     // 2. Negative probe: classical KEX only (X25519 / P-256)
     let classical = run_tls_probe(
         &host,
-        https_port,
+        &https_addrs,
         classical_only_provider(),
         &[&rustls::version::TLS13],
         false,
@@ -706,7 +808,9 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
     if let Some(ref e) = classical.error_note {
         notes.push(format!("Classical negative probe: {e}"));
     }
-    let classical_kex_rejected = !classical.handshake_completed && !classical.server_sig_verified;
+    let classical_kex_rejected = classical.tls_handshake_rejected
+        && !classical.handshake_completed
+        && !classical.server_sig_verified;
     if classical_kex_rejected {
         findings.push(ProbeFinding {
             severity: "ok".into(),
@@ -727,7 +831,7 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
     // 3. Negative probe: TLS 1.2
     let tls12 = run_tls_probe(
         &host,
-        https_port,
+        &https_addrs,
         tls12_provider(),
         &[&rustls::version::TLS12],
         true,
@@ -736,7 +840,8 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
     if let Some(ref e) = tls12.error_note {
         notes.push(format!("TLS 1.2 negative probe: {e}"));
     }
-    let tls12_rejected = !tls12.handshake_completed && !tls12.server_sig_verified;
+    let tls12_rejected =
+        tls12.tls_handshake_rejected && !tls12.handshake_completed && !tls12.server_sig_verified;
     if tls12_rejected {
         findings.push(ProbeFinding {
             severity: "ok".into(),
@@ -784,7 +889,7 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
     let mut ssh_cert_sha256_hex = None;
     let mut ssh_detail = None;
     if let Some(ref ssh) = req.ssh_target {
-        if !ssh.trim().is_empty() {
+        if !ssh.trim().is_empty() && !public_ip_warning {
             match fetch_remote_cert_sha256_via_ssh(
                 ssh,
                 req.require_pq_ssh,
@@ -814,9 +919,11 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
                             });
                         }
                     } else {
-                        ssh_fingerprint_status = SshFingerprintStatus::SshFailed;
-                        ssh_detail =
-                            Some("No live TLS leaf certificate captured to compare".into());
+                        ssh_fingerprint_status = SshFingerprintStatus::Skipped;
+                        ssh_detail = Some(
+                            "SSH cert read, but no live TLS leaf certificate captured to compare"
+                                .into(),
+                        );
                     }
                 }
                 Err((status, msg)) => {
@@ -868,4 +975,225 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
         findings,
         notes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn explicit_cert_path_rejects_keys_and_non_abs() {
+        assert!(is_safe_remote_cert_path("/etc/sunshine/cacert.pem").is_ok());
+        assert!(is_safe_remote_cert_path("~/certs/cacert.pem").is_ok());
+        assert!(is_safe_remote_cert_path("relative/cacert.pem").is_err());
+        assert!(is_safe_remote_cert_path("~//etc/cacert.pem").is_err());
+        assert!(is_safe_remote_cert_path("~/../cakey.pem").is_err());
+        assert!(is_safe_remote_cert_path("/etc/sunshine/cakey.pem").is_err());
+        assert!(is_safe_remote_cert_path("/etc/sunshine/server-key.pem").is_err());
+        assert!(is_safe_remote_cert_path("/etc/sunshine/cert.txt").is_err());
+        assert!(explicit_remote_cert_lookup_script("/etc/sunshine/cacert.pem").contains("cat --"));
+        let home_script = explicit_remote_cert_lookup_script("~/certs/cacert.pem");
+        assert!(
+            home_script.contains("\"$HOME\"/\"$1\"")
+                && home_script.contains("'certs/cacert.pem'")
+                && home_script.contains("cat --")
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cert_dir = home.join("certs");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        std::fs::write(cert_dir.join("cacert.pem"), "EXPLICIT-HOME-CERT").unwrap();
+        for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let out = std::process::Command::new(shell)
+                .args(["-c", &home_script])
+                .env("HOME", home)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{shell} explicit ~/ cert failed ({:?}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "EXPLICIT-HOME-CERT");
+        }
+        let missing_script = explicit_remote_cert_lookup_script("~/certs/missing.pem");
+        let missing_out = std::process::Command::new("/bin/sh")
+            .args(["-c", &missing_script])
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert_eq!(missing_out.status.code(), Some(42));
+        assert!(default_remote_cert_lookup_script().contains("cat -- \"$f\""));
+        assert!(default_remote_cert_lookup_script().contains("cat -- \"$c\""));
+        assert!(default_remote_cert_lookup_script().contains("*key*.pem"));
+        assert!(default_remote_cert_lookup_script().contains("^[[:space:]]*cert[[:space:]]*="));
+    }
+
+    #[test]
+    fn default_remote_cert_lookup_script_checks_basename_for_key_and_matches_strict_cert_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let conf_dir = home.join(".config/sds-host-sunshine");
+        let key_dir = home.join("turkey-certs");
+        std::fs::create_dir_all(&conf_dir).unwrap();
+        std::fs::create_dir_all(&key_dir).unwrap();
+        let good_pem = key_dir.join("cacert.pem");
+        let priv_key_pem = key_dir.join("cakey.pem");
+        std::fs::write(&good_pem, "GOOD-CERT").unwrap();
+        std::fs::write(&priv_key_pem, "SECRET-KEY").unwrap();
+
+        // Private key path and non-cert key must be ignored; directory containing "key" must work.
+        std::fs::write(
+            conf_dir.join("sunshine.conf"),
+            format!(
+                "cert_other = {}\n# cert = {}\ncert = {}\n",
+                priv_key_pem.display(),
+                priv_key_pem.display(),
+                good_pem.display()
+            ),
+        )
+        .unwrap();
+
+        let script = default_remote_cert_lookup_script();
+        for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let syn_out = std::process::Command::new(shell)
+                .args(["-n", "-c", &script])
+                .output()
+                .unwrap();
+            assert!(
+                syn_out.status.success(),
+                "{shell} -n failed: {}",
+                String::from_utf8_lossy(&syn_out.stderr)
+            );
+            let out = std::process::Command::new(shell)
+                .args(["-c", &script])
+                .env("HOME", home)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{shell} failed ({:?}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "GOOD-CERT");
+        }
+
+        // Verify fallback to ~/.config/sunshine/sunshine.conf succeeds even when no *-sunshine dirs exist.
+        let fallback_home = tempfile::tempdir().unwrap();
+        let plain_conf_dir = fallback_home.path().join(".config/sunshine");
+        let plain_cert_dir = fallback_home.path().join("certs");
+        std::fs::create_dir_all(&plain_conf_dir).unwrap();
+        std::fs::create_dir_all(&plain_cert_dir).unwrap();
+        let plain_pem = plain_cert_dir.join("server.pem");
+        std::fs::write(&plain_pem, "PLAIN-CERT").unwrap();
+        std::fs::write(
+            plain_conf_dir.join("sunshine.conf"),
+            format!("cert = {}\n", plain_pem.display()),
+        )
+        .unwrap();
+        for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let out = std::process::Command::new(shell)
+                .args(["-c", &script])
+                .env("HOME", fallback_home.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{shell} fallback failed ({:?}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "PLAIN-CERT");
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_timeout_is_not_counted_as_tls_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            // Accept up to 5 TCP connections (raw probe + port check + pq + classical + tls12) and hold open silently.
+            for _ in 0..5 {
+                if let Ok((sock, _)) = listener.accept().await {
+                    conns.push(sock);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let addrs = vec![SocketAddr::new(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        )];
+        let outcome = run_tls_probe(
+            "127.0.0.1",
+            &addrs,
+            classical_only_provider(),
+            &[&rustls::version::TLS13],
+            false,
+        )
+        .await;
+        assert!(!outcome.handshake_completed);
+        assert!(!outcome.tls_handshake_rejected);
+        assert!(outcome
+            .error_note
+            .as_deref()
+            .is_some_and(|n| n.contains("timed out")));
+
+        let req = HostProbeRequest {
+            host: "127.0.0.1".into(),
+            https_port: port,
+            http_port: 1,
+            webui_port: 1,
+            rtsp_port: 1,
+            ssh_target: None,
+            require_pq_ssh: true,
+            strict_ssh_host_key: false,
+            ssh_cert_path: None,
+        };
+        let rep = probe_host(&req).await.unwrap();
+        assert!(rep.https_port_open);
+        assert!(!rep.pq_tls13_ok);
+        assert!(!rep.classical_kex_rejected);
+        assert!(!rep.tls12_rejected);
+        assert_eq!(rep.verdict, HostProbeVerdict::InsecureConfiguration);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn public_ip_target_skips_ssh_lookup() {
+        let req = HostProbeRequest {
+            host: "8.8.8.8".into(),
+            https_port: 47984,
+            http_port: 47989,
+            webui_port: 47990,
+            rtsp_port: 48010,
+            ssh_target: Some("user@8.8.8.8".into()),
+            require_pq_ssh: true,
+            strict_ssh_host_key: false,
+            ssh_cert_path: None,
+        };
+        let rep = probe_host(&req).await.unwrap();
+        assert!(rep.public_ip_warning);
+        assert!(!rep.https_port_open);
+        assert_eq!(rep.ssh_fingerprint_status, SshFingerprintStatus::Skipped);
+        assert!(rep
+            .ssh_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("non-LAN")));
+    }
 }

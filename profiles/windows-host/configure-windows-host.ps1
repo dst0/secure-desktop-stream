@@ -5,6 +5,8 @@ param(
     # sunshine.exe the program-scoped rules apply to; defaults to <InstallDir>\sunshine.exe.
     [string]$SunshineExe = '',
     [bool]$EnableMic = $true,
+    [string]$TargetUserSid = '',
+    [string]$TargetUserProfile = '',
     [switch]$OpenPairing,
     [switch]$ClosePairing,
     [switch]$Uninstall
@@ -14,6 +16,10 @@ Set-StrictMode -Version Latest
 Add-Type -AssemblyName System.Numerics
 
 $RuleGroup = 'Secure Desktop Stream'
+
+if ($OpenPairing -and $ClosePairing) {
+    throw 'Cannot specify both -OpenPairing and -ClosePairing.'
+}
 
 if ($Uninstall) {
     Get-NetFirewallRule -DisplayName 'SDS-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
@@ -67,7 +73,63 @@ function Get-ComplementRange([System.Net.IPAddress[]]$Exclude, [System.Net.Socke
         $start = $point + 1
     }
     if ($start -le $max) { $ranges += '{0}-{1}' -f (ConvertFrom-Number $start $length), (ConvertFrom-Number $max $length) }
-    return $ranges
+    return , $ranges
+}
+
+function Get-NonControllerRange([System.Net.IPAddress[]]$Addresses) {
+    $combined = [string[]]@(
+        (Get-ComplementRange $Addresses ([System.Net.Sockets.AddressFamily]::InterNetwork)) +
+        (Get-ComplementRange $Addresses ([System.Net.Sockets.AddressFamily]::InterNetworkV6))
+    )
+    return , $combined
+}
+
+function Get-RuleLanAddresses([string]$RuleName) {
+    $found = @()
+    $rule = Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue
+    if ($rule) {
+        $addrFilters = $rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue
+        foreach ($filter in @($addrFilters)) {
+            if ($null -ne $filter -and $filter.RemoteAddress) {
+                foreach ($entry in @($filter.RemoteAddress)) {
+                    $candidate = ([string]$entry).Trim()
+                    if (-not $candidate -or $candidate -eq 'Any') { continue }
+                    $candidate = $candidate -replace '/(?:32|128|255\.255\.255\.255)$', ''
+                    $parsedExisting = $null
+                    if ([System.Net.IPAddress]::TryParse($candidate, [ref]$parsedExisting)) {
+                        if ($parsedExisting.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { $parsedExisting.ScopeId = 0 }
+                        if (Test-LanAddress $parsedExisting) {
+                            $found += $parsedExisting
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return $found
+}
+
+if ($ClosePairing) {
+    Get-NetFirewallRule -DisplayName 'SDS-Pairing-47989' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    $blockPairingRules = @(Get-NetFirewallRule -DisplayName 'SDS-Block-Pairing-47989' -ErrorAction SilentlyContinue)
+    if ($blockPairingRules.Count -eq 0) {
+        throw 'Cannot close 47989/tcp pairing rule on -ClosePairing: SDS-Block-Pairing-47989 is missing; re-run full configuration with -ControllerIp.'
+    }
+    $blockPairingRules | Enable-NetFirewallRule
+    $existingControllers = [System.Net.IPAddress[]]@(Get-RuleLanAddresses 'SDS-Allow-HTTPS-47984')
+    if ($existingControllers.Count -eq 0) {
+        throw 'Cannot restore non-controller block rules on -ClosePairing: SDS-Allow-HTTPS-47984 has no valid LAN controller addresses; re-run full configuration with -ControllerIp.'
+    }
+    $nonController = Get-NonControllerRange $existingControllers
+    $nonCtrlTcpRules = @(Get-NetFirewallRule -DisplayName 'SDS-Block-NonController-TCP' -ErrorAction SilentlyContinue)
+    $nonCtrlProgRules = @(Get-NetFirewallRule -DisplayName 'SDS-Block-Sunshine-NonController-In' -ErrorAction SilentlyContinue)
+    if ($nonCtrlTcpRules.Count -eq 0 -or $nonCtrlProgRules.Count -eq 0) {
+        throw 'Cannot restore non-controller block rules on -ClosePairing: required SDS-Block-* rule is missing; re-run full configuration with -ControllerIp.'
+    }
+    $nonCtrlTcpRules | Set-NetFirewallRule -RemoteAddress $nonController
+    $nonCtrlProgRules | Set-NetFirewallRule -RemoteAddress $nonController
+    Write-Output 'Closed 47989/tcp pairing firewall rule'
+    exit 0
 }
 
 $controllers = @()
@@ -88,62 +150,139 @@ foreach ($item in $ControllerIp) {
 }
 if ($controllers.Count -eq 0) { throw 'At least one -ControllerIp is required.' }
 $remote = @($controllers | ForEach-Object { $_.ToString() } | Sort-Object -Unique)
-$nonController = @(
-    (Get-ComplementRange $controllers ([System.Net.Sockets.AddressFamily]::InterNetwork)) +
-    (Get-ComplementRange $controllers ([System.Net.Sockets.AddressFamily]::InterNetworkV6))
-)
+$nonController = Get-NonControllerRange $controllers
 
-$expandedDir = [Environment]::ExpandEnvironmentVariables($InstallDir)
+$currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($TargetUserSid) {
+    if ($TargetUserSid.Contains("`r") -or $TargetUserSid.Contains("`n") -or ($TargetUserSid -notmatch '^S-1-\d+(-\d+)+$')) {
+        throw "Invalid -TargetUserSid format: $TargetUserSid"
+    }
+    $sid = $TargetUserSid
+} else {
+    $sid = $currentSid
+}
+
+if ($TargetUserProfile) {
+    if ($TargetUserProfile.Contains([char]0) -or $TargetUserProfile.Contains("`r") -or $TargetUserProfile.Contains("`n") -or (($TargetUserProfile -split '[\\/]') -contains '..')) {
+        throw "Invalid -TargetUserProfile path: $TargetUserProfile"
+    }
+    $targetProfile = [System.IO.Path]::GetFullPath($TargetUserProfile)
+} else {
+    $targetProfile = $env:USERPROFILE
+}
+
+function Expand-SdsTargetVariables([string]$RawValue) {
+    if (-not $RawValue) { return $RawValue }
+    $expanded = $RawValue
+    if ($TargetUserProfile) {
+        $targetLocalAppData = Join-Path $targetProfile 'AppData\Local'
+        $targetAppData = Join-Path $targetProfile 'AppData\Roaming'
+        $expanded = [Regex]::Replace($expanded, '%USERPROFILE%', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $targetProfile }, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $expanded = [Regex]::Replace($expanded, '%LOCALAPPDATA%', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $targetLocalAppData }, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        $expanded = [Regex]::Replace($expanded, '%APPDATA%', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $targetAppData }, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
+    return [Environment]::ExpandEnvironmentVariables($expanded)
+}
+
+$expandedDir = Expand-SdsTargetVariables $InstallDir
 if (-not $SunshineExe) { $SunshineExe = Join-Path $expandedDir 'sunshine.exe' }
-$SunshineExe = [Environment]::ExpandEnvironmentVariables($SunshineExe)
-$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$SunshineExe = Expand-SdsTargetVariables $SunshineExe
 
 function Protect-PrivateDirectory([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path)) { New-Item -ItemType Directory -Path $Path -Force | Out-Null }
-    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw "Refusing to protect a reparse point: $Path"
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $root = [System.IO.Path]::GetPathRoot($fullPath)
+    $segments = @()
+    $probe = $fullPath
+    while ($probe -and ($probe -ine $root)) {
+        $segments += $probe
+        $parent = Split-Path -Path $probe -Parent
+        if (-not $parent -or ($parent -ieq $probe)) { break }
+        $probe = $parent
+    }
+    [Array]::Reverse($segments)
+    foreach ($segment in $segments) {
+        $existingItem = Get-Item -LiteralPath $segment -Force -ErrorAction SilentlyContinue
+        if ($null -ne $existingItem) {
+            if ($existingItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing to traverse or protect a reparse point: $segment"
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $fullPath) {
+        if (-not (Test-Path -LiteralPath $fullPath -PathType Container)) {
+            throw "Refusing to protect non-directory path: $fullPath"
+        }
+        if ((Get-Item -LiteralPath $fullPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to protect a reparse point: $fullPath"
+        }
+    } else {
+        [IO.Directory]::CreateDirectory($fullPath) | Out-Null
+        if ((Get-Item -LiteralPath $fullPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to protect a reparse point: $fullPath"
+        }
+    }
+    $owner = (Get-Acl -LiteralPath $fullPath).GetOwner([Security.Principal.SecurityIdentifier])
+    if ($null -eq $owner -or $owner.Value -notin @($sid, $currentSid, 'S-1-5-18', 'S-1-5-32-544')) {
+        $ownerVal = if ($null -eq $owner) { '<null>' } else { $owner.Value }
+        throw "Untrusted directory owner ($ownerVal) on private path: $fullPath"
     }
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
-    $acl.SetSecurityDescriptorSddlForm("O:$sid" + "D:P(A;OICI;FA;;;$sid)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    $acl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sid)")
+    Set-Acl -LiteralPath $fullPath -AclObject $acl
 }
 
 function New-SdsRule([hashtable]$Rule) {
-    New-NetFirewallRule -Group $RuleGroup @Rule | Out-Null
+    return (New-NetFirewallRule -Group $RuleGroup @Rule)
 }
 
-Protect-PrivateDirectory (Join-Path $env:USERPROFILE 'Downloads\Moonlight')
-Protect-PrivateDirectory (Join-Path $env:USERPROFILE 'Downloads\Moonlight\Outbox')
-Protect-PrivateDirectory (Join-Path $expandedDir 'config')
+if (-not $OpenPairing) {
+    Protect-PrivateDirectory (Join-Path $targetProfile 'Downloads\Moonlight')
+    Protect-PrivateDirectory (Join-Path $targetProfile 'Downloads\Moonlight\Outbox')
+    Protect-PrivateDirectory (Join-Path $expandedDir 'config')
+}
 
 # 47989/tcp stays blocked for everyone (block rules win over allow rules) except while pairing.
 if ($OpenPairing) {
+    $allControllers = [System.Net.IPAddress[]]@(@($controllers) + @(Get-RuleLanAddresses 'SDS-Allow-HTTPS-47984'))
+    $pairingNonController = Get-NonControllerRange $allControllers
+    Get-NetFirewallRule -DisplayName 'SDS-Block-NonController-TCP' -ErrorAction SilentlyContinue | Set-NetFirewallRule -RemoteAddress $pairingNonController
+    Get-NetFirewallRule -DisplayName 'SDS-Block-Sunshine-NonController-In' -ErrorAction SilentlyContinue | Set-NetFirewallRule -RemoteAddress $pairingNonController
     Get-NetFirewallRule -DisplayName 'SDS-Pairing-47989' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     Get-NetFirewallRule -DisplayName 'SDS-Block-Pairing-47989' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
-    New-SdsRule @{ DisplayName = 'SDS-Pairing-47989'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 47989; RemoteAddress = $remote; Profile = 'Private,Domain' }
+    [void](New-SdsRule @{ DisplayName = 'SDS-Pairing-47989'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 47989; RemoteAddress = $remote; Profile = 'Private,Domain' })
     Write-Output "Opened 47989/tcp temporarily for pairing from $($remote -join ', ')"
     exit 0
 }
 
-if ($ClosePairing) {
-    Get-NetFirewallRule -DisplayName 'SDS-Pairing-47989' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-    Get-NetFirewallRule -DisplayName 'SDS-Block-Pairing-47989' -ErrorAction SilentlyContinue | Enable-NetFirewallRule
-    Write-Output 'Closed 47989/tcp pairing firewall rule'
-    exit 0
+# Capture existing rules first, create all replacement block and allow rules, and only then remove old rules.
+$existingSdsRules = @(Get-NetFirewallRule -DisplayName 'SDS-*' -ErrorAction SilentlyContinue)
+$oldAllowRules = @($existingSdsRules | Where-Object { $_.DisplayName -like 'SDS-Allow-*' -or $_.DisplayName -like 'SDS-Pairing-*' })
+$oldBlockRules = @($existingSdsRules | Where-Object { $_.DisplayName -notlike 'SDS-Allow-*' -and $_.DisplayName -notlike 'SDS-Pairing-*' })
+$createdRules = @()
+try {
+    $createdRules += New-SdsRule @{ DisplayName = 'SDS-Block-WebUI-47990'; Direction = 'Inbound'; Action = 'Block'; Protocol = 'TCP'; LocalPort = 47990 }
+    $createdRules += New-SdsRule @{ DisplayName = 'SDS-Block-Pairing-47989'; Direction = 'Inbound'; Action = 'Block'; Protocol = 'TCP'; LocalPort = 47989 }
+    $createdRules += New-SdsRule @{ DisplayName = 'SDS-Block-NonController-TCP'; Direction = 'Inbound'; Action = 'Block'; Protocol = 'TCP'; LocalPort = @('47984', '47989', '47990', '48010'); RemoteAddress = $nonController }
+    $createdRules += New-SdsRule @{ DisplayName = 'SDS-Block-NonController-UDP'; Direction = 'Inbound'; Action = 'Block'; Protocol = 'UDP'; LocalPort = '47998-48010'; RemoteAddress = $nonController }
+    $createdRules += New-SdsRule @{ DisplayName = 'SDS-Block-Sunshine-NonController-In'; Direction = 'Inbound'; Action = 'Block'; Program = $SunshineExe; RemoteAddress = $nonController }
+    $createdRules += New-SdsRule @{ DisplayName = 'SDS-Block-Sunshine-NonLAN-Out'; Direction = 'Outbound'; Action = 'Block'; Program = $SunshineExe; RemoteAddress = @($NonLanIPv4 + $NonLanIPv6) }
+    $createdRules += New-SdsRule @{ DisplayName = 'SDS-Allow-HTTPS-47984'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 47984; RemoteAddress = $remote; Profile = 'Private,Domain' }
+    $createdRules += New-SdsRule @{ DisplayName = 'SDS-Allow-RTSP-48010'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 48010; RemoteAddress = $remote; Profile = 'Private,Domain' }
+    $createdRules += New-SdsRule @{ DisplayName = 'SDS-Allow-Stream-UDP'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP'; LocalPort = '47998-48000'; RemoteAddress = $remote; Profile = 'Private,Domain' }
+    if ($EnableMic) {
+        $createdRules += New-SdsRule @{ DisplayName = 'SDS-Allow-Mic-48002'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP'; LocalPort = 48002; RemoteAddress = $remote; Profile = 'Private,Domain' }
+    }
+} catch {
+    if ($createdRules.Count -gt 0) {
+        $createdRules | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    }
+    throw
 }
-
-Get-NetFirewallRule -DisplayName 'SDS-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-New-SdsRule @{ DisplayName = 'SDS-Block-WebUI-47990'; Direction = 'Inbound'; Action = 'Block'; Protocol = 'TCP'; LocalPort = 47990 }
-New-SdsRule @{ DisplayName = 'SDS-Block-Pairing-47989'; Direction = 'Inbound'; Action = 'Block'; Protocol = 'TCP'; LocalPort = 47989 }
-New-SdsRule @{ DisplayName = 'SDS-Block-NonController-TCP'; Direction = 'Inbound'; Action = 'Block'; Protocol = 'TCP'; LocalPort = @('47984', '47989', '47990', '48010'); RemoteAddress = $nonController }
-New-SdsRule @{ DisplayName = 'SDS-Block-NonController-UDP'; Direction = 'Inbound'; Action = 'Block'; Protocol = 'UDP'; LocalPort = '47998-48010'; RemoteAddress = $nonController }
-New-SdsRule @{ DisplayName = 'SDS-Block-Sunshine-NonController-In'; Direction = 'Inbound'; Action = 'Block'; Program = $SunshineExe; RemoteAddress = $nonController }
-New-SdsRule @{ DisplayName = 'SDS-Block-Sunshine-NonLAN-Out'; Direction = 'Outbound'; Action = 'Block'; Program = $SunshineExe; RemoteAddress = @($NonLanIPv4 + $NonLanIPv6) }
-New-SdsRule @{ DisplayName = 'SDS-Allow-HTTPS-47984'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 47984; RemoteAddress = $remote; Profile = 'Private,Domain' }
-New-SdsRule @{ DisplayName = 'SDS-Allow-RTSP-48010'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 48010; RemoteAddress = $remote; Profile = 'Private,Domain' }
-New-SdsRule @{ DisplayName = 'SDS-Allow-Stream-UDP'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP'; LocalPort = '47998-48000'; RemoteAddress = $remote; Profile = 'Private,Domain' }
-if ($EnableMic) {
-    New-SdsRule @{ DisplayName = 'SDS-Allow-Mic-48002'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP'; LocalPort = 48002; RemoteAddress = $remote; Profile = 'Private,Domain' }
+if ($oldAllowRules.Count -gt 0) {
+    $oldAllowRules | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+}
+if ($oldBlockRules.Count -gt 0) {
+    $oldBlockRules | Remove-NetFirewallRule -ErrorAction SilentlyContinue
 }
 
 # Rules Windows created from an "allow access" prompt would widen exposure; block rules above still win.

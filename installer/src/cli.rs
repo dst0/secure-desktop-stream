@@ -1,19 +1,26 @@
 //! CLI command definitions and execution handlers for `sds-installer`.
 
 use crate::archive::{
-    detect_archive_kind, extract_tar_gz_safe, extract_zip_safe, inspect_binary_header,
-    verify_archive_file, write_atomic, ArchiveKind, ExtractionLimits, MAX_ARCHIVE_BYTES,
+    extract_archive_auto, inspect_binary_header, verify_archive_file, write_atomic, BinaryFormat,
+    ExtractionLimits, MAX_ARCHIVE_BYTES,
 };
 use crate::config_gen::{
-    generate_host_bundle, EncoderKind, FirewallBackend, HostConfigParams, HostProfileKind,
+    generate_host_bundle, DesktopPrivilegeMode, EncoderKind, FirewallBackend, HostConfigParams,
+    HostProfileKind,
 };
 use crate::deps::{
     check_dependencies, install_missing_dependencies, DependencyCheckRequest,
     DependencyInstallRequest, DependencyRole,
 };
+use crate::elevation::SudoSecret;
+use crate::fleet::{
+    apply_macos_client_swap, collect_fleet_status, run_fleet_update, save_host_ssh_override,
+    FleetEvent, FleetHostSpec, FleetUpdateRequest,
+};
 use crate::installer_ops::{
-    deploy_host_ssh, install_client, install_host_local, ClientInstallRequest, ClientSource,
-    InstallScope, LocalHostInstallRequest, ProgressEmitter, ProgressEvent, SshDeployRequest,
+    deploy_host_ssh_with_auth, install_client, install_host_local_with_auth, ClientInstallRequest,
+    ClientSource, InstallScope, LocalHostInstallRequest, ProgressEmitter, ProgressEvent,
+    SshDeployRequest,
 };
 use crate::native_gui::run_native_gui;
 use crate::platform::{collect_preflight, current_os, detect_repo_root};
@@ -33,7 +40,7 @@ use tokio::sync::broadcast;
 #[command(
     name = "sds-installer",
     version,
-    about = "Cross-platform hardened installer, dependency manager & uninstaller for Secure Desktop Stream"
+    about = "Cross-platform hardened installer, dependency manager, uninstaller & fleet orchestrator for Secure Desktop Stream"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -42,6 +49,7 @@ pub struct Cli {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ProfileArg {
+    LinuxVirtualWayland,
     LinuxVirtualX11,
     LinuxPhysicalX11,
     WindowsHost,
@@ -50,10 +58,28 @@ pub enum ProfileArg {
 impl From<ProfileArg> for HostProfileKind {
     fn from(value: ProfileArg) -> Self {
         match value {
+            ProfileArg::LinuxVirtualWayland => Self::LinuxVirtualWayland,
             ProfileArg::LinuxVirtualX11 => Self::LinuxVirtualX11,
             ProfileArg::LinuxPhysicalX11 => Self::LinuxPhysicalX11,
             ProfileArg::WindowsHost => Self::WindowsHost,
         }
+    }
+}
+
+fn resolve_dual_display(
+    profile: HostProfileKind,
+    dual_display: bool,
+    no_dual_display: bool,
+) -> bool {
+    if !profile.is_virtual_linux() {
+        return false;
+    }
+    if dual_display {
+        true
+    } else if no_dual_display {
+        false
+    } else {
+        profile.default_dual_display()
     }
 }
 
@@ -117,9 +143,25 @@ impl From<ScopeArg> for InstallScope {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum DesktopPrivilegesArg {
+    AllowSudo,
+    NoNewPrivileges,
+}
+
+impl From<DesktopPrivilegesArg> for DesktopPrivilegeMode {
+    fn from(value: DesktopPrivilegesArg) -> Self {
+        match value {
+            DesktopPrivilegesArg::AllowSudo => Self::AllowSudo,
+            DesktopPrivilegesArg::NoNewPrivileges => Self::NoNewPrivileges,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum DepRoleArg {
     Client,
     ClientBuild,
+    HostVirtualWayland,
     HostVirtual,
     HostPhysical,
     HostWindows,
@@ -133,6 +175,7 @@ impl From<DepRoleArg> for DependencyRole {
         match value {
             DepRoleArg::Client => Self::Client,
             DepRoleArg::ClientBuild => Self::ClientBuild,
+            DepRoleArg::HostVirtualWayland => Self::HostVirtualWayland,
             DepRoleArg::HostVirtual => Self::HostVirtual,
             DepRoleArg::HostPhysical => Self::HostPhysical,
             DepRoleArg::HostWindows => Self::HostWindows,
@@ -200,12 +243,12 @@ pub enum DepsAction {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Launch the pure native software-rendered GUI wizard (default on desktop)
+    /// Launch the pure CPU software-rendered iced GUI wizard (tiny-skia, zero GPU/WebView/HTML)
     Gui {
         #[arg(long)]
         repo_root: Option<PathBuf>,
     },
-    /// Launch the interactive native terminal wizard (default on SSH / headless TTY)
+    /// Launch the pure native Ratatui terminal wizard (for headless Linux / SSH sessions)
     Tui {
         #[arg(long)]
         repo_root: Option<PathBuf>,
@@ -271,6 +314,12 @@ pub enum Commands {
         no_native_file_clipboard: bool,
         #[arg(long)]
         no_mic: bool,
+        #[arg(long, conflicts_with = "no_dual_display")]
+        dual_display: bool,
+        #[arg(long, conflicts_with = "dual_display")]
+        no_dual_display: bool,
+        #[arg(long, value_enum, default_value = "allow-sudo")]
+        desktop_privileges: DesktopPrivilegesArg,
         #[arg(long)]
         out: PathBuf,
     },
@@ -315,6 +364,12 @@ pub enum Commands {
         render_device: Option<String>,
         #[arg(long, value_enum, default_value = "auto")]
         firewall: FirewallArg,
+        #[arg(long, value_enum, default_value = "allow-sudo")]
+        desktop_privileges: DesktopPrivilegesArg,
+        #[arg(long, conflicts_with = "no_dual_display")]
+        dual_display: bool,
+        #[arg(long, conflicts_with = "dual_display")]
+        no_dual_display: bool,
         #[arg(long)]
         archive: Option<String>,
         #[arg(long)]
@@ -323,6 +378,12 @@ pub enum Commands {
         from_source: bool,
         #[arg(long)]
         repo_root: Option<String>,
+        #[arg(long)]
+        with_storage_tools: bool,
+        #[arg(long)]
+        execute_sudo: bool,
+        #[arg(long)]
+        sudo_stdin: bool,
         #[arg(long)]
         auto_deps: bool,
         #[arg(long)]
@@ -350,6 +411,12 @@ pub enum Commands {
         render_device: Option<String>,
         #[arg(long, value_enum, default_value = "auto")]
         firewall: FirewallArg,
+        #[arg(long, value_enum, default_value = "allow-sudo")]
+        desktop_privileges: DesktopPrivilegesArg,
+        #[arg(long, conflicts_with = "no_dual_display")]
+        dual_display: bool,
+        #[arg(long, conflicts_with = "dual_display")]
+        no_dual_display: bool,
         #[arg(long)]
         archive: Option<String>,
         #[arg(long)]
@@ -359,7 +426,11 @@ pub enum Commands {
         #[arg(long)]
         strict_ssh_host_key: bool,
         #[arg(long)]
+        with_storage_tools: bool,
+        #[arg(long)]
         execute_sudo: bool,
+        #[arg(long)]
+        sudo_stdin: bool,
         #[arg(long)]
         auto_deps: bool,
         #[arg(long)]
@@ -401,6 +472,88 @@ pub enum Commands {
         #[arg(long)]
         platform: Option<String>,
     },
+    /// Inspect reviewed origin/main commits, all paired Linux hosts, and local Mac client status
+    FleetStatus {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        hosts_file: Option<PathBuf>,
+        #[arg(long)]
+        hosts_stdin: bool,
+        #[arg(long)]
+        build_ssh: Option<String>,
+        #[arg(long)]
+        no_fetch: bool,
+        #[arg(long)]
+        strict_ssh_host_key: bool,
+        #[arg(long, value_enum, default_value = "user")]
+        scope: ScopeArg,
+        #[arg(long)]
+        dest_app: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build once from reviewed origin/main and deploy/verify all hosts (+ optional Mac client self-update)
+    FleetUpdate {
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        hosts_file: Option<PathBuf>,
+        #[arg(long)]
+        hosts_stdin: bool,
+        #[arg(long)]
+        build_ssh: Option<String>,
+        #[arg(long, default_value_t = 4)]
+        cpus: u32,
+        #[arg(long)]
+        no_hosts: bool,
+        #[arg(long)]
+        include_client: bool,
+        #[arg(long)]
+        run_host_tests: bool,
+        #[arg(long)]
+        no_fetch: bool,
+        #[arg(long)]
+        strict_ssh_host_key: bool,
+        #[arg(long, value_enum, default_value = "user")]
+        scope: ScopeArg,
+        #[arg(long)]
+        dest_app: Option<PathBuf>,
+        #[arg(long)]
+        moonlight_pid: Option<u32>,
+        #[arg(long)]
+        cancel_file: Option<PathBuf>,
+        #[arg(long)]
+        ndjson: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Save an optional per-host SSH target override into fleet-hosts.json
+    FleetSaveHost {
+        #[arg(long, default_value = "")]
+        uuid: String,
+        #[arg(long)]
+        host_ip: String,
+        #[arg(long)]
+        ssh: String,
+        #[arg(long)]
+        install_dir: Option<String>,
+        #[arg(long)]
+        service_name: Option<String>,
+    },
+    /// Wait for Moonlight to exit, atomically swap staged .app bundle, and relaunch with crash rollback
+    ApplyClientSwap {
+        #[arg(long)]
+        staged_app: PathBuf,
+        #[arg(long)]
+        dest_app: PathBuf,
+        #[arg(long)]
+        wait_pid: Option<u32>,
+        #[arg(long)]
+        relaunch: bool,
+    },
 }
 
 fn spawn_cli_log_printer() -> ProgressEmitter {
@@ -411,6 +564,21 @@ fn spawn_cli_log_printer() -> ProgressEmitter {
         }
     });
     ProgressEmitter::new(Some(tx))
+}
+
+fn read_sudo_secret_from_stdin(enabled: bool) -> Result<Option<SudoSecret>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("read stdin line: {e}"))?;
+    let secret = SudoSecret::from_owned(line);
+    if secret.is_none() {
+        return Err("Empty sudo password on stdin".into());
+    }
+    Ok(secret)
 }
 
 fn has_linux_display() -> bool {
@@ -449,6 +617,11 @@ fn resolve_default_launch() -> Option<Commands> {
 }
 
 pub fn run_cli(cli: Cli) -> ExitCode {
+    ExitCode::from(run_cli_status(cli))
+}
+
+/// Executes `sds-installer` CLI and returns the numeric exit status code.
+pub fn run_cli_status(cli: Cli) -> u8 {
     let command = match cli.command {
         Some(cmd) => cmd,
         None => match resolve_default_launch() {
@@ -461,9 +634,9 @@ pub fn run_cli(cli: Cli) -> ExitCode {
                     "Run inside an interactive terminal with `sds-installer tui`, or use CLI subcommands:"
                 );
                 eprintln!(
-                    "  sds-installer preflight | deps | probe | gen-config | install-client | install-host | deploy-ssh | uninstall"
+                    "  sds-installer preflight | deps | gen-config | probe | install-client | install-host | deploy-ssh | uninstall | fleet-status | fleet-update"
                 );
-                return ExitCode::from(2);
+                return 2;
             }
         },
     };
@@ -473,28 +646,28 @@ pub fn run_cli(cli: Cli) -> ExitCode {
             if current_os() == "linux" && !has_linux_display() {
                 eprintln!("Cannot start desktop GUI: neither DISPLAY nor WAYLAND_DISPLAY is set.");
                 eprintln!("Run `sds-installer tui` for the native terminal wizard instead.");
-                return ExitCode::from(2);
+                return 2;
             }
             let detected_root = detect_repo_root(repo_root.as_deref());
             match run_native_gui(detected_root) {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(()) => 0,
                 Err(e) => {
                     eprintln!("Error starting native GUI: {e}");
-                    ExitCode::from(1)
+                    1
                 }
             }
         }
         Commands::Tui { repo_root } => {
             if !is_interactive_tty() {
                 eprintln!("`sds-installer tui` requires an interactive terminal (TTY).");
-                return ExitCode::from(2);
+                return 2;
             }
             let detected_root = detect_repo_root(repo_root.as_deref());
             match run_tui(detected_root) {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(()) => 0,
                 Err(e) => {
                     eprintln!("Error running native TUI: {e}");
-                    ExitCode::from(1)
+                    1
                 }
             }
         }
@@ -522,252 +695,150 @@ pub fn run_cli(cli: Cli) -> ExitCode {
                     "Cargo: {} ({:?})",
                     report.cargo_available, report.rustc_version
                 );
+                if let Some(ref lin) = report.linux {
+                    println!(
+                        "Linux distro: {} | pkexec: {} | missing host pkgs: {:?} | missing storage tools: {:?}",
+                        lin.distro_family,
+                        lin.pkexec_available,
+                        lin.missing_host_packages,
+                        lin.missing_storage_packages
+                    );
+                }
                 for w in &report.warnings {
                     println!("  [{}] {}: {}", w.severity, w.code, w.title_en);
                 }
             }
-            ExitCode::SUCCESS
+            0
         }
-        Commands::GenConfig {
-            profile,
-            controller_ip,
-            instance_name,
-            display,
-            resolution,
-            encoder,
-            render_device,
-            firewall,
-            no_clipboard,
-            no_file_transfer,
-            no_native_file_clipboard,
-            no_mic,
-            out,
-        } => {
-            let params = HostConfigParams {
-                instance_name,
-                controller_ip,
-                profile: profile.into(),
-                display,
-                resolution,
-                encoder: encoder.into(),
-                render_device,
-                enable_clipboard: !no_clipboard,
-                enable_file_transfer: !no_file_transfer,
-                enable_native_file_clipboard: !no_native_file_clipboard,
-                enable_mic: !no_mic,
-                firewall_backend: firewall.into(),
-                install_dir: None,
-            };
-            match generate_host_bundle(&params) {
-                Ok(bundle) => {
-                    for file in bundle.files.values() {
-                        let dest = out.join(&file.rel_path);
-                        let exec = file.mode == "0755";
-                        if let Err(e) = write_atomic(&dest, file.content.as_bytes(), exec) {
-                            eprintln!("Failed writing {}: {e}", dest.display());
-                            return ExitCode::from(1);
-                        }
-                    }
-                    let fw_json = serde_json::to_vec_pretty(&bundle.firewall).unwrap_or_default();
-                    let _ = write_atomic(&out.join("firewall-commands.json"), &fw_json, false);
-                    println!(
-                        "Generated {} files for '{}' in {}",
-                        bundle.files.len(),
-                        bundle.profile.as_str(),
-                        out.display()
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("Config generation error: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        Commands::VerifyArchive {
-            archive,
-            sha256,
-            platform,
-        } => {
-            if let Err(e) = verify_archive_file(&archive, &sha256, MAX_ARCHIVE_BYTES) {
-                eprintln!("Archive verification failed: {e}");
-                return ExitCode::from(1);
-            }
-            let tmp = match tempfile::tempdir() {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("Temp dir failed: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            let limits = ExtractionLimits {
-                allow_bundle_internal_symlinks: platform.as_deref() == Some("macos"),
-                ..ExtractionLimits::default()
-            };
-            let extracted = match detect_archive_kind(&archive) {
-                Ok(ArchiveKind::TarGz) => extract_tar_gz_safe(&archive, tmp.path(), limits),
-                Ok(ArchiveKind::Zip) => extract_zip_safe(&archive, tmp.path(), limits),
-                Err(e) => Err(e),
-            };
-            match extracted {
-                Ok(paths) => {
-                    let mut binaries = 0usize;
-                    for p in &paths {
-                        if let Ok(info) = inspect_binary_header(p) {
-                            binaries += 1;
-                            println!(
-                                "Verified binary: {} -> {:?} ({})",
-                                p.display(),
-                                info.format,
-                                info.arch
-                            );
-                        }
-                    }
-                    println!(
-                        "Verified archive {} ({} files, {} recognized executables)",
-                        archive.display(),
-                        paths.len(),
-                        binaries
-                    );
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("Archive extraction check failed: {e}");
-                    ExitCode::from(1)
-                }
-            }
-        }
-        async_cmd => {
+        Commands::Deps { action } => {
             let rt = match Runtime::new() {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("Failed starting Tokio runtime: {e}");
-                    return ExitCode::from(1);
+                    return 1;
                 }
             };
-            rt.block_on(run_async_command(async_cmd))
-        }
-    }
-}
-
-async fn run_async_command(cmd: Commands) -> ExitCode {
-    match cmd {
-        Commands::Deps { action } => match action {
-            DepsAction::Check {
-                role,
-                ssh,
-                no_require_pq_ssh,
-                strict_ssh_host_key,
-                json,
-            } => {
-                let req = DependencyCheckRequest {
-                    role: role.into(),
-                    ssh_target: ssh,
-                    require_pq_ssh: !no_require_pq_ssh,
+            match action {
+                DepsAction::Check {
+                    role,
+                    ssh,
+                    no_require_pq_ssh,
                     strict_ssh_host_key,
-                };
-                match check_dependencies(&req).await {
-                    Ok(rep) => {
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
-                            );
-                        } else {
-                            println!(
-                                "Target: {} ({}/{}, PM: {}) | Satisfied: {}",
-                                rep.target_label,
-                                rep.os,
-                                rep.arch,
-                                rep.package_manager.as_str(),
-                                rep.all_satisfied
-                            );
-                            for it in &rep.items {
-                                let mark = if it.present {
-                                    "OK"
-                                } else if it.required {
-                                    "MISSING"
-                                } else {
-                                    "OPT"
-                                };
-                                let ver = it.detected_version.as_deref().unwrap_or("-");
-                                let pkg = it.package_name.as_deref().unwrap_or("-");
-                                println!("  [{mark}] {} (pkg={pkg}, ver={ver})", it.name);
-                            }
-                            if !rep.install_commands.is_empty() {
+                    json,
+                } => {
+                    let req = DependencyCheckRequest {
+                        role: role.into(),
+                        ssh_target: ssh,
+                        require_pq_ssh: !no_require_pq_ssh,
+                        strict_ssh_host_key,
+                    };
+                    match rt.block_on(check_dependencies(&req)) {
+                        Ok(rep) => {
+                            if json {
                                 println!(
-                                    "\nInstall commands:\n  {}",
-                                    rep.install_commands.join("\n  ")
+                                    "{}",
+                                    serde_json::to_string_pretty(&rep)
+                                        .unwrap_or_else(|_| "{}".into())
                                 );
+                            } else {
+                                println!(
+                                    "Target: {} ({}/{}, PM: {}) | Satisfied: {}",
+                                    rep.target_label,
+                                    rep.os,
+                                    rep.arch,
+                                    rep.package_manager.as_str(),
+                                    rep.all_satisfied
+                                );
+                                for it in &rep.items {
+                                    let mark = if it.present {
+                                        "OK"
+                                    } else if it.required {
+                                        "MISSING"
+                                    } else {
+                                        "OPT"
+                                    };
+                                    let ver = it.detected_version.as_deref().unwrap_or("-");
+                                    let pkg = it.package_name.as_deref().unwrap_or("-");
+                                    println!("  [{mark}] {} (pkg={pkg}, ver={ver})", it.name);
+                                }
+                                if !rep.install_commands.is_empty() {
+                                    println!(
+                                        "\nInstall commands:\n  {}",
+                                        rep.install_commands.join("\n  ")
+                                    );
+                                }
+                            }
+                            if rep.all_satisfied {
+                                0
+                            } else {
+                                10
                             }
                         }
-                        if rep.all_satisfied {
-                            ExitCode::SUCCESS
-                        } else {
-                            ExitCode::from(10)
+                        Err(e) => {
+                            eprintln!("Dependency check failed: {e}");
+                            1
                         }
-                    }
-                    Err(e) => {
-                        eprintln!("Dependency check failed: {e}");
-                        ExitCode::from(1)
                     }
                 }
-            }
-            DepsAction::Install {
-                role,
-                ssh,
-                no_require_pq_ssh,
-                strict_ssh_host_key,
-                include_optional,
-                execute_sudo,
-                dry_run,
-                json,
-            } => {
-                let req = DependencyInstallRequest {
-                    role: role.into(),
-                    ssh_target: ssh,
-                    require_pq_ssh: !no_require_pq_ssh,
+                DepsAction::Install {
+                    role,
+                    ssh,
+                    no_require_pq_ssh,
                     strict_ssh_host_key,
                     include_optional,
                     execute_sudo,
                     dry_run,
-                };
-                let emitter = spawn_cli_log_printer();
-                match install_missing_dependencies(&req, &emitter).await {
-                    Ok(res) => {
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
-                            );
-                        } else {
-                            println!("{}", res.summary);
-                            if !res.commands_executed_or_planned.is_empty() {
+                    json,
+                } => {
+                    let req = DependencyInstallRequest {
+                        role: role.into(),
+                        ssh_target: ssh,
+                        require_pq_ssh: !no_require_pq_ssh,
+                        strict_ssh_host_key,
+                        include_optional,
+                        execute_sudo,
+                        dry_run,
+                    };
+                    match rt.block_on(async {
+                        let emitter = spawn_cli_log_printer();
+                        install_missing_dependencies(&req, &emitter).await
+                    }) {
+                        Ok(res) => {
+                            if json {
                                 println!(
-                                    "Commands:\n  {}",
-                                    res.commands_executed_or_planned.join("\n  ")
+                                    "{}",
+                                    serde_json::to_string_pretty(&res)
+                                        .unwrap_or_else(|_| "{}".into())
                                 );
+                            } else {
+                                println!("{}", res.summary);
+                                if !res.commands_executed_or_planned.is_empty() {
+                                    println!(
+                                        "Commands:\n  {}",
+                                        res.commands_executed_or_planned.join("\n  ")
+                                    );
+                                }
+                                if !res.elevated_commands.is_empty() {
+                                    println!("Elevated:\n  {}", res.elevated_commands.join("\n  "));
+                                }
+                                if !res.manual_steps.is_empty() {
+                                    println!("Manual steps:\n  {}", res.manual_steps.join("\n  "));
+                                }
                             }
-                            if !res.elevated_commands.is_empty() {
-                                println!("Elevated:\n  {}", res.elevated_commands.join("\n  "));
-                            }
-                            if !res.manual_steps.is_empty() {
-                                println!("Manual steps:\n  {}", res.manual_steps.join("\n  "));
+                            if res.ok || res.dry_run {
+                                0
+                            } else {
+                                2
                             }
                         }
-                        if res.ok || res.dry_run {
-                            ExitCode::SUCCESS
-                        } else {
-                            ExitCode::from(2)
+                        Err(e) => {
+                            eprintln!("Dependency installation failed: {e}");
+                            1
                         }
-                    }
-                    Err(e) => {
-                        eprintln!("Dependency installation failed: {e}");
-                        ExitCode::from(1)
                     }
                 }
             }
-        },
+        }
         Commands::Probe {
             host,
             port,
@@ -791,7 +862,14 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
                 strict_ssh_host_key,
                 ssh_cert_path: cert_path,
             };
-            match probe_host(&req).await {
+            let rt = match Runtime::new() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Failed starting Tokio runtime: {e}");
+                    return 1;
+                }
+            };
+            match rt.block_on(probe_host(&req)) {
                 Ok(report) => {
                     if json {
                         println!(
@@ -822,14 +900,76 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
                         );
                     }
                     match report.verdict {
-                        HostProbeVerdict::ReadyHardened => ExitCode::SUCCESS,
-                        HostProbeVerdict::ReadyNeedsPairingLockdown => ExitCode::from(10),
-                        _ => ExitCode::from(2),
+                        HostProbeVerdict::ReadyHardened => 0,
+                        HostProbeVerdict::ReadyNeedsPairingLockdown => 10,
+                        _ => 2,
                     }
                 }
                 Err(e) => {
                     eprintln!("Probe error: {e}");
-                    ExitCode::from(1)
+                    1
+                }
+            }
+        }
+        Commands::GenConfig {
+            profile,
+            controller_ip,
+            instance_name,
+            display,
+            resolution,
+            encoder,
+            render_device,
+            firewall,
+            no_clipboard,
+            no_file_transfer,
+            no_native_file_clipboard,
+            no_mic,
+            dual_display,
+            no_dual_display,
+            desktop_privileges,
+            out,
+        } => {
+            let profile: HostProfileKind = profile.into();
+            let params = HostConfigParams {
+                instance_name,
+                controller_ip,
+                profile,
+                display,
+                resolution,
+                encoder: encoder.into(),
+                render_device,
+                enable_clipboard: !no_clipboard,
+                enable_file_transfer: !no_file_transfer,
+                enable_native_file_clipboard: !no_native_file_clipboard,
+                enable_mic: !no_mic,
+                enable_dual_display: resolve_dual_display(profile, dual_display, no_dual_display),
+                desktop_privileges: desktop_privileges.into(),
+                firewall_backend: firewall.into(),
+                install_dir: None,
+            };
+            match generate_host_bundle(&params) {
+                Ok(bundle) => {
+                    for file in bundle.files.values() {
+                        let dest = out.join(&file.rel_path);
+                        let exec = file.mode == "0755";
+                        if let Err(e) = write_atomic(&dest, file.content.as_bytes(), exec) {
+                            eprintln!("Failed writing {}: {e}", dest.display());
+                            return 1;
+                        }
+                    }
+                    let fw_json = serde_json::to_vec_pretty(&bundle.firewall).unwrap_or_default();
+                    let _ = write_atomic(&out.join("firewall-commands.json"), &fw_json, false);
+                    println!(
+                        "Generated {} files for '{}' in {}",
+                        bundle.files.len(),
+                        bundle.profile.as_str(),
+                        out.display()
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("Config generation error: {e}");
+                    1
                 }
             }
         }
@@ -850,7 +990,7 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
             } else if let Some(path) = archive {
                 let Some(digest) = sha256 else {
                     eprintln!("--sha256 is required with --archive");
-                    return ExitCode::from(2);
+                    return 2;
                 };
                 ClientSource::Archive {
                     path,
@@ -859,7 +999,7 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
             } else if let Some(url) = release_url {
                 let Some(digest) = sha256 else {
                     eprintln!("--sha256 is required with --release-url");
-                    return ExitCode::from(2);
+                    return 2;
                 };
                 ClientSource::ReleaseUrl {
                     url,
@@ -867,7 +1007,7 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
                 }
             } else {
                 eprintln!("Specify one of --from-source, --archive, or --release-url");
-                return ExitCode::from(2);
+                return 2;
             };
 
             let req = ClientInstallRequest {
@@ -878,15 +1018,24 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
                 auto_deps,
                 dry_run,
             };
-            let emitter = spawn_cli_log_printer();
-            match install_client(&req, &emitter).await {
+            let rt = match Runtime::new() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Failed starting Tokio runtime: {e}");
+                    return 1;
+                }
+            };
+            match rt.block_on(async {
+                let emitter = spawn_cli_log_printer();
+                install_client(&req, &emitter).await
+            }) {
                 Ok(res) => {
                     println!("{}", res.summary);
-                    ExitCode::SUCCESS
+                    0
                 }
                 Err(e) => {
                     eprintln!("Client install failed: {e}");
-                    ExitCode::from(1)
+                    1
                 }
             }
         }
@@ -899,18 +1048,32 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
             encoder,
             render_device,
             firewall,
+            desktop_privileges,
+            dual_display,
+            no_dual_display,
             archive,
             sha256,
             from_source,
             repo_root,
+            with_storage_tools,
+            execute_sudo,
+            sudo_stdin,
             auto_deps,
             dry_run,
         } => {
+            let sudo_pw = match read_sudo_secret_from_stdin(sudo_stdin) {
+                Ok(pw) => pw,
+                Err(e) => {
+                    eprintln!("Failed reading sudo password from stdin: {e}");
+                    return 2;
+                }
+            };
+            let profile: HostProfileKind = profile.into();
             let req = LocalHostInstallRequest {
                 config: HostConfigParams {
                     instance_name,
                     controller_ip,
-                    profile: profile.into(),
+                    profile,
                     display,
                     resolution,
                     encoder: encoder.into(),
@@ -919,6 +1082,12 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
                     enable_file_transfer: true,
                     enable_native_file_clipboard: true,
                     enable_mic: true,
+                    enable_dual_display: resolve_dual_display(
+                        profile,
+                        dual_display,
+                        no_dual_display,
+                    ),
+                    desktop_privileges: desktop_privileges.into(),
                     firewall_backend: firewall.into(),
                     install_dir: None,
                 },
@@ -926,24 +1095,56 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
                 archive_sha256: sha256,
                 from_source,
                 repo_root,
+                include_storage_tools: with_storage_tools,
+                execute_sudo: execute_sudo || sudo_stdin,
                 auto_deps,
                 dry_run,
             };
-            let emitter = spawn_cli_log_printer();
-            match install_host_local(&req, &emitter).await {
+            let rt = match Runtime::new() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Failed starting Tokio runtime: {e}");
+                    return 1;
+                }
+            };
+            match rt.block_on(async {
+                let emitter = spawn_cli_log_printer();
+                install_host_local_with_auth(&req, sudo_pw, &emitter).await
+            }) {
                 Ok(res) => {
                     println!("{}", res.summary);
-                    if !res.elevated_commands.is_empty() {
+                    if !res.missing_packages_detected.is_empty() {
                         println!(
-                            "\nPrivileged commands to run:\n  {}",
-                            res.elevated_commands.join("\n  ")
+                            "Missing packages detected: {}",
+                            res.missing_packages_detected.join(" ")
                         );
                     }
-                    ExitCode::SUCCESS
+                    if !res.elevated_applied
+                        && (!res.elevated_commands.is_empty()
+                            || res.terminal_launcher_path.is_some())
+                    {
+                        if let Some(ref launcher) = res.terminal_launcher_path {
+                            println!("\n1-click terminal launcher: {launcher}");
+                        }
+                        if !res.elevated_commands.is_empty() {
+                            println!(
+                                "\nPrivileged commands to run:\n  {}",
+                                res.elevated_commands.join("\n  ")
+                            );
+                        }
+                    }
+                    if (execute_sudo || sudo_stdin) && !res.dry_run && !res.elevated_applied {
+                        let detail = res.auth_error.as_deref().unwrap_or(
+                            "elevated host setup was not applied (sudo/UAC authorization required or failed)",
+                        );
+                        eprintln!("Host install elevation failed: {detail}");
+                        return 1;
+                    }
+                    0
                 }
                 Err(e) => {
                     eprintln!("Host install failed: {e}");
-                    ExitCode::from(1)
+                    1
                 }
             }
         }
@@ -958,14 +1159,27 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
             encoder,
             render_device,
             firewall,
+            desktop_privileges,
+            dual_display,
+            no_dual_display,
             archive,
             sha256,
             no_require_pq_ssh,
             strict_ssh_host_key,
+            with_storage_tools,
             execute_sudo,
+            sudo_stdin,
             auto_deps,
             dry_run,
         } => {
+            let sudo_pw = match read_sudo_secret_from_stdin(sudo_stdin) {
+                Ok(pw) => pw,
+                Err(e) => {
+                    eprintln!("Failed reading sudo password from stdin: {e}");
+                    return 2;
+                }
+            };
+            let profile: HostProfileKind = profile.into();
             let req = SshDeployRequest {
                 ssh_target: ssh,
                 host_ip: host,
@@ -974,7 +1188,7 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
                 config: HostConfigParams {
                     instance_name,
                     controller_ip,
-                    profile: profile.into(),
+                    profile,
                     display,
                     resolution,
                     encoder: encoder.into(),
@@ -983,30 +1197,52 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
                     enable_file_transfer: true,
                     enable_native_file_clipboard: true,
                     enable_mic: true,
+                    enable_dual_display: resolve_dual_display(
+                        profile,
+                        dual_display,
+                        no_dual_display,
+                    ),
+                    desktop_privileges: desktop_privileges.into(),
                     firewall_backend: firewall.into(),
                     install_dir: None,
                 },
                 archive_path: archive,
                 archive_sha256: sha256,
-                execute_sudo,
+                include_storage_tools: with_storage_tools,
+                execute_sudo: execute_sudo || sudo_stdin,
                 auto_deps,
                 dry_run,
             };
-            let emitter = spawn_cli_log_printer();
-            match deploy_host_ssh(&req, &emitter).await {
+            let rt = match Runtime::new() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Failed starting Tokio runtime: {e}");
+                    return 1;
+                }
+            };
+            match rt.block_on(async {
+                let emitter = spawn_cli_log_printer();
+                deploy_host_ssh_with_auth(&req, sudo_pw, &emitter).await
+            }) {
                 Ok(res) => {
                     println!("{}", res.summary);
-                    if !res.elevated_commands.is_empty() {
-                        println!(
-                            "\nPrivileged commands to run on host:\n  {}",
-                            res.elevated_commands.join("\n  ")
-                        );
+                    if !res.elevated_applied {
+                        if let Some(ref launcher) = res.terminal_launcher_path {
+                            println!("1-click terminal launcher: {launcher}");
+                        }
                     }
-                    ExitCode::SUCCESS
+                    if (execute_sudo || sudo_stdin) && !res.dry_run && !res.elevated_applied {
+                        let detail = res.auth_error.as_deref().unwrap_or(
+                            "remote sudo setup was not applied (sudo authorization required or failed)",
+                        );
+                        eprintln!("SSH deploy elevation failed: {detail}");
+                        return 1;
+                    }
+                    0
                 }
                 Err(e) => {
                     eprintln!("SSH deploy failed: {e}");
-                    ExitCode::from(1)
+                    1
                 }
             }
         }
@@ -1028,7 +1264,7 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
                 eprintln!(
                     "Refusing non-dry-run uninstall without explicit confirmation. Pass --dry-run to preview or --yes to proceed."
                 );
-                return ExitCode::from(2);
+                return 2;
             }
             let req = UninstallRequest {
                 component: component.into(),
@@ -1042,8 +1278,17 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
                 user_only,
                 dry_run,
             };
-            let emitter = spawn_cli_log_printer();
-            match run_uninstall(&req, &emitter).await {
+            let rt = match Runtime::new() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Failed starting Tokio runtime: {e}");
+                    return 1;
+                }
+            };
+            match rt.block_on(async {
+                let emitter = spawn_cli_log_printer();
+                run_uninstall(&req, &emitter).await
+            }) {
                 Ok(res) => {
                     if json {
                         println!(
@@ -1058,19 +1303,479 @@ async fn run_async_command(cmd: Commands) -> ExitCode {
                                 res.elevated_commands.join("\n  ")
                             );
                         }
+                        if !res.remaining_artifacts.is_empty() {
+                            println!(
+                                "Remaining artifacts:\n  {}",
+                                res.remaining_artifacts.join("\n  ")
+                            );
+                        }
                     }
-                    if res.ok {
-                        ExitCode::SUCCESS
+                    if res.ok || res.dry_run {
+                        0
                     } else {
-                        ExitCode::from(1)
+                        1
                     }
                 }
                 Err(e) => {
                     eprintln!("Uninstall failed: {e}");
-                    ExitCode::from(1)
+                    1
                 }
             }
         }
-        _ => unreachable!("sync commands handled in run_cli"),
+        Commands::VerifyArchive {
+            archive,
+            sha256,
+            platform,
+        } => {
+            let expected_format = match platform.as_deref() {
+                None => None,
+                Some("macos") => Some(BinaryFormat::MachO),
+                Some("linux") => Some(BinaryFormat::Elf),
+                Some("windows") => Some(BinaryFormat::Pe),
+                Some(other) => {
+                    eprintln!(
+                        "Unsupported --platform '{other}' (expected macos, linux, or windows)"
+                    );
+                    return 2;
+                }
+            };
+            if let Err(e) = verify_archive_file(&archive, &sha256, MAX_ARCHIVE_BYTES) {
+                eprintln!("Archive verification failed: {e}");
+                return 1;
+            }
+            let tmp = match tempfile::tempdir() {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("Temp dir failed: {e}");
+                    return 1;
+                }
+            };
+            let limits = ExtractionLimits {
+                allow_bundle_internal_symlinks: platform.as_deref() == Some("macos"),
+                ..ExtractionLimits::default()
+            };
+            match extract_archive_auto(&archive, tmp.path(), limits) {
+                Ok(paths) => {
+                    let mut binaries = 0usize;
+                    let mut matching_binaries = 0usize;
+                    for p in &paths {
+                        if let Ok(info) = inspect_binary_header(p) {
+                            binaries += 1;
+                            if let Some(ref want_fmt) = expected_format {
+                                if info.format != *want_fmt {
+                                    eprintln!(
+                                        "Platform binary mismatch for {}: expected {:?}, found {:?} ({})",
+                                        p.display(),
+                                        want_fmt,
+                                        info.format,
+                                        info.arch
+                                    );
+                                    return 1;
+                                }
+                                matching_binaries += 1;
+                            }
+                            println!(
+                                "Verified binary: {} -> {:?} ({})",
+                                p.display(),
+                                info.format,
+                                info.arch
+                            );
+                        }
+                    }
+                    if let Some(ref p_name) = platform {
+                        if matching_binaries == 0 {
+                            eprintln!(
+                                "No recognized {p_name} executable binaries found in {}",
+                                archive.display()
+                            );
+                            return 1;
+                        }
+                    }
+                    println!(
+                        "Verified archive {} ({} files, {} recognized executables)",
+                        archive.display(),
+                        paths.len(),
+                        binaries
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("Archive extraction check failed: {e}");
+                    1
+                }
+            }
+        }
+        Commands::FleetStatus {
+            repo_root,
+            hosts_file,
+            hosts_stdin,
+            build_ssh,
+            no_fetch,
+            strict_ssh_host_key,
+            scope,
+            dest_app,
+            json,
+        } => {
+            let hosts = match load_fleet_hosts_arg(hosts_file.as_deref(), hosts_stdin) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("Invalid fleet hosts input: {e}");
+                    return 2;
+                }
+            };
+            let rt = match Runtime::new() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Tokio runtime error: {e}");
+                    return 1;
+                }
+            };
+            let report = rt.block_on(collect_fleet_status(
+                repo_root.as_deref(),
+                &hosts,
+                build_ssh.as_deref(),
+                no_fetch,
+                strict_ssh_host_key,
+                scope.into(),
+                dest_app.as_deref(),
+            ));
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else {
+                println!(
+                    "Target Sunshine origin/main: {:?} ({:?})",
+                    report.target_sunshine_short, report.target_sunshine_subject
+                );
+                println!(
+                    "Target Client origin/main:   {:?} (protocol={:?})",
+                    report.target_client_short, report.target_protocol_commit
+                );
+                for h in &report.hosts {
+                    println!(
+                        "  Host {} ({}): ssh={:?} current={:?} update_available={} pq_tls={} err={:?}",
+                        h.name,
+                        h.host_ip,
+                        h.ssh_target,
+                        h.current_commit.as_deref().map(|c| &c[..8.min(c.len())]),
+                        h.update_available,
+                        h.pq_tls_ok,
+                        h.error
+                    );
+                }
+                println!(
+                    "  Mac Client: path={:?} current={:?} update_available={} err={:?}",
+                    report.client.installed_path,
+                    report
+                        .client
+                        .current_commit
+                        .as_deref()
+                        .map(|c| &c[..8.min(c.len())]),
+                    report.client.update_available,
+                    report.client.error
+                );
+                for err in &report.errors {
+                    eprintln!("Error: {err}");
+                }
+            }
+            if report.errors.is_empty() {
+                0
+            } else {
+                1
+            }
+        }
+        Commands::FleetUpdate {
+            repo_root,
+            hosts_file,
+            hosts_stdin,
+            build_ssh,
+            cpus,
+            no_hosts,
+            include_client,
+            run_host_tests,
+            no_fetch,
+            strict_ssh_host_key,
+            scope,
+            dest_app,
+            moonlight_pid,
+            cancel_file,
+            ndjson,
+            dry_run,
+            force,
+        } => {
+            let hosts = match load_fleet_hosts_arg(hosts_file.as_deref(), hosts_stdin) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("Invalid fleet hosts input: {e}");
+                    return 2;
+                }
+            };
+            let rt = match Runtime::new() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Tokio runtime error: {e}");
+                    return 1;
+                }
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<FleetEvent>();
+            let printer = rt.spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    if ndjson {
+                        if let Ok(line) = serde_json::to_string(&ev) {
+                            println!("{line}");
+                        }
+                    } else {
+                        println!(
+                            "[{}%] [{}] [{}] {}",
+                            ev.progress_pct, ev.phase, ev.target, ev.message
+                        );
+                    }
+                }
+            });
+            let req = FleetUpdateRequest {
+                repo_root,
+                hosts,
+                include_hosts: !no_hosts,
+                include_client,
+                build_ssh,
+                cpus,
+                run_host_tests,
+                allow_unreviewed: false,
+                no_fetch,
+                dry_run,
+                force,
+                strict_ssh_host_key,
+                client_scope: scope.into(),
+                dest_app,
+                moonlight_pid,
+                cancel_file,
+            };
+            let res = rt.block_on(async {
+                let update_fut = run_fleet_update(&req, Some(tx));
+                #[cfg(unix)]
+                {
+                    let mut sigterm =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .map_err(|e| format!("install SIGTERM handler: {e}"))?;
+                    tokio::select! {
+                        r = update_fut => r,
+                        _ = tokio::signal::ctrl_c() => {
+                            Err("Fleet update interrupted by SIGINT".to_string())
+                        }
+                        _ = sigterm.recv() => {
+                            Err("Fleet update terminated by SIGTERM".to_string())
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    tokio::select! {
+                        r = update_fut => r,
+                        _ = tokio::signal::ctrl_c() => {
+                            Err("Fleet update interrupted by Ctrl+C".to_string())
+                        }
+                    }
+                }
+            });
+            let _ = rt.block_on(printer);
+            match res {
+                Ok(r) => {
+                    if ndjson {
+                        if let Ok(line) = serde_json::to_string(&serde_json::json!({
+                            "type": "final_result",
+                            "result": r,
+                        })) {
+                            println!("{line}");
+                        }
+                    } else {
+                        println!("{}", r.summary);
+                    }
+                    if r.ok {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(e) => {
+                    if ndjson {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "phase": "summary",
+                                "target": "fleet",
+                                "status": "error",
+                                "progress_pct": 100,
+                                "message": e,
+                            })
+                        );
+                    } else {
+                        eprintln!("Fleet update failed: {e}");
+                    }
+                    1
+                }
+            }
+        }
+        Commands::FleetSaveHost {
+            uuid,
+            host_ip,
+            ssh,
+            install_dir,
+            service_name,
+        } => match save_host_ssh_override(
+            &uuid,
+            &host_ip,
+            &ssh,
+            install_dir.as_deref(),
+            service_name.as_deref(),
+        ) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Failed saving host override: {e}");
+                1
+            }
+        },
+        Commands::ApplyClientSwap {
+            staged_app,
+            dest_app,
+            wait_pid,
+            relaunch,
+        } => match apply_macos_client_swap(&staged_app, &dest_app, wait_pid, relaunch) {
+            Ok(p) => {
+                println!("Swapped client cleanly at {}", p.display());
+                0
+            }
+            Err(e) => {
+                eprintln!("Client swap failed: {e}");
+                1
+            }
+        },
+    }
+}
+
+fn load_fleet_hosts_arg(
+    hosts_file: Option<&std::path::Path>,
+    hosts_stdin: bool,
+) -> Result<Vec<FleetHostSpec>, String> {
+    use std::io::Read;
+    if let Some(p) = hosts_file {
+        let bytes = std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        return serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", p.display()));
+    }
+    if hosts_stdin {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("read stdin: {e}"))?;
+        if buf.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        return serde_json::from_str(&buf).map_err(|e| format!("parse stdin json: {e}"));
+    }
+    Ok(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_fleet_update_force_flag() {
+        let cli_no_force = Cli::try_parse_from(["sds-installer", "fleet-update"]).unwrap();
+        match cli_no_force.command.unwrap() {
+            Commands::FleetUpdate {
+                force,
+                cpus,
+                cancel_file,
+                ..
+            } => {
+                assert!(!force);
+                assert_eq!(cpus, 4);
+                assert!(cancel_file.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli_force = Cli::try_parse_from([
+            "sds-installer",
+            "fleet-update",
+            "--force",
+            "--include-client",
+            "--run-host-tests",
+            "--cancel-file",
+            "/tmp/sds-cancel.ndjson",
+        ])
+        .unwrap();
+        match cli_force.command.unwrap() {
+            Commands::FleetUpdate {
+                force,
+                include_client,
+                run_host_tests,
+                cancel_file,
+                ..
+            } => {
+                assert!(force);
+                assert!(include_client);
+                assert!(run_host_tests);
+                assert_eq!(
+                    cancel_file.as_deref(),
+                    Some(std::path::Path::new("/tmp/sds-cancel.ndjson"))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_deps_uninstall_and_auto_deps_flags() {
+        let deps = Cli::try_parse_from([
+            "sds-installer",
+            "deps",
+            "check",
+            "--role",
+            "host-virtual-wayland",
+            "--strict-ssh-host-key",
+        ])
+        .unwrap();
+        assert!(matches!(deps.command, Some(Commands::Deps { .. })));
+
+        let uninstall = Cli::try_parse_from([
+            "sds-installer",
+            "uninstall",
+            "--component",
+            "host",
+            "--instance-name",
+            "custom-host",
+            "--dry-run",
+        ])
+        .unwrap();
+        match uninstall.command.unwrap() {
+            Commands::Uninstall {
+                instance, dry_run, ..
+            } => {
+                assert_eq!(instance, "custom-host");
+                assert!(dry_run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let install_client = Cli::try_parse_from([
+            "sds-installer",
+            "install-client",
+            "--from-source",
+            "--auto-deps",
+            "--dry-run",
+        ])
+        .unwrap();
+        match install_client.command.unwrap() {
+            Commands::InstallClient {
+                auto_deps, dry_run, ..
+            } => {
+                assert!(auto_deps);
+                assert!(dry_run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Secure Desktop Stream macOS CLI bootstrapper (hardened native model + --from-source).
+# Secure Desktop Stream macOS CLI bootstrapper (Orust-hardened model + --from-source).
 # No sudo required for --user, no automatic launch of streamed apps, no global Gatekeeper changes.
 set -euo pipefail
 umask 077
@@ -78,7 +78,7 @@ if [ -n "$release_base" ]; then
   case "$release_base" in https://*) ;; *) printf '%s\n' '--release-base must start with https://' >&2; exit 2 ;; esac
 fi
 
-# Optional owner-only local signing configuration.
+# Optional owner-only local signing configuration (exact Orust security checks).
 signing_identity=${SDS_CODESIGN_IDENTITY:-}
 expected_requirement=${SDS_CODESIGN_DESIGNATED_REQUIREMENT:-}
 signing_config=${SDS_CODESIGN_CONFIG:-$HOME/Library/Application Support/SecureDesktopStream/code-signing.json}
@@ -178,7 +178,7 @@ if [ "$from_source" = 1 ]; then
       exit 1
     }
   fi
-  if ! /usr/bin/xcode-select -p >/dev/null 2>&1; then
+  if [ "$dry_run" != 1 ] && ! /usr/bin/xcode-select -p >/dev/null 2>&1; then
     printf '%s\n' 'Xcode Command Line Tools are required. Run: xcode-select --install' >&2
     exit 1
   fi
@@ -200,7 +200,7 @@ if [ "$from_source" = 1 ]; then
   cp "$built_bin" "$source_app/Contents/MacOS/sds-installer"
   chmod 755 "$source_app/Contents/MacOS/sds-installer"
   version=$("$built_bin" --version | awk '{print $2; exit}')
-  version=${version:-0.1.0}
+  version=${version:-0.1.1}
   cat > "$source_app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -256,7 +256,16 @@ else
 
   actual=$(/usr/bin/shasum -a 256 "$work/app.zip")
   [ "${actual%% *}" = "$expected" ] || { printf '%s\n' 'Archive SHA-256 mismatch. Nothing installed.' >&2; exit 1; }
+  /usr/bin/unzip -Z -1 "$work/app.zip" | LC_ALL=C awk 'NR > 10000 || seen[tolower($0)]++ || /(^|\/)\.\.?($|\/)/ || /^\// || /\\/ { exit 1 }' || {
+    printf '%s\n' 'Unsafe or duplicate member inside macOS archive.' >&2; exit 1
+  }
+  /usr/bin/unzip -Z -l "$work/app.zip" | LC_ALL=C awk '$1 ~ /^[lbcps]/ { exit 1 } $1 ~ /^[-d?]/ { total += $4; if ($4 > 536870912 || total > 536870912) exit 1 }' || {
+    printf '%s\n' 'Unsafe member type or size in macOS archive.' >&2; exit 1
+  }
   /usr/bin/ditto -x -k "$work/app.zip" "$work/unpacked"
+  [ -z "$(/usr/bin/find "$work/unpacked" -type l -print -quit)" ] || {
+    printf '%s\n' 'Symlink detected inside unpacked macOS archive.' >&2; exit 1
+  }
   source_app="$work/unpacked/$app_name"
   [ -d "$source_app" ] && [ ! -L "$source_app" ] || { printf '%s\n' 'Missing installer app bundle inside archive.' >&2; exit 1; }
   identity=$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$source_app/Contents/Info.plist")
@@ -271,19 +280,31 @@ else
   fi
 fi
 
-if /usr/bin/pgrep -x sds-installer >/dev/null; then
+if /usr/bin/pgrep -u "$(/usr/bin/id -u)" -x sds-installer >/dev/null; then
   printf '%s\n' 'Quit running sds-installer before installing an update.' >&2
   exit 1
 fi
 
+[ ! -L "$destination" ] || {
+  printf 'Refusing symlink destination directory: %s\n' "$destination" >&2
+  exit 1
+}
 [ "$scope" != user ] || mkdir -p "$destination"
-[ -d "$destination" ] && [ -w "$destination" ] || {
-  printf '%s\n' "$destination must be writable by your account." >&2
+[ -d "$destination" ] && [ ! -L "$destination" ] && [ -w "$destination" ] || {
+  printf '%s\n' "$destination must be a writable non-symlink directory." >&2
   exit 1
 }
 
 target="$destination/$app_name"
 [ ! -L "$target" ] || { printf '%s\n' 'Refusing to replace symlink target.' >&2; exit 1; }
+[ ! -L "$HOME/.local" ] && [ ! -L "$HOME/.local/bin" ] || {
+  printf '%s\n' 'Refusing symlinked ~/.local/bin directory.' >&2
+  exit 1
+}
+if [ -d "$HOME/.local/bin/sds-installer" ] && [ ! -L "$HOME/.local/bin/sds-installer" ]; then
+  printf '%s\n' 'Refusing to overwrite directory at ~/.local/bin/sds-installer.' >&2
+  exit 1
+fi
 
 staging=$(mktemp -d "$destination/.sds-installer-stage.XXXXXXXX")
 backup=
@@ -314,10 +335,22 @@ if ! mv "$staging/$app_name" "$target"; then
 fi
 
 mkdir -p "$HOME/.local/bin"
-ln -sf "$target/Contents/MacOS/sds-installer" "$HOME/.local/bin/sds-installer"
+[ -d "$HOME/.local/bin" ] && [ ! -L "$HOME/.local" ] && [ ! -L "$HOME/.local/bin" ] || {
+  printf '%s\n' 'Refusing symlinked ~/.local/bin directory.' >&2
+  exit 1
+}
+ln -sfh "$target/Contents/MacOS/sds-installer" "$HOME/.local/bin/sds-installer"
 printf 'Installed: %s\nCLI symlink: %s/.local/bin/sds-installer\n' "$target" "$HOME"
 if [ -n "$backup" ]; then printf 'Previous bundle preserved: %s\n' "$backup"; fi
 
 if [ "$no_gui" = 0 ]; then
-  exec "$target/Contents/MacOS/sds-installer" gui
+  if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; then
+    if [ -t 0 ] && [ -t 1 ]; then
+      exec "$target/Contents/MacOS/sds-installer" tui
+    else
+      printf 'SSH/non-interactive session detected. Run: %s tui\n' "$target/Contents/MacOS/sds-installer"
+    fi
+  else
+    exec "$target/Contents/MacOS/sds-installer" gui
+  fi
 fi

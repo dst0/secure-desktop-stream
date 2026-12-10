@@ -55,7 +55,7 @@ PUBLIC_REGEX_RULES: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "windows_user_path",
-        re.compile(r"C:\\{1,2}Users\\{1,2}(?!(?:Public|Default|YourUser)(?:\\|$))[A-Za-z0-9._-]+", re.IGNORECASE),
+        re.compile(r"C:\\{1,2}Users\\{1,2}(?!(?:Public|Default|YourUser|user|runner|sample)(?:\\|$))[A-Za-z0-9._-]+", re.IGNORECASE),
     ),
     (
         "private_key_block",
@@ -468,6 +468,10 @@ def scan_submodule_deltas(
 def scan_git_internals(root: Path, private_rules: list[PrivateRule], redact_matches: bool) -> list[str]:
     findings: list[str] = []
     for alt in root.glob(".git/**/alternates"):
+        rel_parts = alt.relative_to(root).parts
+        # Local `git worktree` creates submodule alternates under `.git/worktrees/<name>/modules/...`.
+        if len(rel_parts) >= 4 and rel_parts[:2] == (".git", "worktrees") and "modules" in rel_parts[3:]:
+            continue
         findings.append(f"git-internal:{alt.relative_to(root)}: object alternates file must not exist in portable repo")
     gitmodules = root / ".gitmodules"
     if gitmodules.is_file():

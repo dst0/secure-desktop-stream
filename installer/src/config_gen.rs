@@ -1,5 +1,5 @@
 //! Hardened configuration, systemd unit, desktop isolation, and firewall generator
-//! for Linux (Virtual X11 / Physical X11) and Windows hosts.
+//! for Linux (Virtual Wayland / Virtual X11 / Physical X11) and Windows hosts.
 
 use crate::validation::{
     validate_instance_name, validate_lan_controller_ip, validate_render_device,
@@ -12,6 +12,7 @@ use std::net::IpAddr;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HostProfileKind {
+    LinuxVirtualWayland,
     LinuxVirtualX11,
     LinuxPhysicalX11,
     WindowsHost,
@@ -20,10 +21,19 @@ pub enum HostProfileKind {
 impl HostProfileKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::LinuxVirtualWayland => "linux-virtual-wayland",
             Self::LinuxVirtualX11 => "linux-virtual-x11",
             Self::LinuxPhysicalX11 => "linux-physical-x11",
             Self::WindowsHost => "windows-host",
         }
+    }
+
+    pub fn is_virtual_linux(self) -> bool {
+        matches!(self, Self::LinuxVirtualWayland | Self::LinuxVirtualX11)
+    }
+
+    pub fn default_dual_display(self) -> bool {
+        matches!(self, Self::LinuxVirtualWayland)
     }
 }
 
@@ -42,9 +52,9 @@ impl EncoderKind {
     pub fn sunshine_value(self, profile: HostProfileKind) -> Option<&'static str> {
         match self {
             Self::Auto => match profile {
-                HostProfileKind::LinuxVirtualX11 | HostProfileKind::LinuxPhysicalX11 => {
-                    Some("vaapi")
-                }
+                HostProfileKind::LinuxVirtualWayland
+                | HostProfileKind::LinuxVirtualX11
+                | HostProfileKind::LinuxPhysicalX11 => Some("vaapi"),
                 HostProfileKind::WindowsHost => None,
             },
             Self::Vaapi => Some("vaapi"),
@@ -64,6 +74,23 @@ pub enum FirewallBackend {
     Firewalld,
     Nftables,
     Windows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesktopPrivilegeMode {
+    #[default]
+    AllowSudo,
+    NoNewPrivileges,
+}
+
+impl DesktopPrivilegeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllowSudo => "allow-sudo",
+            Self::NoNewPrivileges => "no-new-privileges",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +115,10 @@ pub struct HostConfigParams {
     pub enable_native_file_clipboard: bool,
     #[serde(default = "default_true")]
     pub enable_mic: bool,
+    #[serde(default)]
+    pub enable_dual_display: bool,
+    #[serde(default)]
+    pub desktop_privileges: DesktopPrivilegeMode,
     #[serde(default = "default_firewall")]
     pub firewall_backend: FirewallBackend,
     #[serde(default)]
@@ -119,6 +150,8 @@ pub struct GeneratedFile {
     pub target_hint: String,
     pub mode: String,
     pub requires_root: bool,
+    #[serde(default)]
+    pub preserve_if_exists: bool,
     pub content: String,
 }
 
@@ -170,8 +203,42 @@ fn validate_safe_install_dir(raw: &str, profile: HostProfileKind) -> Result<Stri
             if !valid {
                 return Err(format!("invalid Windows install_dir: {trimmed}"));
             }
+            let bytes = trimmed.as_bytes();
+            let drive_tail = if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/')
+            {
+                Some(&trimmed[3..])
+            } else {
+                None
+            };
+            let upper = trimmed.to_ascii_uppercase();
+            let env_tail = [
+                "%LOCALAPPDATA%\\",
+                "%LOCALAPPDATA%/",
+                "%PROGRAMFILES%\\",
+                "%PROGRAMFILES%/",
+                "%USERPROFILE%\\",
+                "%USERPROFILE%/",
+                "%APPDATA%\\",
+                "%APPDATA%/",
+            ]
+            .iter()
+            .find_map(|prefix| upper.starts_with(prefix).then(|| &trimmed[prefix.len()..]));
+            let Some(tail) = drive_tail.or(env_tail) else {
+                return Err(format!(
+                    "Windows install_dir must start with a drive letter (X:\\) or allowed env prefix (%LOCALAPPDATA%, %PROGRAMFILES%, %USERPROFILE%, %APPDATA%): {trimmed}"
+                ));
+            };
+            if tail.trim_matches(['\\', '/']).is_empty() || tail.contains('%') || tail.contains(':')
+            {
+                return Err(format!("invalid Windows install_dir: {trimmed}"));
+            }
         }
-        HostProfileKind::LinuxVirtualX11 | HostProfileKind::LinuxPhysicalX11 => {
+        HostProfileKind::LinuxVirtualWayland
+        | HostProfileKind::LinuxVirtualX11
+        | HostProfileKind::LinuxPhysicalX11 => {
             if !trimmed.starts_with('/') {
                 return Err(format!("Linux install_dir must be absolute: {trimmed}"));
             }
@@ -191,7 +258,13 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
     let instance = validate_instance_name(&params.instance_name).map_err(|e| e.to_string())?;
     let controller_ip =
         validate_lan_controller_ip(&params.controller_ip).map_err(|e| e.to_string())?;
-    let display = validate_x11_display(&params.display).map_err(|e| e.to_string())?;
+    let needs_x11_display = params.profile == HostProfileKind::LinuxVirtualX11
+        || (params.profile == HostProfileKind::LinuxVirtualWayland && params.enable_dual_display);
+    let display = if needs_x11_display {
+        validate_x11_display(&params.display).map_err(|e| e.to_string())?
+    } else {
+        String::new()
+    };
     let display_num = display.trim_start_matches(':');
     let (width, height) = validate_resolution(&params.resolution).map_err(|e| e.to_string())?;
     let render_device = match params.render_device.as_deref() {
@@ -207,7 +280,9 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
             HostProfileKind::WindowsHost => {
                 r"%LOCALAPPDATA%\Programs\SecureDesktopStream\Sunshine".to_string()
             }
-            HostProfileKind::LinuxVirtualX11 | HostProfileKind::LinuxPhysicalX11 => {
+            HostProfileKind::LinuxVirtualWayland
+            | HostProfileKind::LinuxVirtualX11
+            | HostProfileKind::LinuxPhysicalX11 => {
                 format!("/opt/secure-desktop-stream-{instance}")
             }
         },
@@ -232,6 +307,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
 
     let sunshine_conf = render_sunshine_conf(
         &instance,
+        controller_ip,
         params.profile,
         params.encoder,
         render_device.as_deref(),
@@ -239,6 +315,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
         params.enable_file_transfer,
         params.enable_native_file_clipboard,
         params.enable_mic,
+        params.enable_dual_display,
     );
     files.insert(
         "sunshine.conf".into(),
@@ -252,33 +329,188 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
             },
             mode: "0600".into(),
             requires_root: false,
+            preserve_if_exists: false,
             content: sunshine_conf,
         },
     );
 
     match params.profile {
-        HostProfileKind::LinuxVirtualX11 => {
-            let display_unit = format!("{instance}-display.service");
+        HostProfileKind::LinuxVirtualWayland | HostProfileKind::LinuxVirtualX11 => {
+            let use_wayland = params.profile == HostProfileKind::LinuxVirtualWayland
+                || params.enable_dual_display;
+            let use_x11 =
+                params.profile == HostProfileKind::LinuxVirtualX11 || params.enable_dual_display;
+            let wayland_default = params.profile == HostProfileKind::LinuxVirtualWayland;
+
+            let x11_unit = format!("{instance}-display.service");
+            let wl_unit = format!("{instance}-wayland.service");
             let audio_unit = format!("{instance}-audio.service");
             let sunshine_unit = format!("{instance}-sunshine.service");
             let output_sink = format!("{instance}-output");
+            let primary_unit = if wayland_default {
+                wl_unit.clone()
+            } else {
+                x11_unit.clone()
+            };
+            let secondary_unit = if use_wayland && use_x11 {
+                Some(if wayland_default {
+                    x11_unit.clone()
+                } else {
+                    wl_unit.clone()
+                })
+            } else {
+                None
+            };
 
-            files.insert(
-                "start-display.sh".into(),
-                GeneratedFile {
-                    rel_path: "start-display.sh".into(),
-                    target_hint: format!("{install_dir}/start-display.sh"),
-                    mode: "0755".into(),
-                    requires_root: true,
-                    content: render_start_display_sh(
-                        &instance,
-                        &display,
-                        display_num,
-                        width,
-                        height,
-                    ),
-                },
-            );
+            if use_x11 {
+                files.insert(
+                    "start-display.sh".into(),
+                    GeneratedFile {
+                        rel_path: "start-display.sh".into(),
+                        target_hint: format!("{install_dir}/start-display.sh"),
+                        mode: "0755".into(),
+                        requires_root: true,
+                        preserve_if_exists: false,
+                        content: render_start_display_sh(
+                            &instance,
+                            &display,
+                            display_num,
+                            width,
+                            height,
+                        ),
+                    },
+                );
+                files.insert(
+                    format!("systemd/{x11_unit}"),
+                    GeneratedFile {
+                        rel_path: format!("systemd/{x11_unit}"),
+                        target_hint: format!("~/.config/systemd/user/{x11_unit}"),
+                        mode: "0644".into(),
+                        requires_root: false,
+                        preserve_if_exists: false,
+                        content: render_virtual_display_unit(
+                            &instance,
+                            &display,
+                            &install_dir,
+                            &sunshine_unit,
+                            params.desktop_privileges,
+                            !wayland_default,
+                        ),
+                    },
+                );
+                files.insert(
+                    "systemd/drop-ins/display-20-private-audio.conf".into(),
+                    GeneratedFile {
+                        rel_path: "systemd/drop-ins/display-20-private-audio.conf".into(),
+                        target_hint: format!(
+                            "~/.config/systemd/user/{x11_unit}.d/20-private-audio.conf"
+                        ),
+                        mode: "0644".into(),
+                        requires_root: false,
+                        preserve_if_exists: false,
+                        content: render_audio_dropin(&instance, &audio_unit, &output_sink),
+                    },
+                );
+                files.insert(
+                    "systemd/drop-ins/30-private-x11-input.conf".into(),
+                    GeneratedFile {
+                        rel_path: "systemd/drop-ins/30-private-x11-input.conf".into(),
+                        target_hint: format!(
+                            "~/.config/systemd/user/{sunshine_unit}.d/30-private-x11-input.conf"
+                        ),
+                        mode: "0644".into(),
+                        requires_root: false,
+                        preserve_if_exists: false,
+                        content: format!(
+                            "[Service]\nEnvironment=SUNSHINE_PRIVATE_X11_INPUT={display}\n"
+                        ),
+                    },
+                );
+            }
+
+            if use_wayland {
+                files.insert(
+                    "start-wayland.sh".into(),
+                    GeneratedFile {
+                        rel_path: "start-wayland.sh".into(),
+                        target_hint: format!("{install_dir}/start-wayland.sh"),
+                        mode: "0755".into(),
+                        requires_root: true,
+                        preserve_if_exists: false,
+                        content: render_start_wayland_sh(
+                            &instance,
+                            width,
+                            height,
+                            render_device.as_deref(),
+                        ),
+                    },
+                );
+                files.insert(
+                    format!("systemd/{wl_unit}"),
+                    GeneratedFile {
+                        rel_path: format!("systemd/{wl_unit}"),
+                        target_hint: format!("~/.config/systemd/user/{wl_unit}"),
+                        mode: "0644".into(),
+                        requires_root: false,
+                        preserve_if_exists: false,
+                        content: render_virtual_wayland_unit(
+                            &instance,
+                            &install_dir,
+                            &sunshine_unit,
+                            params.desktop_privileges,
+                            wayland_default,
+                        ),
+                    },
+                );
+                files.insert(
+                    "systemd/drop-ins/wayland-20-private-audio.conf".into(),
+                    GeneratedFile {
+                        rel_path: "systemd/drop-ins/wayland-20-private-audio.conf".into(),
+                        target_hint: format!(
+                            "~/.config/systemd/user/{wl_unit}.d/20-private-audio.conf"
+                        ),
+                        mode: "0644".into(),
+                        requires_root: false,
+                        preserve_if_exists: false,
+                        content: render_audio_dropin(&instance, &audio_unit, &output_sink),
+                    },
+                );
+                files.insert(
+                    "systemd/drop-ins/35-private-wayland-input.conf".into(),
+                    GeneratedFile {
+                        rel_path: "systemd/drop-ins/35-private-wayland-input.conf".into(),
+                        target_hint: format!(
+                            "~/.config/systemd/user/{sunshine_unit}.d/35-private-wayland-input.conf"
+                        ),
+                        mode: "0644".into(),
+                        requires_root: false,
+                        preserve_if_exists: false,
+                        content: format!(
+                            "[Service]\nEnvironment=SUNSHINE_PRIVATE_WAYLAND_INPUT=%t/{instance}-wayland/wayland-0\n"
+                        ),
+                    },
+                );
+            }
+
+            if use_wayland && use_x11 {
+                let default_name = if wayland_default { "wayland" } else { "x11" };
+                files.insert(
+                    "systemd/drop-ins/36-dual-display-default.conf".into(),
+                    GeneratedFile {
+                        rel_path: "systemd/drop-ins/36-dual-display-default.conf".into(),
+                        target_hint: format!(
+                            "~/.config/systemd/user/{sunshine_unit}.d/36-dual-display-default.conf"
+                        ),
+                        mode: "0644".into(),
+                        requires_root: false,
+                        preserve_if_exists: false,
+                        content: format!(
+                            "[Service]\nEnvironment=SUNSHINE_DEFAULT_DISPLAY_BACKEND={default_name}\n"
+                        ),
+                    },
+                );
+            }
+
             files.insert(
                 "audio/start-audio.sh".into(),
                 GeneratedFile {
@@ -286,6 +518,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!("{install_dir}/audio/start-audio.sh"),
                     mode: "0755".into(),
                     requires_root: true,
+                    preserve_if_exists: false,
                     content: render_start_audio_sh(&output_sink),
                 },
             );
@@ -298,6 +531,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     ),
                     mode: "0644".into(),
                     requires_root: true,
+                    preserve_if_exists: false,
                     content: render_pw_output_conf(&output_sink),
                 },
             );
@@ -308,6 +542,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!("{install_dir}/audio/pipewire/pipewire-pulse.conf.d/50-sds-no-dynamic-sinks.conf"),
                     mode: "0644".into(),
                     requires_root: true,
+                    preserve_if_exists: false,
                     content: "pulse.properties = {\n    pulse.allow-module-loading = false\n}\n".into(),
                 },
             );
@@ -318,6 +553,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!("{install_dir}/audio/wireplumber/wireplumber.conf.d/50-sds-private.conf"),
                     mode: "0644".into(),
                     requires_root: true,
+                    preserve_if_exists: false,
                     content: "wireplumber.profiles = {\n  sds-private = { inherits = [ policy, mixin.systemwide-session ] }\n}\n".into(),
                 },
             );
@@ -328,24 +564,8 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!("~/.config/{instance}-sunshine/config/pipewire/client.conf.d/50-sds-microphone-priority.conf"),
                     mode: "0600".into(),
                     requires_root: false,
+                    preserve_if_exists: false,
                     content: "stream.rules = [ { matches = [ { node.name = \"sunshine-mic\" media.class = \"Audio/Source\" } ] actions = { update-props = { priority.session = 3000 } } } ]\n".into(),
-                },
-            );
-
-            // NOTE: Intentionally NO NoNewPrivileges on sds-display.service so interactive sudo inside the virtual desktop works!
-            files.insert(
-                format!("systemd/{display_unit}"),
-                GeneratedFile {
-                    rel_path: format!("systemd/{display_unit}"),
-                    target_hint: format!("~/.config/systemd/user/{display_unit}"),
-                    mode: "0644".into(),
-                    requires_root: false,
-                    content: render_virtual_display_unit(
-                        &instance,
-                        &display,
-                        &install_dir,
-                        &sunshine_unit,
-                    ),
                 },
             );
             files.insert(
@@ -355,6 +575,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!("~/.config/systemd/user/{audio_unit}"),
                     mode: "0644".into(),
                     requires_root: false,
+                    preserve_if_exists: false,
                     content: render_virtual_audio_unit(&instance, &install_dir),
                 },
             );
@@ -365,11 +586,16 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!("~/.config/systemd/user/{sunshine_unit}"),
                     mode: "0644".into(),
                     requires_root: false,
+                    preserve_if_exists: false,
                     content: render_virtual_sunshine_unit(
                         &instance,
                         &display,
                         &install_dir,
-                        &display_unit,
+                        &primary_unit,
+                        secondary_unit.as_deref(),
+                        use_x11,
+                        use_wayland,
+                        wayland_default,
                     ),
                 },
             );
@@ -382,33 +608,8 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     ),
                     mode: "0644".into(),
                     requires_root: false,
+                    preserve_if_exists: false,
                     content: render_audio_dropin(&instance, &audio_unit, &output_sink),
-                },
-            );
-            files.insert(
-                "systemd/drop-ins/20-private-audio-display.conf".into(),
-                GeneratedFile {
-                    rel_path: "systemd/drop-ins/20-private-audio-display.conf".into(),
-                    target_hint: format!(
-                        "~/.config/systemd/user/{display_unit}.d/20-private-audio.conf"
-                    ),
-                    mode: "0644".into(),
-                    requires_root: false,
-                    content: render_audio_dropin(&instance, &audio_unit, &output_sink),
-                },
-            );
-            files.insert(
-                "systemd/drop-ins/30-private-x11-input.conf".into(),
-                GeneratedFile {
-                    rel_path: "systemd/drop-ins/30-private-x11-input.conf".into(),
-                    target_hint: format!(
-                        "~/.config/systemd/user/{sunshine_unit}.d/30-private-x11-input.conf"
-                    ),
-                    mode: "0644".into(),
-                    requires_root: false,
-                    content: format!(
-                        "[Service]\nEnvironment=SUNSHINE_PRIVATE_X11_INPUT={display}\n"
-                    ),
                 },
             );
             if params.enable_native_file_clipboard {
@@ -421,10 +622,24 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                         ),
                         mode: "0644".into(),
                         requires_root: false,
+                        preserve_if_exists: false,
                         content: "[Service]\nEnvironment=SDS_FILE_CLIPBOARD=1\n".into(),
                     },
                 );
             }
+            files.insert(
+                "lxqt/user-dirs.dirs".into(),
+                GeneratedFile {
+                    rel_path: "lxqt/user-dirs.dirs".into(),
+                    target_hint: format!("~/.config/{instance}-desktop/user-dirs.dirs"),
+                    mode: "0600".into(),
+                    requires_root: false,
+                    preserve_if_exists: true,
+                    content: format!(
+                        "XDG_DESKTOP_DIR=\"$HOME/.local/share/{instance}-desktop/Desktop\"\n"
+                    ),
+                },
+            );
             files.insert(
                 "lxqt/lxqt.conf".into(),
                 GeneratedFile {
@@ -432,6 +647,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!("~/.config/{instance}-desktop/lxqt/lxqt.conf"),
                     mode: "0600".into(),
                     requires_root: false,
+                    preserve_if_exists: true,
                     content: include_lxqt_conf().into(),
                 },
             );
@@ -442,6 +658,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!("~/.config/{instance}-desktop/lxqt/panel.conf"),
                     mode: "0600".into(),
                     requires_root: false,
+                    preserve_if_exists: true,
                     content: include_panel_conf().into(),
                 },
             );
@@ -454,30 +671,36 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     ),
                     mode: "0600".into(),
                     requires_root: false,
+                    preserve_if_exists: true,
                     content: include_pcmanfm_conf().into(),
-                },
-            );
-            files.insert(
-                "lxqt/user-dirs.dirs".into(),
-                GeneratedFile {
-                    rel_path: "lxqt/user-dirs.dirs".into(),
-                    target_hint: format!("~/.config/{instance}-desktop/user-dirs.dirs"),
-                    mode: "0600".into(),
-                    requires_root: false,
-                    content: format!(
-                        "XDG_DESKTOP_DIR=\"$HOME/.local/share/{instance}-desktop/Desktop\"\n"
-                    ),
                 },
             );
 
             commands_preview.push("sudo loginctl enable-linger \"$USER\"".into());
             commands_preview.push("systemctl --user daemon-reload".into());
+            let mut enable_units = vec![audio_unit, primary_unit];
+            if let Some(sec) = secondary_unit {
+                enable_units.push(sec);
+            }
+            enable_units.push(sunshine_unit);
             commands_preview.push(format!(
-                "systemctl --user enable --now {audio_unit} {display_unit} {sunshine_unit}"
+                "systemctl --user enable --now {}",
+                enable_units.join(" ")
             ));
-            security_notes.push(
-                "Display unit intentionally omits NoNewPrivileges so sudo works inside the virtual desktop, while Sunshine and private PipeWire run with NoNewPrivileges=true.".into(),
-            );
+            let dual_active = use_wayland && use_x11;
+            let (display_noun, allow_verb, enforce_verb) = if dual_active {
+                ("Display units", "omit", "enforce")
+            } else {
+                ("Display unit", "omits", "enforces")
+            };
+            security_notes.push(match params.desktop_privileges {
+                DesktopPrivilegeMode::AllowSudo => {
+                    format!("{display_noun} {allow_verb} NoNewPrivileges so interactive sudo works inside the virtual desktop, while Sunshine and private PipeWire run with NoNewPrivileges=true.")
+                }
+                DesktopPrivilegeMode::NoNewPrivileges => {
+                    format!("{display_noun} {enforce_verb} NoNewPrivileges=true (blocks sudo/setuid inside the virtual desktop), matching Sunshine and private PipeWire.")
+                }
+            });
         }
         HostProfileKind::LinuxPhysicalX11 => {
             let sunshine_unit = format!("{instance}-sunshine.service");
@@ -488,6 +711,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!("~/.config/systemd/user/{sunshine_unit}"),
                     mode: "0644".into(),
                     requires_root: false,
+                    preserve_if_exists: false,
                     content: render_physical_sunshine_unit(&instance, &install_dir),
                 },
             );
@@ -498,6 +722,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!("{install_dir}/{instance}-session.sh"),
                     mode: "0755".into(),
                     requires_root: true,
+                    preserve_if_exists: false,
                     content: render_physical_session_script(
                         &instance,
                         &sunshine_unit,
@@ -513,6 +738,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: "/etc/udev/rules.d/60-sds-uinput.rules".into(),
                     mode: "0644".into(),
                     requires_root: true,
+                    preserve_if_exists: false,
                     content:
                         "SUBSYSTEM==\"misc\", KERNEL==\"uinput\", MODE=\"0660\", TAG+=\"uaccess\"\n"
                             .into(),
@@ -525,6 +751,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!("~/.config/{instance}-sunshine/config/pipewire/client.conf.d/50-sds-microphone-priority.conf"),
                     mode: "0600".into(),
                     requires_root: false,
+                    preserve_if_exists: false,
                     content: "stream.rules = [ { matches = [ { node.name = \"sunshine-mic\" media.class = \"Audio/Source\" } ] actions = { update-props = { priority.session = 3000 } } } ]\n".into(),
                 },
             );
@@ -538,6 +765,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                         ),
                         mode: "0644".into(),
                         requires_root: false,
+                        preserve_if_exists: false,
                         content: "[Service]\nEnvironment=SDS_FILE_CLIPBOARD=1\n".into(),
                     },
                 );
@@ -558,6 +786,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     target_hint: format!(r"{install_dir}\configure-windows-host.ps1"),
                     mode: "0644".into(),
                     requires_root: true,
+                    preserve_if_exists: false,
                     content: render_windows_host_ps1(
                         &install_dir,
                         controller_ip,
@@ -636,7 +865,8 @@ pub fn generate_firewall_commands(
             if enable_mic {
                 setup.push(format!("sudo firewall-cmd --permanent --add-rich-rule='rule family=\"{family}\" source address=\"{cidr}\" port port=\"48002\" protocol=\"udp\" accept'"));
             }
-            setup.push(format!("sudo firewall-cmd --permanent --add-rich-rule='rule family=\"{family}\" port port=\"47990\" protocol=\"tcp\" reject'"));
+            setup.push("sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" port port=\"47990\" protocol=\"tcp\" reject'".into());
+            setup.push("sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv6\" port port=\"47990\" protocol=\"tcp\" reject'".into());
             setup.push("sudo firewall-cmd --reload".into());
             let remove = vec![
                 "sudo sh -c 'firewall-cmd --permanent --list-rich-rules | while IFS= read -r r; do case \"$r\" in *port=\"47984\"*|*port=\"48010\"*|*port=\"47998-48000\"*|*port=\"48002\"*|*port=\"47989\"*|*port=\"47990\"*) firewall-cmd --permanent --remove-rich-rule=\"$r\" || true ;; esac; done && firewall-cmd --reload'".into(),
@@ -686,7 +916,7 @@ pub fn generate_firewall_commands(
                     "sudo nft insert rule inet sds_filter input {match_expr} {ip_lit} tcp dport 47989 accept comment \"sds-pairing\""
                 )],
                 close_pairing_47989: vec![
-                    "sudo sh -c 'for h in $(nft -a list chain inet sds_filter input | awk \"/sds-pairing/ {print \\$NF}\"); do nft delete rule inet sds_filter input handle \"$h\"; done'".into(),
+                    r#"sudo sh -c 'for h in $(nft -a list chain inet sds_filter input | awk "/sds-pairing/ {print \$NF}"); do nft delete rule inet sds_filter input handle "$h"; done'"#.into(),
                 ],
                 remove_firewall: vec!["sudo nft delete table inet sds_filter".into()],
                 verify_status: vec!["sudo nft list table inet sds_filter".into()],
@@ -700,9 +930,10 @@ pub fn generate_firewall_commands(
             open_pairing_47989: vec![format!(
                 "powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ControllerIp {ip_str} -OpenPairing"
             )],
-            close_pairing_47989: vec![format!(
-                "powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ControllerIp {ip_str} -ClosePairing"
-            )],
+            close_pairing_47989: vec![
+                "powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ClosePairing"
+                    .to_string(),
+            ],
             remove_firewall: vec![
                 "powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -Uninstall".into(),
             ],
@@ -716,6 +947,7 @@ pub fn generate_firewall_commands(
 #[allow(clippy::too_many_arguments)]
 fn render_sunshine_conf(
     instance: &str,
+    controller_ip: IpAddr,
     profile: HostProfileKind,
     encoder: EncoderKind,
     render_device: Option<&str>,
@@ -723,19 +955,30 @@ fn render_sunshine_conf(
     enable_file_transfer: bool,
     enable_native_file_clipboard: bool,
     enable_mic: bool,
+    enable_dual_display: bool,
 ) -> String {
     let b = |v: bool| if v { "enabled" } else { "disabled" };
     let mut out = String::new();
     out.push_str("# Hardened Secure Desktop Stream configuration\n");
     out.push_str("origin_web_ui_allowed = pc\n");
+    if controller_ip.is_ipv6() {
+        out.push_str("address_family = both\n");
+    }
     out.push_str("lan_encryption_mode = 2\n");
     out.push_str("wan_encryption_mode = 2\n");
     out.push_str("upnp = disabled\n");
     out.push_str("mdns_advertise = disabled\n");
     out.push_str("sds_default_permissions =\n");
     out.push_str("stream_audio = enabled\n");
-    if profile == HostProfileKind::LinuxVirtualX11 {
+    if profile.is_virtual_linux() {
         out.push_str(&format!("audio_sink = {instance}-output\n"));
+        if !enable_dual_display {
+            if profile == HostProfileKind::LinuxVirtualWayland {
+                out.push_str("capture = wlr\n");
+            } else {
+                out.push_str("capture = x11\n");
+            }
+        }
     }
     out.push_str(&format!("clipboard = {}\n", b(enable_clipboard)));
     out.push_str(&format!("file_transfer = {}\n", b(enable_file_transfer)));
@@ -804,7 +1047,7 @@ fn render_start_display_sh(
     ));
     s.push_str("mapped_window() {\n    local tree=$1 class=$2 geometry=$3 window\n    while read -r window; do\n        if xwininfo -id \"$window\" | grep 'Map State: IsViewable' >/dev/null; then\n            return 0\n        fi\n    done < <(awk -v class=\"$class\" -v geometry=\"$geometry\" 'tolower($0) ~ class && $0 ~ geometry && $1 ~ /^0x[[:xdigit:]]+$/ {print $1}' <<<\"$tree\")\n    return 1\n}\n");
     s.push_str(&format!(
-        "for ((attempt=0; attempt<160; attempt++)); do\n    tree=$(xwininfo -root -tree 2>/dev/null || true)\n    if xprop -root _NET_SUPPORTING_WM_CHECK | grep 'window id #' >/dev/null &&\n        mapped_window \"$tree\" '\"lxqt-panel\"' \" {width}x[1-9][0-9]+[+-]\" &&\n        mapped_window \"$tree\" '\"pcmanfm-qt\"' \" {width}x{height}[+-]\"; then\n        NOTIFY_SOCKET=\"$notify_sock\" systemd-notify --ready\n        wait -n \"$x_pid\" \"$wm_pid\" \"$desktop_pid\" \"$panel_pid\"\n        exit 1\n    fi\n    kill -0 \"$x_pid\" \"$wm_pid\" \"$desktop_pid\" \"$panel_pid\"; sleep .1\ndone\nprintf 'Virtual desktop did not become ready\\n' >&2\nexit 1\n"
+        "for ((attempt=0; attempt<160; attempt++)); do\n    tree=$(xwininfo -root -tree 2>/dev/null || true)\n    if xprop -root _NET_SUPPORTING_WM_CHECK | grep 'window id #' >/dev/null &&\n        mapped_window \"$tree\" '\"lxqt-panel\"' ' {width}x[1-9][0-9]+[+-]' &&\n        mapped_window \"$tree\" '\"pcmanfm-qt\"' ' {width}x{height}[+-]'; then\n        NOTIFY_SOCKET=\"$notify_sock\" systemd-notify --ready\n        wait -n \"$x_pid\" \"$wm_pid\" \"$desktop_pid\" \"$panel_pid\"\n        exit 1\n    fi\n    kill -0 \"$x_pid\" \"$wm_pid\" \"$desktop_pid\" \"$panel_pid\"; sleep .1\ndone\nprintf 'Virtual desktop did not become ready\\n' >&2\nexit 1\n"
     ));
     s
 }
@@ -826,9 +1069,119 @@ fn render_virtual_display_unit(
     display: &str,
     install_dir: &str,
     sunshine_unit: &str,
+    desktop_privileges: DesktopPrivilegeMode,
+    is_primary: bool,
 ) -> String {
+    let priv_line = match desktop_privileges {
+        DesktopPrivilegeMode::AllowSudo => "",
+        DesktopPrivilegeMode::NoNewPrivileges => "NoNewPrivileges=true\n",
+    };
+    let upholds_line = if is_primary {
+        format!("Upholds={sunshine_unit}\n")
+    } else {
+        String::new()
+    };
     format!(
-        "[Unit]\nDescription=Private virtual desktop for {instance}\nStartLimitIntervalSec=0\nUpholds={sunshine_unit}\n\n[Service]\nType=notify\nNotifyAccess=all\nEnvironment=DISPLAY={display} XAUTHORITY=%t/{instance}-display/Xauthority\nEnvironment=XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=LXQt XDG_MENU_PREFIX=lxqt-\nEnvironment=GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb QT_QPA_PLATFORMTHEME=lxqt GVFS_DISABLE_FUSE=1 NO_AT_BRIDGE=1\nEnvironment=XDG_CONFIG_HOME=%h/.config/{instance}-desktop\nEnvironment=XDG_DATA_HOME=%h/.local/share/{instance}-desktop\nEnvironment=XDG_CACHE_HOME=%h/.cache/{instance}-desktop\nUnsetEnvironment=WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK GNOME_KEYRING_CONTROL GPG_AGENT_INFO XDG_SESSION_ID XDG_SEAT XDG_VTNR PULSE_COOKIE\nRuntimeDirectory={instance}-display\nRuntimeDirectoryMode=0700\nUMask=0077\nExecStart=/usr/bin/dbus-run-session -- {install_dir}/start-display.sh\nRestart=always\nRestartSec=3s\nTimeoutStartSec=35s\n\n[Install]\nWantedBy=default.target\n"
+        "[Unit]\nDescription=Private X11 virtual desktop for {instance}\nStartLimitIntervalSec=0\n{upholds_line}\n[Service]\nType=notify\nNotifyAccess=all\nEnvironment=DISPLAY={display} XAUTHORITY=%t/{instance}-display/Xauthority\nEnvironment=XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=LXQt XDG_MENU_PREFIX=lxqt-\nEnvironment=GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb QT_QPA_PLATFORMTHEME=lxqt GVFS_DISABLE_FUSE=1 NO_AT_BRIDGE=1\nEnvironment=XDG_CONFIG_HOME=%h/.config/{instance}-desktop\nEnvironment=XDG_DATA_HOME=%h/.local/share/{instance}-desktop\nEnvironment=XDG_CACHE_HOME=%h/.cache/{instance}-desktop\nUnsetEnvironment=WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK GNOME_KEYRING_CONTROL GPG_AGENT_INFO XDG_SESSION_ID XDG_SEAT XDG_VTNR PULSE_COOKIE\nRuntimeDirectory={instance}-display\nRuntimeDirectoryMode=0700\nUMask=0077\nExecStart=/usr/bin/dbus-run-session -- {install_dir}/start-display.sh\nRestart=always\nRestartSec=3s\nTimeoutStartSec=35s\n{priv_line}\n[Install]\nWantedBy=default.target\n"
+    )
+}
+
+fn render_start_wayland_sh(
+    instance: &str,
+    width: u32,
+    height: u32,
+    render_device: Option<&str>,
+) -> String {
+    let mode = format!("{width}x{height}@60Hz");
+    let drm_export = render_device
+        .map(|dev| format!("export WLR_RENDER_DRM_DEVICE={dev}\n"))
+        .unwrap_or_default();
+    format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+: "${{RUNTIME_DIRECTORY:?start through systemd wayland service}}"
+[[ -d $RUNTIME_DIRECTORY && ! -L $RUNTIME_DIRECTORY && $(stat -c %u:%a "$RUNTIME_DIRECTORY") == "$UID:700" ]]
+notify_sock=${{NOTIFY_SOCKET:-}}
+unset NOTIFY_SOCKET
+pids=()
+cleanup() {{ trap - EXIT; if ((${{#pids[@]}})); then kill "${{pids[@]}}" 2>/dev/null || true; wait "${{pids[@]}}" 2>/dev/null || true; fi; }}
+trap cleanup EXIT
+trap 'exit 143' TERM INT
+
+export XDG_RUNTIME_DIR="$RUNTIME_DIRECTORY"
+export WLR_BACKENDS=headless
+export WLR_HEADLESS_OUTPUTS=1
+export WLR_RENDERER=gles2
+{drm_export}startup_sh="$RUNTIME_DIRECTORY/startup.sh"
+cat > "$startup_sh" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$WAYLAND_DISPLAY" > "$XDG_RUNTIME_DIR/display_name"
+EOF
+chmod 0700 "$startup_sh"
+
+rm -f "$RUNTIME_DIRECTORY/display_name" "$RUNTIME_DIRECTORY/wayland-0" "$RUNTIME_DIRECTORY/wayland-0.lock"
+/usr/bin/labwc -s "$startup_sh" &
+wl_pid=$!
+pids+=("$wl_pid")
+
+for ((attempt=0; attempt<80; attempt++)); do
+    if [[ -s $RUNTIME_DIRECTORY/display_name ]]; then
+        wl_name=$(cat "$RUNTIME_DIRECTORY/display_name")
+        if [[ -S "$RUNTIME_DIRECTORY/$wl_name" ]]; then
+            export WAYLAND_DISPLAY="$wl_name"
+            break
+        fi
+    fi
+    kill -0 "$wl_pid"
+    sleep .1
+done
+[[ -n ${{WAYLAND_DISPLAY:-}} && -S "$RUNTIME_DIRECTORY/$WAYLAND_DISPLAY" ]]
+wlr-randr --output HEADLESS-1 --custom-mode {mode} >/dev/null
+
+pcmanfm-qt --desktop --profile {instance} &
+desktop_pid=$!
+pids+=("$desktop_pid")
+lxqt-panel &
+panel_pid=$!
+pids+=("$panel_pid")
+
+# Confirm desktop shell and panel stay alive after launch (catches immediate plugin crashes).
+for ((attempt=0; attempt<5; attempt++)); do
+    sleep .1
+    kill -0 "$wl_pid" "$desktop_pid" "$panel_pid"
+    for p in "$wl_pid" "$desktop_pid" "$panel_pid"; do
+        if [[ -r /proc/$p/stat ]] && [[ $(sed -n 's/.*) \([A-Z]\).*/\1/p' "/proc/$p/stat" 2>/dev/null) == Z ]]; then
+            exit 1
+        fi
+    done
+done
+
+NOTIFY_SOCKET="$notify_sock" systemd-notify --ready
+wait -n "${{pids[@]}}"
+exit 1
+"#
+    )
+}
+
+fn render_virtual_wayland_unit(
+    instance: &str,
+    install_dir: &str,
+    sunshine_unit: &str,
+    desktop_privileges: DesktopPrivilegeMode,
+    is_primary: bool,
+) -> String {
+    let priv_line = match desktop_privileges {
+        DesktopPrivilegeMode::AllowSudo => "",
+        DesktopPrivilegeMode::NoNewPrivileges => "NoNewPrivileges=true\n",
+    };
+    let upholds_line = if is_primary {
+        format!("Upholds={sunshine_unit}\n")
+    } else {
+        String::new()
+    };
+    format!(
+        "[Unit]\nDescription=Private headless Wayland desktop for {instance}\nStartLimitIntervalSec=0\n{upholds_line}\n[Service]\nType=notify\nNotifyAccess=all\nEnvironment=XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=LXQt XDG_MENU_PREFIX=lxqt-\nEnvironment=GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland QT_QPA_PLATFORMTHEME=lxqt GVFS_DISABLE_FUSE=1 NO_AT_BRIDGE=1\nEnvironment=XDG_CONFIG_HOME=%h/.config/{instance}-desktop\nEnvironment=XDG_DATA_HOME=%h/.local/share/{instance}-desktop\nEnvironment=XDG_CACHE_HOME=%h/.cache/{instance}-desktop\nUnsetEnvironment=DISPLAY XAUTHORITY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK GNOME_KEYRING_CONTROL GPG_AGENT_INFO XDG_SESSION_ID XDG_SEAT XDG_VTNR PULSE_COOKIE\nRuntimeDirectory={instance}-wayland\nRuntimeDirectoryMode=0700\nUMask=0077\nExecStart=/usr/bin/dbus-run-session -- {install_dir}/start-wayland.sh\nRestart=always\nRestartSec=3s\nTimeoutStartSec=35s\n{priv_line}\n[Install]\nWantedBy=default.target\n"
     )
 }
 
@@ -838,14 +1191,57 @@ fn render_virtual_audio_unit(instance: &str, install_dir: &str) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_virtual_sunshine_unit(
     instance: &str,
     display: &str,
     install_dir: &str,
-    display_unit: &str,
+    primary_unit: &str,
+    secondary_unit: Option<&str>,
+    use_x11: bool,
+    use_wayland: bool,
+    wayland_default: bool,
 ) -> String {
+    let mut after_units = primary_unit.to_string();
+    let mut wants_line = String::new();
+    if let Some(sec) = secondary_unit {
+        after_units.push(' ');
+        after_units.push_str(sec);
+        wants_line = format!("Wants={sec}\n");
+    }
+    let mut env_lines = String::new();
+    if use_wayland {
+        env_lines.push_str(&format!(
+            "Environment=WAYLAND_DISPLAY=%t/{instance}-wayland/wayland-0\n"
+        ));
+    }
+    if use_x11 {
+        env_lines.push_str(&format!(
+            "Environment=DISPLAY={display} XAUTHORITY=%t/{instance}-display/Xauthority\n"
+        ));
+    }
+    let session_type = if wayland_default { "wayland" } else { "x11" };
+    env_lines.push_str(&format!("Environment=XDG_SESSION_TYPE={session_type}\n"));
+
+    let mut unset_vars = Vec::new();
+    if !use_wayland {
+        unset_vars.push("WAYLAND_DISPLAY");
+    }
+    unset_vars.push("WAYLAND_SOCKET");
+    if !use_x11 {
+        unset_vars.push("DISPLAY");
+        unset_vars.push("XAUTHORITY");
+    }
+    unset_vars.extend([
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SSH_AUTH_SOCK",
+        "GNOME_KEYRING_CONTROL",
+        "GPG_AGENT_INFO",
+    ]);
+    let unset_str = unset_vars.join(" ");
+
     format!(
-        "[Unit]\nDescription=Sunshine for private desktop ({instance})\nBindsTo={display_unit}\nAfter={display_unit}\nPartOf={display_unit}\nStartLimitIntervalSec=0\n\n[Service]\nEnvironment=DISPLAY={display} XAUTHORITY=%t/{instance}-display/Xauthority\nEnvironment=XDG_SESSION_TYPE=x11\nEnvironment=XDG_CONFIG_HOME=%h/.config/{instance}-sunshine/config\nEnvironment=XDG_DATA_HOME=%h/.local/share/{instance}-sunshine\nEnvironment=XDG_CACHE_HOME=%h/.cache/{instance}-sunshine\nEnvironment=XDG_STATE_HOME=%h/.local/state/{instance}-sunshine\nEnvironment=SUNSHINE_ASSETS_DIR={install_dir}/assets\nUnsetEnvironment=WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK GNOME_KEYRING_CONTROL GPG_AGENT_INFO\nUMask=0077\nExecStart={install_dir}/sunshine %h/.config/{instance}-sunshine/sunshine.conf\nRestart=on-failure\nRestartSec=5s\nNoNewPrivileges=true\nLockPersonality=true\nRestrictSUIDSGID=true\nSystemCallArchitectures=native\nInaccessiblePaths=-/run/docker.sock\n\n[Install]\nWantedBy={display_unit}\n"
+        "[Unit]\nDescription=Sunshine for private desktop ({instance})\nBindsTo={primary_unit}\n{wants_line}After={after_units}\nPartOf={primary_unit}\nStartLimitIntervalSec=0\n\n[Service]\n{env_lines}Environment=XDG_CONFIG_HOME=%h/.config/{instance}-sunshine/config\nEnvironment=XDG_DATA_HOME=%h/.local/share/{instance}-sunshine\nEnvironment=XDG_CACHE_HOME=%h/.cache/{instance}-sunshine\nEnvironment=XDG_STATE_HOME=%h/.local/state/{instance}-sunshine\nEnvironment=SUNSHINE_ASSETS_DIR={install_dir}/assets\nUnsetEnvironment={unset_str}\nUMask=0077\nExecStart={install_dir}/sunshine %h/.config/{instance}-sunshine/sunshine.conf\nRestart=on-failure\nRestartSec=5s\nNoNewPrivileges=true\nLockPersonality=true\nRestrictSUIDSGID=true\nSystemCallArchitectures=native\nInaccessiblePaths=-/run/docker.sock\n\n[Install]\nWantedBy={primary_unit}\n"
     )
 }
 
@@ -898,6 +1294,16 @@ fn render_windows_host_ps1(install_dir: &str, controller_ip: IpAddr, enable_mic:
         ),
     ];
     let mut script = WINDOWS_HOST_PS1.replace("\r\n", "\n");
+    for required_fragment in [
+        "    [string]$TargetUserSid = '',\n",
+        "    [string]$TargetUserProfile = '',\n",
+        "SetSecurityDescriptorSddlForm(\"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sid)\")",
+    ] {
+        assert!(
+            script.contains(required_fragment),
+            "configure-windows-host.ps1 missing required fragment: {required_fragment}"
+        );
+    }
     for (default_line, rendered) in substitutions {
         assert!(
             script.contains(default_line),

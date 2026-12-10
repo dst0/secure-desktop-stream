@@ -85,6 +85,14 @@ if (-not $delegatedClientHost -and ($Component -eq 'All' -or $Component -eq 'Hos
         Remove-SafeTarget $hostDir
     } else {
         Remove-SafeTarget (Join-Path $hostDir 'versions')
+        foreach ($itemName in @('sunshine.exe', 'assets', 'tools', 'scripts', 'configure-windows-host.ps1')) {
+            Remove-SafeTarget (Join-Path $hostDir $itemName)
+        }
+        if (Test-Path -LiteralPath $hostDir) {
+            foreach ($dll in @(Get-ChildItem -LiteralPath $hostDir -Filter '*.dll' -File -ErrorAction SilentlyContinue)) {
+                Remove-SafeTarget $dll.FullName
+            }
+        }
     }
 }
 

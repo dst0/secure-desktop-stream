@@ -4,6 +4,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, PathBuf};
 use thiserror::Error;
 
+/// Shared post-quantum + hybrid SSH key-exchange allowlist for OpenSSH 9.0–10.x hosts.
+pub const PQ_SSH_KEX_ALGS: &str =
+    "mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,sntrup761x25519-sha512";
+
 /// Errors returned when a user-supplied or manifest-supplied value violates safety constraints.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ValidationError {
@@ -19,7 +23,7 @@ pub enum ValidationError {
     InvalidHost(String),
     #[error("invalid IP address literal: {0}")]
     InvalidIpLiteral(String),
-    #[error("controller IP must be a LAN address (RFC1918, IPv6 ULA or link-local): {0}")]
+    #[error("controller IP must be a LAN address (RFC 1918, link-local 169.254/16, IPv6 ULA fc00::/7, or IPv6 link-local fe80::/10): {0}")]
     NonLanControllerIp(String),
     #[error("invalid SSH target (expected user@host or host): {0}")]
     InvalidSshTarget(String),
@@ -43,6 +47,14 @@ pub enum ValidationError {
     InvalidResolution(String),
     #[error("invalid macOS local signing identity (expected 40 hex chars)")]
     InvalidSigningIdentity,
+    #[error("invalid git commit hash (expected 7..64 hex chars)")]
+    InvalidGitCommit,
+    #[error("invalid build version string")]
+    InvalidBuildVersion,
+    #[error("invalid remote absolute path: {0}")]
+    InvalidAbsPath(String),
+    #[error("invalid systemd unit name: {0}")]
+    InvalidServiceUnit(String),
 }
 
 fn check_basic_chars(raw: &str, max_len: usize) -> Result<&str, ValidationError> {
@@ -108,15 +120,46 @@ pub fn validate_ipv4_or_ipv6_literal(raw: &str) -> Result<IpAddr, ValidationErro
     Ok(ip)
 }
 
-/// Returns `true` when an IP address belongs to RFC1918/ULA/link-local/loopback space.
-///
-/// Carrier-grade NAT (100.64.0.0/10, also used by Tailscale) is deliberately NOT treated as
-/// private: Secure Desktop Stream is LAN-only and must not be reachable through a tailnet or an
-/// ISP NAT range.
+/// Returns `true` when an IP address belongs to RFC1918/CGNAT-VPN/ULA/link-local/loopback space.
 pub fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_private_v4(v4),
         IpAddr::V6(v6) => is_private_v6(v6),
+    }
+}
+
+/// Returns `true` when an IP address matches the strict LAN allowlist
+/// (RFC 1918 `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, IPv6 ULA `fc00::/7`,
+/// IPv6 link-local `fe80::/10`), rejecting loopback and CGNAT (`100.64/10`).
+pub fn is_windows_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unique_local() || (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+/// Validates the controller (client) address used for host firewall allow rules: an IP literal
+/// that belongs to the strict LAN allowlist (RFC 1918, link-local `169.254/16`, IPv6 ULA
+/// `fc00::/7`, or IPv6 link-local `fe80::/10`). Public, CGNAT/tailnet and loopback addresses
+/// are refused so a generated rule can never open stream ports beyond the local network.
+pub fn validate_lan_controller_ip(raw: &str) -> Result<IpAddr, ValidationError> {
+    let ip = validate_ipv4_or_ipv6_literal(raw)?;
+    if !is_windows_lan_ip(ip) || ip.is_loopback() || ip.to_canonical().is_loopback() {
+        return Err(ValidationError::NonLanControllerIp(raw.trim().to_string()));
+    }
+    Ok(ip)
+}
+
+/// Formats an `scp` remote specification (`user@[v6]:path` or `target:path`), bracketing IPv6 literals.
+pub fn format_scp_remote(ssh_target: &str, remote_path: &str) -> String {
+    match ssh_target.split_once('@') {
+        Some((user, host)) if host.contains(':') && !host.starts_with('[') => {
+            format!("{user}@[{host}]:{remote_path}")
+        }
+        None if ssh_target.contains(':') && !ssh_target.starts_with('[') => {
+            format!("[{ssh_target}]:{remote_path}")
+        }
+        _ => format!("{ssh_target}:{remote_path}"),
     }
 }
 
@@ -125,6 +168,8 @@ fn is_private_v4(v4: Ipv4Addr) -> bool {
     v4.is_private()
         || v4.is_loopback()
         || v4.is_link_local()
+        // Carrier-grade NAT / Tailscale 100.64.0.0/10
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
         // RFC 5737 TEST-NETs commonly used in offline fixtures
         || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
 }
@@ -134,19 +179,6 @@ fn is_private_v6(v6: Ipv6Addr) -> bool {
         || v6.is_unique_local()
         || ((v6.segments()[0] & 0xffc0) == 0xfe80)
         || v6.to_ipv4_mapped().is_some_and(is_private_v4)
-}
-
-/// Validates the controller (client) address used for host firewall allow rules: an IP literal
-/// that is a LAN address. Public, CGNAT/tailnet and loopback addresses are refused so a generated
-/// rule can never open the stream ports beyond the local network.
-pub fn validate_lan_controller_ip(raw: &str) -> Result<IpAddr, ValidationError> {
-    let ip = validate_ipv4_or_ipv6_literal(raw)?;
-    let lan =
-        is_private_or_loopback_ip(ip) && !ip.is_loopback() && !ip.to_canonical().is_loopback();
-    if !lan {
-        return Err(ValidationError::NonLanControllerIp(raw.trim().to_string()));
-    }
-    Ok(ip)
 }
 
 /// Validates an SSH destination (`user@host` or `host` alias) without CLI flags or metacharacters.
@@ -369,6 +401,64 @@ pub fn validate_signing_identity(raw: &str) -> Result<String, ValidationError> {
     Ok(s.to_ascii_uppercase())
 }
 
+/// Validates a 7..64-hex-character git commit digest and returns it lowercase.
+pub fn validate_git_commit_hex(raw: &str) -> Result<String, ValidationError> {
+    let s = check_basic_chars(raw, 64)?;
+    if s.len() < 7 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ValidationError::InvalidGitCommit);
+    }
+    Ok(s.to_ascii_lowercase())
+}
+
+/// Validates a version token (`[A-Za-z0-9.+_-]`, 1..64 chars), rejecting leading `-`.
+pub fn validate_build_version(raw: &str) -> Result<String, ValidationError> {
+    let s = check_basic_chars(raw, 64)?;
+    if s.starts_with('-')
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '_' | '-'))
+    {
+        return Err(ValidationError::InvalidBuildVersion);
+    }
+    Ok(s.to_string())
+}
+
+/// Validates an absolute POSIX directory path with safe characters and no `..` traversal.
+pub fn validate_unix_abs_path(raw: &str) -> Result<String, ValidationError> {
+    let s = check_basic_chars(raw, 512)?;
+    if !s.starts_with('/') || s == "/" || s.contains("..") || s.contains('\\') {
+        return Err(ValidationError::InvalidAbsPath(s.to_string()));
+    }
+    for seg in s.split('/').skip(1) {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        {
+            return Err(ValidationError::InvalidAbsPath(s.to_string()));
+        }
+    }
+    Ok(s.to_string())
+}
+
+/// Validates a systemd user service unit name (`<name>.service`).
+pub fn validate_systemd_unit_name(raw: &str) -> Result<String, ValidationError> {
+    let s = check_basic_chars(raw, 128)?;
+    let stem = s
+        .strip_suffix(".service")
+        .ok_or_else(|| ValidationError::InvalidServiceUnit(s.to_string()))?;
+    if stem.is_empty()
+        || !stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@' | '.'))
+    {
+        return Err(ValidationError::InvalidServiceUnit(s.to_string()));
+    }
+    Ok(s.to_string())
+}
+
 /// Quotes a string safely for POSIX `/bin/sh` single-quoted arguments.
 pub fn shell_single_quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
@@ -402,6 +492,7 @@ mod tests {
             "192.168.1.10",
             "10.0.0.5",
             "172.16.3.4",
+            "169.254.1.2",
             "fd12:3456::1",
             "fe80::1",
         ] {
@@ -427,7 +518,8 @@ mod tests {
                 "{bad} should be refused"
             );
         }
-        assert!(!is_private_or_loopback_ip("100.64.0.1".parse().unwrap()));
+        // SSH/probe targets explicitly permit Tailscale CGNAT space alongside LAN/loopback.
+        assert!(is_private_or_loopback_ip("100.64.0.1".parse().unwrap()));
     }
 
     #[test]
@@ -435,12 +527,15 @@ mod tests {
         assert_eq!(validate_ip_or_host("192.168.1.50").unwrap(), "192.168.1.50");
         assert_eq!(validate_ip_or_host("[::1]").unwrap(), "::1");
         assert_eq!(
-            validate_ssh_target("alice@host.local").unwrap(),
-            "alice@host.local"
+            validate_ssh_target("user@linux-host.local").unwrap(),
+            "user@linux-host.local"
         );
+        assert_eq!(validate_ssh_target("user@[::1]").unwrap(), "user@::1");
         assert!(validate_ssh_target("-oProxyCommand=id").is_err());
-        assert!(validate_ssh_target("alice@host;rm -rf /").is_err());
-        assert!(validate_ssh_target("alice@host$(id)").is_err());
+        assert!(validate_ssh_target("user@-oProxyCommand=id").is_err());
+        assert!(validate_ssh_target("user@@host").is_err());
+        assert!(validate_ssh_target("user@host;rm -rf /").is_err());
+        assert!(validate_ssh_target("user@host$(id)").is_err());
         assert!(validate_ip_or_host("host:47984").is_err());
     }
 
@@ -485,5 +580,18 @@ mod tests {
         assert!(validate_https_url("https://example.com:abc/release").is_err());
         assert!(validate_https_url("https://[::1/release").is_err());
         assert!(validate_https_url("http://example.com/release").is_err());
+    }
+
+    #[test]
+    fn build_version_rejects_leading_dash_and_invalid_chars() {
+        assert_eq!(
+            validate_build_version("2026.1208.1+sds-1").unwrap(),
+            "2026.1208.1+sds-1"
+        );
+        assert!(validate_build_version("-1.0").is_err());
+        assert!(validate_build_version("  -flag").is_err());
+        assert!(validate_build_version("-").is_err());
+        assert!(validate_build_version("").is_err());
+        assert!(validate_build_version("1.0;id").is_err());
     }
 }

@@ -1,7 +1,9 @@
 //! Shared headless-testable UI state, launch-mode selection, form validation,
-//! and RU/EN localization strings used by both the Floem native GUI and Ratatui TUI.
+//! and RU/EN localization strings used by both the `iced` CPU-rendered native GUI and Ratatui TUI.
 
-use crate::config_gen::{EncoderKind, FirewallBackend, HostConfigParams, HostProfileKind};
+use crate::config_gen::{
+    DesktopPrivilegeMode, EncoderKind, FirewallBackend, HostConfigParams, HostProfileKind,
+};
 use crate::deps::{DependencyCheckRequest, DependencyInstallRequest, DependencyRole};
 use crate::installer_ops::{
     ClientInstallRequest, ClientSource, InstallScope, LocalHostInstallRequest, OpenPairingRequest,
@@ -252,6 +254,51 @@ impl ClientFormState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingSudoAction {
+    HostLocal,
+    HostSsh,
+    OpenPairingFirewall,
+    ClosePairingFirewall,
+}
+
+#[derive(Clone)]
+pub struct SudoPromptState {
+    pub action: PendingSudoAction,
+    pub target_label: String,
+    pub commands_summary: Vec<String>,
+    pub script_path: Option<String>,
+    pub launcher_path: Option<String>,
+    pub error_message: Option<String>,
+    pub password_input: String,
+}
+
+impl std::fmt::Debug for SudoPromptState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SudoPromptState")
+            .field("action", &self.action)
+            .field("target_label", &self.target_label)
+            .field("commands_summary", &self.commands_summary)
+            .field("script_path", &self.script_path)
+            .field("launcher_path", &self.launcher_path)
+            .field("error_message", &self.error_message)
+            .field("password_input", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl SudoPromptState {
+    pub fn clear_secret(&mut self) {
+        crate::elevation::zeroize_string(&mut self.password_input);
+    }
+}
+
+impl Drop for SudoPromptState {
+    fn drop(&mut self) {
+        self.clear_secret();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HostFormState {
     pub deploy_mode: HostDeployMode,
@@ -272,7 +319,11 @@ pub struct HostFormState {
     pub enable_file_transfer: bool,
     pub enable_native_file_clipboard: bool,
     pub enable_mic: bool,
+    pub include_storage_tools: bool,
+    pub enable_dual_display: bool,
+    pub desktop_privileges: DesktopPrivilegeMode,
     pub require_pq_ssh: bool,
+    pub strict_ssh_host_key: bool,
     pub execute_sudo: bool,
     pub auto_deps: bool,
     pub show_advanced: bool,
@@ -285,7 +336,7 @@ impl Default for HostFormState {
             ssh_target: String::new(),
             host_ip: String::new(),
             controller_ip: String::new(),
-            profile: HostProfileKind::LinuxVirtualX11,
+            profile: HostProfileKind::LinuxVirtualWayland,
             instance_name: "sds-host".to_string(),
             display: ":97".to_string(),
             resolution: "1920x1080".to_string(),
@@ -299,8 +350,12 @@ impl Default for HostFormState {
             enable_file_transfer: true,
             enable_native_file_clipboard: true,
             enable_mic: true,
+            include_storage_tools: false,
+            enable_dual_display: HostProfileKind::LinuxVirtualWayland.default_dual_display(),
+            desktop_privileges: DesktopPrivilegeMode::AllowSudo,
             require_pq_ssh: true,
-            execute_sudo: false,
+            strict_ssh_host_key: false,
+            execute_sudo: true,
             auto_deps: true,
             show_advanced: false,
         }
@@ -308,30 +363,44 @@ impl Default for HostFormState {
 }
 
 impl HostFormState {
-    fn validated_archive(&self) -> Result<(Option<String>, Option<String>), String> {
-        let arch = self.archive_path.trim();
-        if arch.is_empty() {
+    fn validate_archive_pair(&self) -> Result<(Option<String>, Option<String>), String> {
+        let path = self.archive_path.trim();
+        let sha_raw = self.archive_sha256.trim();
+        if path.is_empty() {
+            if !sha_raw.is_empty() {
+                return Err("Archive path is required when Archive SHA-256 is specified".into());
+            }
             return Ok((None, None));
         }
-        if arch.contains('\0') {
-            return Err("Invalid NUL byte in host archive path".into());
+        if sha_raw.is_empty() {
+            return Err("Archive SHA-256 (64 hex chars) is required with Archive path".into());
         }
-        let sha = validate_sha256_hex(&self.archive_sha256).map_err(|e| e.to_string())?;
-        Ok((Some(arch.to_string()), Some(sha)))
+        let sha = validate_sha256_hex(sha_raw).map_err(|e| e.to_string())?;
+        Ok((Some(path.to_string()), Some(sha)))
     }
 
     pub fn to_host_config_params(&self) -> Result<HostConfigParams, String> {
-        let instance_name =
-            validate_instance_name(&self.instance_name).map_err(|e| e.to_string())?;
+        let instance_name = validate_instance_name(&self.instance_name)
+            .map_err(|e| format!("Instance Slug: {e}"))?;
         let controller_ip = validate_lan_controller_ip(&self.controller_ip)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Controller IP (Firewall Allow): {e}"))?
             .to_string();
-        let display = validate_x11_display(&self.display).map_err(|e| e.to_string())?;
-        let _ = validate_resolution(&self.resolution).map_err(|e| e.to_string())?;
+        let enable_dual_display = self.profile.is_virtual_linux() && self.enable_dual_display;
+        let needs_x11_display = self.profile == HostProfileKind::LinuxVirtualX11
+            || (self.profile == HostProfileKind::LinuxVirtualWayland && enable_dual_display);
+        let display = if needs_x11_display {
+            validate_x11_display(&self.display).map_err(|e| format!("X11 Display: {e}"))?
+        } else {
+            self.display.trim().to_string()
+        };
+        let _ = validate_resolution(&self.resolution).map_err(|e| format!("Resolution: {e}"))?;
         let render_device = if self.render_device.trim().is_empty() {
             None
         } else {
-            Some(validate_render_device(&self.render_device).map_err(|e| e.to_string())?)
+            Some(
+                validate_render_device(&self.render_device)
+                    .map_err(|e| format!("DRM Render Node: {e}"))?,
+            )
         };
 
         Ok(HostConfigParams {
@@ -346,6 +415,8 @@ impl HostFormState {
             enable_file_transfer: self.enable_file_transfer,
             enable_native_file_clipboard: self.enable_native_file_clipboard,
             enable_mic: self.enable_mic,
+            enable_dual_display,
+            desktop_privileges: self.desktop_privileges,
             firewall_backend: self.firewall_backend,
             install_dir: None,
         })
@@ -356,43 +427,58 @@ impl HostFormState {
         dry_run: bool,
         repo_root: Option<String>,
     ) -> Result<LocalHostInstallRequest, String> {
-        let (archive_path, archive_sha256) = self.validated_archive()?;
+        let (archive_path, archive_sha256) = self.validate_archive_pair()?;
+        if self.from_source && archive_path.is_some() {
+            return Err("Choose either From Source build OR Archive payload, not both".into());
+        }
         Ok(LocalHostInstallRequest {
             config: self.to_host_config_params()?,
             archive_path,
             archive_sha256,
             from_source: self.from_source,
             repo_root,
+            include_storage_tools: self.include_storage_tools,
             auto_deps: self.auto_deps,
+            execute_sudo: self.execute_sudo,
             dry_run,
         })
     }
 
     pub fn to_ssh_deploy_request(&self, dry_run: bool) -> Result<SshDeployRequest, String> {
-        let ssh_target = validate_ssh_target(&self.ssh_target).map_err(|e| e.to_string())?;
-        let host_ip = validate_ip_or_host(&self.host_ip).map_err(|e| e.to_string())?;
-        let (archive_path, archive_sha256) = self.validated_archive()?;
+        if self.profile == HostProfileKind::WindowsHost {
+            return Err(
+                "Remote PQ-SSH deploy targets Linux systemd hosts; for Windows hosts choose Local mode or run `gen-config --profile windows-host` + `configure-windows-host.ps1`."
+                    .into(),
+            );
+        }
+        let ssh_target =
+            validate_ssh_target(&self.ssh_target).map_err(|e| format!("SSH Target: {e}"))?;
+        let host_ip = validate_ip_or_host(&self.host_ip)
+            .map_err(|e| format!("Host LAN IP / Hostname: {e}"))?;
+        let (archive_path, archive_sha256) = self.validate_archive_pair()?;
         let config = self.to_host_config_params()?;
         Ok(SshDeployRequest {
             ssh_target,
             host_ip,
             require_pq_ssh: self.require_pq_ssh,
-            strict_ssh_host_key: false,
+            strict_ssh_host_key: self.strict_ssh_host_key,
             config,
             archive_path,
             archive_sha256,
-            execute_sudo: self.execute_sudo,
+            include_storage_tools: self.include_storage_tools,
             auto_deps: self.auto_deps,
+            execute_sudo: self.execute_sudo,
             dry_run,
         })
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProbePairFormState {
     pub host: String,
     pub ssh_target: String,
     pub require_pq_ssh: bool,
+    pub strict_ssh_host_key: bool,
     pub controller_ip: String,
     pub firewall_backend: FirewallBackend,
     pub execute_sudo_firewall: bool,
@@ -407,15 +493,39 @@ pub struct ProbePairFormState {
     pub perm_mic: bool,
 }
 
+impl std::fmt::Debug for ProbePairFormState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProbePairFormState")
+            .field("host", &self.host)
+            .field("ssh_target", &self.ssh_target)
+            .field("require_pq_ssh", &self.require_pq_ssh)
+            .field("strict_ssh_host_key", &self.strict_ssh_host_key)
+            .field("controller_ip", &self.controller_ip)
+            .field("firewall_backend", &self.firewall_backend)
+            .field("execute_sudo_firewall", &self.execute_sudo_firewall)
+            .field("pin", &"[REDACTED]")
+            .field("client_name", &self.client_name)
+            .field("admin_user", &self.admin_user)
+            .field("admin_pass", &"[REDACTED]")
+            .field("perm_clipboard_read", &self.perm_clipboard_read)
+            .field("perm_clipboard_write", &self.perm_clipboard_write)
+            .field("perm_file_upload", &self.perm_file_upload)
+            .field("perm_file_download", &self.perm_file_download)
+            .field("perm_mic", &self.perm_mic)
+            .finish()
+    }
+}
+
 impl Default for ProbePairFormState {
     fn default() -> Self {
         Self {
             host: String::new(),
             ssh_target: String::new(),
             require_pq_ssh: true,
+            strict_ssh_host_key: false,
             controller_ip: String::new(),
             firewall_backend: FirewallBackend::Auto,
-            execute_sudo_firewall: false,
+            execute_sudo_firewall: true,
             pin: String::new(),
             client_name: "Desktop Controller".to_string(),
             admin_user: "sds-admin".to_string(),
@@ -431,11 +541,12 @@ impl Default for ProbePairFormState {
 
 impl ProbePairFormState {
     pub fn to_probe_request(&self) -> Result<HostProbeRequest, String> {
-        let host = validate_ip_or_host(&self.host).map_err(|e| e.to_string())?;
+        let host =
+            validate_ip_or_host(&self.host).map_err(|e| format!("Host LAN IP / Hostname: {e}"))?;
         let ssh_target = if self.ssh_target.trim().is_empty() {
             None
         } else {
-            Some(validate_ssh_target(&self.ssh_target).map_err(|e| e.to_string())?)
+            Some(validate_ssh_target(&self.ssh_target).map_err(|e| format!("PQ SSH Target: {e}"))?)
         };
         Ok(HostProbeRequest {
             host,
@@ -445,23 +556,25 @@ impl ProbePairFormState {
             rtsp_port: 48010,
             ssh_target,
             require_pq_ssh: self.require_pq_ssh,
-            strict_ssh_host_key: false,
+            strict_ssh_host_key: self.strict_ssh_host_key,
             ssh_cert_path: None,
         })
     }
 
     pub fn to_open_pairing_request(&self, dry_run: bool) -> Result<OpenPairingRequest, String> {
-        let host = validate_ip_or_host(&self.host).map_err(|e| e.to_string())?;
-        let ssh_target = validate_ssh_target(&self.ssh_target).map_err(|e| e.to_string())?;
+        let host =
+            validate_ip_or_host(&self.host).map_err(|e| format!("Host LAN IP / Hostname: {e}"))?;
+        let ssh_target =
+            validate_ssh_target(&self.ssh_target).map_err(|e| format!("PQ SSH Target: {e}"))?;
         let controller_ip = validate_lan_controller_ip(&self.controller_ip)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Controller IP (for 47989 rule): {e}"))?
             .to_string();
         Ok(OpenPairingRequest {
             host,
             ssh_target,
             controller_ip,
             require_pq_ssh: self.require_pq_ssh,
-            strict_ssh_host_key: false,
+            strict_ssh_host_key: self.strict_ssh_host_key,
             execute_sudo_firewall: self.execute_sudo_firewall,
             ssh_cert_path: None,
             firewall_backend: self.firewall_backend,
@@ -476,7 +589,7 @@ impl ProbePairFormState {
         if session_id.trim().is_empty() {
             return Err("Open a pairing tunnel first".into());
         }
-        let pin = validate_pin(&self.pin).map_err(|e| e.to_string())?;
+        let pin = validate_pin(&self.pin).map_err(|e| format!("Moonlight PIN: {e}"))?;
         if self.client_name.trim().is_empty() {
             return Err("Client name is required".into());
         }
@@ -512,8 +625,14 @@ impl ProbePairFormState {
 
     /// Wipes sensitive ephemeral credentials from memory immediately after pairing submit.
     pub fn clear_secrets(&mut self) {
-        self.admin_pass.clear();
-        self.pin.clear();
+        crate::elevation::zeroize_string(&mut self.admin_pass);
+        crate::elevation::zeroize_string(&mut self.pin);
+    }
+}
+
+impl Drop for ProbePairFormState {
+    fn drop(&mut self) {
+        self.clear_secrets();
     }
 }
 
@@ -522,6 +641,7 @@ pub struct DepsFormState {
     pub role: DependencyRole,
     pub ssh_target: String,
     pub require_pq_ssh: bool,
+    pub strict_ssh_host_key: bool,
     pub include_optional: bool,
     pub execute_sudo: bool,
 }
@@ -532,6 +652,7 @@ impl Default for DepsFormState {
             role: DependencyRole::All,
             ssh_target: String::new(),
             require_pq_ssh: true,
+            strict_ssh_host_key: false,
             include_optional: false,
             execute_sudo: false,
         }
@@ -553,7 +674,7 @@ impl DepsFormState {
             role: self.role,
             ssh_target: self.normalized_ssh()?,
             require_pq_ssh: self.require_pq_ssh,
-            strict_ssh_host_key: false,
+            strict_ssh_host_key: self.strict_ssh_host_key,
         })
     }
 
@@ -562,7 +683,7 @@ impl DepsFormState {
             role: self.role,
             ssh_target: self.normalized_ssh()?,
             require_pq_ssh: self.require_pq_ssh,
-            strict_ssh_host_key: false,
+            strict_ssh_host_key: self.strict_ssh_host_key,
             include_optional: self.include_optional,
             execute_sudo: self.execute_sudo,
             dry_run,
@@ -576,6 +697,7 @@ pub struct UninstallFormState {
     pub instance_name: String,
     pub ssh_target: String,
     pub require_pq_ssh: bool,
+    pub strict_ssh_host_key: bool,
     pub purge_config: bool,
     pub remove_firewall: bool,
     pub execute_sudo: bool,
@@ -588,6 +710,7 @@ impl Default for UninstallFormState {
             instance_name: "sds-host".to_string(),
             ssh_target: String::new(),
             require_pq_ssh: true,
+            strict_ssh_host_key: false,
             purge_config: false,
             remove_firewall: true,
             execute_sudo: false,
@@ -611,7 +734,7 @@ impl UninstallFormState {
             remove_firewall: self.remove_firewall,
             ssh_target,
             require_pq_ssh: self.require_pq_ssh,
-            strict_ssh_host_key: false,
+            strict_ssh_host_key: self.strict_ssh_host_key,
             execute_sudo: self.execute_sudo,
             user_only: false,
             dry_run,
@@ -621,9 +744,10 @@ impl UninstallFormState {
 
 pub fn cycle_profile(p: HostProfileKind) -> HostProfileKind {
     match p {
+        HostProfileKind::LinuxVirtualWayland => HostProfileKind::LinuxVirtualX11,
         HostProfileKind::LinuxVirtualX11 => HostProfileKind::LinuxPhysicalX11,
         HostProfileKind::LinuxPhysicalX11 => HostProfileKind::WindowsHost,
-        HostProfileKind::WindowsHost => HostProfileKind::LinuxVirtualX11,
+        HostProfileKind::WindowsHost => HostProfileKind::LinuxVirtualWayland,
     }
 }
 
@@ -648,13 +772,31 @@ pub fn cycle_firewall(f: FirewallBackend) -> FirewallBackend {
     }
 }
 
+pub fn cycle_desktop_privileges(mode: DesktopPrivilegeMode) -> DesktopPrivilegeMode {
+    match mode {
+        DesktopPrivilegeMode::AllowSudo => DesktopPrivilegeMode::NoNewPrivileges,
+        DesktopPrivilegeMode::NoNewPrivileges => DesktopPrivilegeMode::AllowSudo,
+    }
+}
+
+pub fn desktop_privileges_label(mode: DesktopPrivilegeMode) -> &'static str {
+    match mode {
+        DesktopPrivilegeMode::AllowSudo => "Allow sudo (no NoNewPrivileges on display)",
+        DesktopPrivilegeMode::NoNewPrivileges => "Restricted (NoNewPrivileges=true, blocks sudo)",
+    }
+}
+
 /// Returns a bilingual Russian/English label for core UI sections and actions.
 pub fn tr(lang: UiLang, key: &'static str) -> &'static str {
     match (lang, key) {
         (UiLang::Ru, "app_title") => "Secure Desktop Stream — Нативный мастер",
         (UiLang::En, "app_title") => "Secure Desktop Stream — Native Installer",
-        (UiLang::Ru, "app_subtitle") => "Без WebView и HTML · Программный рендер (tiny-skia) · PQ TLS 1.3",
-        (UiLang::En, "app_subtitle") => "Zero WebView & HTML · Software Renderer (tiny-skia) · PQ TLS 1.3",
+        (UiLang::Ru, "app_subtitle") => {
+            "Без WebView и HTML · Программный рендер (iced + tiny-skia, без GPU) · PQ TLS 1.3"
+        }
+        (UiLang::En, "app_subtitle") => {
+            "Zero WebView & HTML · Pure CPU Renderer (iced + tiny-skia, no GPU) · PQ TLS 1.3"
+        }
         (UiLang::Ru, "tab_overview") => "1. Обзор и зависимости",
         (UiLang::En, "tab_overview") => "1. Overview & Deps",
         (UiLang::Ru, "tab_client") => "2. Клиент",
@@ -709,6 +851,16 @@ pub fn tr(lang: UiLang, key: &'static str) -> &'static str {
         (UiLang::En, "btn_cancel") => "Cancel",
         (UiLang::Ru, "btn_confirm") => "Подтвердить",
         (UiLang::En, "btn_confirm") => "Proceed",
+        (UiLang::Ru, "btn_sudo_exec") => "Выполнить с sudo",
+        (UiLang::En, "btn_sudo_exec") => "Execute with sudo",
+        (UiLang::Ru, "btn_open_terminal") => "Запустить скрипт в Terminal",
+        (UiLang::En, "btn_open_terminal") => "Run Script in Terminal",
+        (UiLang::Ru, "lbl_storage_tools") => "Утилиты диска (smartmontools, nvme-cli)",
+        (UiLang::En, "lbl_storage_tools") => "Storage tools (smartmontools, nvme-cli)",
+        (UiLang::Ru, "lbl_execute_sudo") => "Авто-применение root/sudo (пакеты, /opt, файрвол)",
+        (UiLang::En, "lbl_execute_sudo") => "Auto-apply root/sudo (packages, /opt, firewall)",
+        (UiLang::Ru, "sudo_prompt_title") => "Требуются права root / sudo (без копирования команд):",
+        (UiLang::En, "sudo_prompt_title") => "Root / sudo authorization required (no copy-paste needed):",
         (UiLang::Ru, "logs_title") => "Журнал операций",
         (UiLang::En, "logs_title") => "Operation Log",
         _ => key,

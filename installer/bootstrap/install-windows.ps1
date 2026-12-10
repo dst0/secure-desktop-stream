@@ -40,7 +40,7 @@ namespace Sds {
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr input, uint inputLength, byte[] output, uint outputLength, out uint returned, IntPtr overlapped);
         public static void CreatePrivateDirectory(string path, string sid) {
-            string sddl = "O:" + sid + "D:P(A;OICI;FA;;;" + sid + ")(A;OICI;FA;;;SY)";
+            string sddl = "O:" + sid + "D:P(A;OICI;FA;;;" + sid + ")(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
             IntPtr descriptor;
             if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out descriptor, IntPtr.Zero))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -82,11 +82,9 @@ function Resolve-FullPath([string]$Path) { return [IO.Path]::GetFullPath($Path) 
 function Assert-NoReparseAncestors([string]$Path) {
     $current = Split-Path -Parent (Resolve-FullPath $Path)
     while ($current) {
-        if (Test-Path -LiteralPath $current) {
-            $item = Get-Item -LiteralPath $current -Force
-            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Reparse point in private install path: $current"
-            }
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item -and (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+            throw "Reparse point in private install path: $current"
         }
         $parent = Split-Path -Parent $current
         if (-not $parent -or $parent -eq $current) { break }
@@ -94,23 +92,80 @@ function Assert-NoReparseAncestors([string]$Path) {
     }
 }
 
-function Ensure-PrivateDirectory([string]$Path) {
-    Assert-NoReparseAncestors $Path
-    if (-not (Test-Path -LiteralPath $Path)) {
-        $parent = Split-Path -Parent $Path
-        if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        [Sds.WindowsInstallerInterop]::CreatePrivateDirectory($Path, $sid)
-        return
+function Ensure-SinglePrivateDirectory([string]$TargetDir, [string]$CurrentSid) {
+    $existing = Get-Item -LiteralPath $TargetDir -Force -ErrorAction SilentlyContinue
+    if ($null -eq $existing) {
+        [Sds.WindowsInstallerInterop]::CreatePrivateDirectory($TargetDir, $CurrentSid)
+        $existing = Get-Item -LiteralPath $TargetDir -Force -ErrorAction SilentlyContinue
     }
-    if (((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Private install directory cannot be a reparse point: $Path"
+    if ($null -ne $existing -and (($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "Private install directory cannot be a reparse point: $TargetDir"
     }
-    $acl = Get-Acl -LiteralPath $Path
-    $allowed = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')
+    if ($null -eq $existing -or -not $existing.PSIsContainer) {
+        throw "Private install path is not a directory: $TargetDir"
+    }
+    $allowed = @($CurrentSid, 'S-1-5-18', 'S-1-5-32-544')
+    $acl = Get-Acl -LiteralPath $TargetDir
+    $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier])
+    if ($null -eq $ownerSid -or $ownerSid.Value -notin $allowed) {
+        throw "Install directory has untrusted owner: $TargetDir"
+    }
+    if (-not $acl.AreAccessRulesProtected) {
+        $newAcl = New-Object System.Security.AccessControl.DirectorySecurity
+        $newAcl.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;$CurrentSid)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+        Set-Acl -LiteralPath $TargetDir -AclObject $newAcl
+        $acl = Get-Acl -LiteralPath $TargetDir
+    }
+    if (-not $acl.AreAccessRulesProtected -or $null -eq $acl.Access -or $acl.Access.Count -eq 0) {
+        throw "Install directory lacks protected private ACL: $TargetDir"
+    }
     foreach ($rule in $acl.Access) {
         $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
-        if ($sid -notin $allowed) { throw "Install directory grants access to another identity: $Path" }
+        if ($sid -notin $allowed) { throw "Install directory grants access to another identity: $TargetDir" }
+    }
+}
+
+function Ensure-PrivateDirectory([string]$Path) {
+    $fullPath = (Resolve-FullPath $Path).TrimEnd('\')
+    Assert-NoReparseAncestors $fullPath
+    $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $sdsBase = (Resolve-FullPath (Join-Path $env:LOCALAPPDATA 'Programs\SecureDesktopStream')).TrimEnd('\')
+    $sdsPrefix = $sdsBase + '\'
+
+    if ($fullPath.Equals($sdsBase, [StringComparison]::OrdinalIgnoreCase) -or
+        $fullPath.StartsWith($sdsPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        $programsDir = Split-Path -Parent $sdsBase
+        if ($programsDir -and -not (Test-Path -LiteralPath $programsDir)) {
+            [IO.Directory]::CreateDirectory($programsDir) | Out-Null
+        }
+        $chain = New-Object 'System.Collections.Generic.List[string]'
+        $cursor = $fullPath
+        while ($cursor) {
+            $chain.Add($cursor)
+            if ($cursor.Equals($sdsBase, [StringComparison]::OrdinalIgnoreCase)) { break }
+            $next = Split-Path -Parent $cursor
+            if (-not $next -or $next -eq $cursor) { break }
+            $cursor = $next
+        }
+        for ($i = $chain.Count - 1; $i -ge 0; $i--) {
+            Ensure-SinglePrivateDirectory $chain[$i] $currentSid
+        }
+        return
+    }
+
+    $missing = New-Object 'System.Collections.Generic.List[string]'
+    $cursor = $fullPath
+    while ($cursor -and $null -eq (Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue)) {
+        $missing.Add($cursor)
+        $next = Split-Path -Parent $cursor
+        if (-not $next -or $next -eq $cursor) { break }
+        $cursor = $next
+    }
+    for ($i = $missing.Count - 1; $i -ge 0; $i--) {
+        Ensure-SinglePrivateDirectory $missing[$i] $currentSid
+    }
+    if ($missing.Count -eq 0) {
+        Ensure-SinglePrivateDirectory $fullPath $currentSid
     }
 }
 
@@ -134,8 +189,9 @@ if (-not $FromSource -and -not $ArchivePath -and -not $ReleaseBase) {
     else { throw 'Specify -FromSource, -ArchivePath + -ExpectedSha256, or -ReleaseBase.' }
 }
 
+$rawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 $procArch = if ([Environment]::Is64BitOperatingSystem) {
-    if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+    if ($rawArch -eq 'ARM64') { 'arm64' } else { 'x64' }
 } else { throw '64-bit Windows is required.' }
 $expectedPeArch = if ($procArch -eq 'arm64') { 'arm64' } else { 'x86_64' }
 
@@ -157,7 +213,7 @@ try {
         }
         if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
             if ($AutoDeps -and (Get-Command winget -ErrorAction SilentlyContinue)) {
-                Write-Output 'Installing Rustup & Git via winget (-AutoDeps)...'
+                Write-Output 'Installing Rustup via winget (-AutoDeps)...'
                 & winget install --id Rustlang.Rustup -e --silent --accept-package-agreements --accept-source-agreements
                 $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
                 if (Test-Path -LiteralPath $cargoBin) { $env:PATH = "$cargoBin;$env:PATH" }
@@ -198,32 +254,32 @@ try {
         $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipFile).Hash.ToLowerInvariant()
         if ($actualHash -ne $expectedHash) { throw "Archive SHA-256 mismatch: expected $expectedHash, got $actualHash" }
         $revisionTag = $expectedHash.Substring(0, 16)
+
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $zipReader = [System.IO.Compression.ZipFile]::OpenRead($zipFile)
+        $zipArch = [System.IO.Compression.ZipFile]::OpenRead($zipFile)
         try {
-            $entryCount = 0
-            [int64]$totalUncompressed = 0
-            $seenNames = @{}
-            foreach ($entry in $zipReader.Entries) {
-                $entryCount++
-                if ($entryCount -gt 1000) { throw 'ZIP exceeds maximum 1000 entries.' }
+            if ($zipArch.Entries.Count -gt 1000) { throw 'Archive exceeds maximum member limit (1000).' }
+            $seenNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+            [long]$totalUncompressed = 0
+            foreach ($entry in $zipArch.Entries) {
                 $name = $entry.FullName
                 if ([string]::IsNullOrEmpty($name) -or $name.StartsWith('/') -or $name.StartsWith('\') -or ($name -match '^[A-Za-z]:')) {
-                    throw "Unsafe archive path in ZIP: $name"
+                    throw "Unsafe archive path: $name"
                 }
-                $norm = $name.Replace('\', '/')
-                foreach ($seg in $norm.Split('/')) {
-                    if ($seg -eq '..') { throw "Path traversal in ZIP entry: $name" }
+                if ($name.Contains('\') -or ($name.Split('/') -contains '..')) {
+                    throw "Archive path traversal rejected: $name"
                 }
-                $lower = $norm.ToLowerInvariant()
-                if ($seenNames.ContainsKey($lower)) { throw "Duplicate or colliding ZIP entry: $name" }
-                $seenNames[$lower] = $true
+                $unixType = (($entry.ExternalAttributes -shr 16) -band 0xF000)
+                if ($unixType -eq 0xA000) { throw "Archive symlinks are not allowed on Windows: $name" }
+                if (-not $seenNames.Add($name)) { throw "Duplicate or case-colliding archive entry: $name" }
+                if ($entry.Length -gt 268435456) { throw "Archive member exceeds size limit: $name" }
                 $totalUncompressed += $entry.Length
-                if ($totalUncompressed -gt 268435456) { throw 'ZIP uncompressed size exceeds 256 MiB limit.' }
+                if ($totalUncompressed -gt 268435456) { throw 'Archive total uncompressed size exceeds 256 MiB limit.' }
             }
         } finally {
-            $zipReader.Dispose()
+            $zipArch.Dispose()
         }
+
         Expand-Archive -LiteralPath $zipFile -DestinationPath $payloadDir -Force
     }
 
@@ -249,7 +305,9 @@ try {
         $stagePath = Join-Path $versionRoot ('.install-' + [Guid]::NewGuid().ToString('N'))
         Ensure-PrivateDirectory $stagePath
         try {
-            Copy-Item -LiteralPath (Join-Path $payloadDir '*') -Destination $stagePath -Recurse -Force
+            foreach ($item in @(Get-ChildItem -LiteralPath $payloadDir -Force)) {
+                Copy-Item -LiteralPath $item.FullName -Destination $stagePath -Recurse -Force
+            }
             if ($AllowUnsigned) {
                 # Only unblock verified payload after SHA-256 check; SmartScreen stays enabled globally.
                 Get-ChildItem -LiteralPath $stagePath -Recurse -File | Unblock-File
@@ -295,7 +353,11 @@ try {
 
     Write-Output "Installed Secure Desktop Stream Installer at $currentPath"
     if (-not $NoGui) {
-        & (Join-Path $currentPath 'sds-installer.exe') gui
+        if ($env:SSH_CONNECTION -or $env:SSH_TTY) {
+            Write-Output "SSH session detected; run `"$currentPath\sds-installer.exe`" (TUI) or pass CLI subcommands."
+        } else {
+            & (Join-Path $currentPath 'sds-installer.exe') gui
+        }
     }
 } finally {
     if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }

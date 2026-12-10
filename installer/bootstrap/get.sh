@@ -7,27 +7,48 @@ umask 077
 script_dir=$(cd "$(dirname "$0")" && pwd)
 release_base=""
 from_source=0
+has_archive=0
 forward_args=()
 
-for arg in "$@"; do
-  case "$arg" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --from-source)
       from_source=1
-      forward_args+=("$arg")
+      forward_args+=("$1")
+      shift
+      ;;
+    --release-base)
+      [ "$#" -ge 2 ] || { printf '%s\n' '--release-base requires an https:// URL.' >&2; exit 2; }
+      release_base=$2
+      forward_args+=("--release-base=$2")
+      shift 2
       ;;
     --release-base=*)
-      release_base=${arg#--release-base=}
-      forward_args+=("$arg")
+      release_base=${1#--release-base=}
+      forward_args+=("$1")
+      shift
+      ;;
+    --archive)
+      [ "$#" -ge 2 ] || { printf '%s\n' '--archive requires a file path.' >&2; exit 2; }
+      has_archive=1
+      forward_args+=("--archive=$2")
+      shift 2
+      ;;
+    --archive=*)
+      has_archive=1
+      forward_args+=("$1")
+      shift
       ;;
     --help|-h)
       printf '%s\n' \
         'Usage: bash get.sh [--from-source | --release-base=https://... | --archive=PATH --sha256=HEX] [--auto-deps] [--scope user|system] [--allow-unnotarized] [--no-gui] [--dry-run]' \
-        'Installs or builds sds-installer and launches its pure native GUI (or TUI over SSH/headless TTY).' \
+        'Installs or builds sds-installer and launches the native GUI (or Ratatui TUI on headless Linux/SSH).' \
         'No paid Apple/Microsoft code-signing certs required; Gatekeeper stays enabled unless --allow-unnotarized opts in for this app only.'
       exit 0
       ;;
     *)
-      forward_args+=("$arg")
+      forward_args+=("$1")
+      shift
       ;;
   esac
 done
@@ -42,14 +63,8 @@ case "$(uname -s)" in
 esac
 
 # Default to --from-source automatically when invoked inside a checkout without --release-base or --archive.
-if [ "$from_source" = 0 ] && [ -z "$release_base" ]; then
-  has_archive=0
-  for a in "${forward_args[@]+"${forward_args[@]}"}"; do
-    case "$a" in --archive|--archive=*) has_archive=1 ;; esac
-  done
-  if [ "$has_archive" = 0 ] && [ -f "$script_dir/../Cargo.toml" ]; then
-    forward_args+=(--from-source)
-  fi
+if [ "$from_source" = 0 ] && [ -z "$release_base" ] && [ "${has_archive:-0}" = 0 ] && [ -f "$script_dir/../Cargo.toml" ]; then
+  forward_args+=(--from-source)
 fi
 
 if [ -f "$script_dir/$target_script" ]; then

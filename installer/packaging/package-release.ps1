@@ -14,7 +14,8 @@ $outFull = if ($OutDir) { [IO.Path]::GetFullPath($OutDir) } else { Join-Path $in
 if ($env:OS -ne 'Windows_NT') {
     throw 'package-release.ps1 must run on Windows.'
 }
-$arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+$rawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$arch = if ($rawArch -eq 'ARM64') { 'arm64' } else { 'x64' }
 
 if ($Binary) {
     $bin = [IO.Path]::GetFullPath($Binary)
@@ -36,7 +37,7 @@ if (-not $Version) {
         throw "Failed to run $bin --version"
     }
     $parts = ($verOut -split '\s+') | Where-Object { $_ }
-    $Version = if ($parts.Count -ge 2) { $parts[1] } else { '0.1.0' }
+    $Version = if ($parts.Count -ge 2) { $parts[1] } else { '0.1.1' }
 }
 
 $revision = '0' * 40

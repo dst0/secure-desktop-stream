@@ -1,5 +1,5 @@
 #!/bin/sh
-# Secure Desktop Stream Linux POSIX sh bootstrapper (hardened native model + --from-source).
+# Secure Desktop Stream Linux POSIX sh bootstrapper (Orust-hardened model + --from-source).
 # Requires sh, curl, unzip, coreutils; zero Python or jq needed for release verification.
 set -eu
 umask 077
@@ -90,7 +90,7 @@ if [ "$from_source" = 1 ]; then
   [ -f "$installer_root/Cargo.toml" ] || fail 'Missing installer/Cargo.toml for --from-source'
   if [ "$dry_run" = 1 ]; then
     if ! command -v cargo >/dev/null 2>&1; then
-      printf 'Dry run: would require cargo/rustc + X11/fontconfig/cmake dev packages and build %s\n' "$installer_root"
+      printf 'Dry run: would require cargo/rustc + X11/Wayland/fontconfig/cmake dev packages and build %s\n' "$installer_root"
     else
       printf 'Dry run: would build %s with cargo build --release --locked\n' "$installer_root"
     fi
@@ -125,7 +125,7 @@ if [ "$from_source" = 1 ]; then
   cp "$installer_root/target/release/sds-installer" "$work/app/sds-installer"
   chmod 755 "$work/app/sds-installer"
   ver=$("$work/app/sds-installer" --version | awk '{print $2; exit}')
-  printf '{"identity":"local.secure-desktop-stream.Installer","platform":"linux","arch":"%s","version":"%s"}\n' "$arch" "${ver:-0.1.0}" > "$work/app/release.json"
+  printf '{"identity":"local.secure-desktop-stream.Installer","platform":"linux","arch":"%s","version":"%s"}\n' "$arch" "${ver:-0.1.1}" > "$work/app/release.json"
 else
   for tool in curl unzip sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || fail "Required tool missing: $tool"
@@ -171,7 +171,7 @@ else
   grep -Fqx 'sds-installer' "$work/members" || fail 'Missing sds-installer in archive'
   grep -Fqx 'release.json' "$work/members" || fail 'Missing release.json in archive'
   unzip -Z -l "$work/download.zip" > "$work/listing"
-  awk '$1 ~ /^[bclps]/ { exit 1 } $1 ~ /^[-d]/ { total += $4; if ($4 > 268435456 || total > 268435456) exit 1 }' "$work/listing" || fail 'Unsafe archive member size/type'
+  awk '$1 ~ /^[bclps]/ { exit 1 } $1 ~ /^[-d?]/ { total += $4; if ($4 > 268435456 || total > 268435456) exit 1 }' "$work/listing" || fail 'Unsafe archive member size/type'
 
   unzip -q "$work/download.zip" -d "$work/app"
   find "$work/app" -type l | grep . >/dev/null && fail 'Archive symlinks are not allowed'
@@ -239,10 +239,10 @@ printf 'Installed: %s\nLauncher: %s\n' "$target" "$launcher"
 
 if [ "$no_gui" = 0 ]; then
   if [ -n "${SSH_CONNECTION:-}" ] || { [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; }; then
-    if [ -t 0 ]; then
+    if [ -t 0 ] && [ -t 1 ]; then
       exec "$target/sds-installer" tui
     else
-      printf 'Headless session without TTY: run "%s tui" interactively or use CLI subcommands.\n' "$launcher"
+      printf '%s\n' "Headless/non-interactive session detected. Run: $target/sds-installer tui"
     fi
   else
     exec "$target/sds-installer" gui

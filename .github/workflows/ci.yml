@@ -55,6 +55,7 @@ jobs:
       - name: Run Python test suites
         run: |
           python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s tools -p 'test_*.py' -v
           python3 -m unittest discover -s tools/builder-sunshine-windows -p 'test_*.py' -v
 
       - name: Verify shell script syntax
@@ -89,13 +90,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux Floem & system dev libraries
+      - name: Install Linux iced & system dev libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config clang cmake \
-            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev
 
       - name: Install Rust toolchain
@@ -123,3 +124,7 @@ jobs:
       - name: Bootstrapper & static security tests
         working-directory: installer
         run: bash tests/test-bootstraps.sh
+
+      - name: Run macOS SDL bundle hardening tests
+        if: runner.os == 'macOS'
+        run: python3 -m unittest tools/test_bundle_sdl_runtime.py -v

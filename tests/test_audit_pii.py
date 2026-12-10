@@ -70,7 +70,7 @@ class AuditPiiTests(unittest.TestCase):
             (repo / "notes.md").write_text(
                 "Path: /Users/user/app\n"
                 "Linux: /home/runner/work\n"
-                "Win: C:\\Users\\Public\\out\n"
+                "Win: C:\\Users\\Public\\out and C:\\Users\\user\\stage and C:\\Users\\sample\\app\n"
                 "IP: 192.168.10.20 and 192.168.1.50\n"
                 "PCI: 0000:01:00.0 and 0000:02:00.0\n",
                 encoding="utf-8",
@@ -207,6 +207,23 @@ class AuditPiiTests(unittest.TestCase):
 
             res = self._run_audit(repo, ["--base-sha", base_sha, "--strict", "--check-git-history"])
             self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_git_alternates_rejected_and_local_worktree_submodule_alternates_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            self._init_repo(repo)
+            wt_alt = repo / ".git/worktrees/feat/modules/sub/objects/info/alternates"
+            wt_alt.parent.mkdir(parents=True, exist_ok=True)
+            wt_alt.write_text("/tmp/shared-objects\n", encoding="utf-8")
+            ok = self._run_audit(repo, ["--strict"])
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            bad_alt = repo / ".git/objects/info/alternates"
+            bad_alt.parent.mkdir(parents=True, exist_ok=True)
+            bad_alt.write_text("/tmp/leaked-objects\n", encoding="utf-8")
+            fail = self._run_audit(repo, ["--strict"])
+            self.assertNotEqual(fail.returncode, 0)
+            self.assertIn("git-internal:.git/objects/info/alternates", fail.stderr)
 
 
 if __name__ == "__main__":

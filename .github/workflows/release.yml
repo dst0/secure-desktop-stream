@@ -29,7 +29,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install Linux Floem, system dev libs, and zip
+      - name: Install Linux iced, system dev libs, and zip
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update

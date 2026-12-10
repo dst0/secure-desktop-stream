@@ -38,6 +38,7 @@ pub struct RepoCheckoutInfo {
     pub has_moonlight_qt: bool,
     pub has_sunshine: bool,
     pub has_mac_client_builder: bool,
+    #[serde(default)]
     pub has_linux_client_builder: bool,
     pub has_linux_builder: bool,
     pub has_windows_builder: bool,
@@ -57,7 +58,10 @@ pub struct MacosPreflight {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinuxPreflight {
     pub distro_pretty_name: Option<String>,
+    #[serde(default)]
     pub package_manager: String,
+    #[serde(default)]
+    pub distro_family: String,
     pub systemd_user_reachable: bool,
     pub linger_enabled: Option<bool>,
     pub display_server: String,
@@ -67,14 +71,24 @@ pub struct LinuxPreflight {
     pub pipewire_version: Option<String>,
     pub wireplumber_version: Option<String>,
     pub firewall_backend: String,
+    #[serde(default)]
     pub picom_glx_detected: bool,
     pub docker_available: bool,
+    #[serde(default)]
+    pub pkexec_available: bool,
+    #[serde(default)]
+    pub missing_host_packages: Vec<String>,
+    #[serde(default)]
+    pub missing_storage_packages: Vec<String>,
+    #[serde(default)]
+    pub installed_storage_tools: Vec<String>,
     pub free_disk_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowsPreflight {
     pub powershell_path: Option<String>,
+    #[serde(default)]
     pub winget_available: bool,
     pub localappdata_set: bool,
     pub is_admin: bool,
@@ -167,12 +181,14 @@ fn inspect_repo_checkout(root: &Path) -> RepoCheckoutInfo {
     }
 }
 
-/// Runs a short diagnostic command with a hard timeout; never hangs preflight.
+/// Runs a short diagnostic command with a hard timeout; never hangs preflight or deadlocks pipes.
 pub(crate) fn run_cmd_timeout(
     program: &str,
     args: &[&str],
     timeout: Duration,
 ) -> Option<(bool, String, String)> {
+    use std::io::Read;
+
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -180,28 +196,54 @@ pub(crate) fn run_cmd_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+
+    let stdout_pipe = child.stdout.take()?;
+    let stderr_pipe = child.stderr.take()?;
+
+    let t_out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut r = stdout_pipe;
+        let _ = r.read_to_end(&mut buf);
+        buf
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut r = stderr_pipe;
+        let _ = r.read_to_end(&mut buf);
+        buf
+    });
+
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = child.wait_with_output().ok()?;
-                return Some((
-                    output.status.success(),
-                    String::from_utf8_lossy(&output.stdout).to_string(),
-                    String::from_utf8_lossy(&output.stderr).to_string(),
-                ));
-            }
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = t_out.join();
+                    let _ = t_err.join();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = t_out.join();
+                let _ = t_err.join();
+                return None;
+            }
         }
-    }
+    };
+
+    let out_bytes = t_out.join().unwrap_or_default();
+    let err_bytes = t_err.join().unwrap_or_default();
+    Some((
+        status.success(),
+        String::from_utf8_lossy(&out_bytes).to_string(),
+        String::from_utf8_lossy(&err_bytes).to_string(),
+    ))
 }
 
 pub(crate) fn command_exists(name: &str) -> Option<String> {
@@ -378,8 +420,7 @@ fn detect_existing_installs(home: Option<&Path>, os: &str) -> ExistingInstalls {
                     commit: None,
                 });
             }
-            let host_exe = base.join("Sunshine/current/sunshine.exe");
-            if host_exe.exists() {
+            if let Some(host_exe) = detect_windows_sunshine_exe(&base) {
                 host_paths.push(InstalledComponent {
                     kind: "sunshine-windows".to_string(),
                     path: host_exe.display().to_string(),
@@ -395,6 +436,20 @@ fn detect_existing_installs(home: Option<&Path>, os: &str) -> ExistingInstalls {
         host_paths,
         systemd_units,
     }
+}
+
+/// Locates an installed Windows Sunshine binary under `<base>/Sunshine`, preferring the direct
+/// `Sunshine/sunshine.exe` layout with fallback to legacy `Sunshine/current/sunshine.exe`.
+pub fn detect_windows_sunshine_exe(base: &Path) -> Option<PathBuf> {
+    let direct = base.join("Sunshine/sunshine.exe");
+    if direct.exists() {
+        return Some(direct);
+    }
+    let legacy = base.join("Sunshine/current/sunshine.exe");
+    if legacy.exists() {
+        return Some(legacy);
+    }
+    None
 }
 
 fn read_macos_bundle_meta(app: &Path) -> (Option<String>, Option<String>) {
@@ -492,6 +547,14 @@ fn collect_macos(home: Option<&Path>) -> MacosPreflight {
     }
 }
 
+/// Determines whether `systemctl --user is-system-running` indicates a reachable user manager.
+pub fn parse_systemd_user_reachable(ok: bool, stdout: &str) -> bool {
+    ok || matches!(
+        stdout.trim(),
+        "running" | "degraded" | "starting" | "initializing" | "maintenance"
+    )
+}
+
 fn collect_linux(home: Option<&Path>) -> LinuxPreflight {
     let distro_pretty_name = fs::read_to_string("/etc/os-release").ok().and_then(|txt| {
         txt.lines()
@@ -504,12 +567,7 @@ fn collect_linux(home: Option<&Path>) -> LinuxPreflight {
         &["--user", "is-system-running"],
         Duration::from_secs(2),
     )
-    .is_some_and(|(_, out, _)| {
-        matches!(
-            out.trim(),
-            "running" | "degraded" | "starting" | "initializing" | "maintenance"
-        )
-    });
+    .is_some_and(|(ok, out, _)| parse_systemd_user_reachable(ok, &out));
 
     let user_name = env::var("USER").unwrap_or_default();
     let linger_enabled = if !user_name.is_empty() {
@@ -622,11 +680,18 @@ fn collect_linux(home: Option<&Path>) -> LinuxPreflight {
         .unwrap_or(false);
 
     let docker_available = command_exists("docker").is_some();
+    let pkexec_available = command_exists("pkexec").is_some();
+    let deps = crate::host_deps::detect_local_linux_deps_with_dual(
+        crate::config_gen::HostProfileKind::LinuxVirtualWayland,
+        crate::config_gen::FirewallBackend::Auto,
+        crate::config_gen::HostProfileKind::LinuxVirtualWayland.default_dual_display(),
+    );
     let free_disk_mb = home.and_then(free_disk_mb_df);
 
     LinuxPreflight {
         distro_pretty_name,
         package_manager,
+        distro_family: deps.distro_family.as_str().to_string(),
         systemd_user_reachable,
         linger_enabled,
         display_server,
@@ -638,6 +703,10 @@ fn collect_linux(home: Option<&Path>) -> LinuxPreflight {
         firewall_backend,
         picom_glx_detected,
         docker_available,
+        pkexec_available,
+        missing_host_packages: deps.missing_host_packages,
+        missing_storage_packages: deps.missing_storage_packages,
+        installed_storage_tools: deps.installed_storage_tools,
         free_disk_mb,
     }
 }
@@ -682,6 +751,14 @@ fn collect_windows() -> WindowsPreflight {
         is_admin,
         firewall_service_running,
     }
+}
+
+/// Returns `true` when `ssh -Q kex` output includes any PQ/hybrid KEX from `PQ_SSH_KEX_ALGS`.
+pub fn ssh_kex_output_supports_pq(kex_output: &str) -> bool {
+    let supported: Vec<&str> = kex_output.lines().map(str::trim).collect();
+    crate::validation::PQ_SSH_KEX_ALGS
+        .split(',')
+        .any(|alg| supported.contains(&alg))
 }
 
 /// Collects a full diagnostic & capability report for the current machine.
@@ -740,9 +817,8 @@ pub fn collect_preflight(explicit_repo_root: Option<&Path>) -> PreflightReport {
         None
     };
     let pq_ssh_supported = ssh_available
-        && run_cmd_timeout("ssh", &["-Q", "kex"], Duration::from_secs(2)).is_some_and(
-            |(ok, out, _)| ok && out.lines().any(|l| l.trim() == "mlkem768x25519-sha256"),
-        );
+        && run_cmd_timeout("ssh", &["-Q", "kex"], Duration::from_secs(2))
+            .is_some_and(|(ok, out, _)| ok && ssh_kex_output_supports_pq(&out));
 
     let ssh_public_keys = detect_ssh_pub_keys(home.as_deref());
     let cargo_available = command_exists("cargo").is_some();
@@ -784,10 +860,10 @@ pub fn collect_preflight(explicit_repo_root: Option<&Path>) -> PreflightReport {
         warnings.push(PreflightWarning {
             code: "ssh_no_pq_kex".into(),
             severity: "warning".into(),
-            title_ru: "OpenSSH не поддерживает mlkem768x25519-sha256".into(),
-            title_en: "OpenSSH lacks mlkem768x25519-sha256".into(),
-            detail_ru: "Обновите OpenSSH до >= 9.9/10.0 или временно снимите требование строгого PQ SSH при деплое.".into(),
-            detail_en: "Upgrade OpenSSH to >= 9.9/10.0 or uncheck strict PQ SSH enforcement for legacy hosts.".into(),
+            title_ru: "OpenSSH не поддерживает PQ KEX (mlkem768 / sntrup761)".into(),
+            title_en: "OpenSSH lacks PQ KEX (mlkem768 / sntrup761)".into(),
+            detail_ru: "Обновите OpenSSH до >= 9.0 (sntrup761) / >= 9.9 (mlkem768) или временно снимите требование строгого PQ SSH при деплое.".into(),
+            detail_en: "Upgrade OpenSSH to >= 9.0 (sntrup761) / >= 9.9 (mlkem768) or uncheck strict PQ SSH enforcement for legacy hosts.".into(),
         });
     }
     if os == "macos" {
@@ -829,8 +905,8 @@ pub fn collect_preflight(explicit_repo_root: Option<&Path>) -> PreflightReport {
                 severity: "info".into(),
                 title_ru: "Обнаружена сессия Wayland".into(),
                 title_en: "Wayland session detected".into(),
-                detail_ru: "Для автономного удалённого стола без блокировки экрана используйте профиль «Linux Virtual X11» (Xvfb/Xorg dummy + LXQt).".into(),
-                detail_en: "For unattended headless streaming, use the 'Linux Virtual X11' profile.".into(),
+                detail_ru: "Для автономного удалённого стола без блокировки экрана используйте профиль «Linux Virtual Wayland» (headless labwc с опциональным X11 dual-display).".into(),
+                detail_en: "For unattended headless streaming, use the 'Linux Virtual Wayland' profile (headless labwc, with optional X11 dual-display).".into(),
             });
         }
         if l.firewall_backend == "none" {
@@ -851,6 +927,40 @@ pub fn collect_preflight(explicit_repo_root: Option<&Path>) -> PreflightReport {
                 title_en: "Detected picom configured with backend = \"glx\"".into(),
                 detail_ru: "При захвате X11 (x11grab) и полноэкранном видео в браузере picom glx может вызывать зависание кадра; используйте backend = \"xrender\".".into(),
                 detail_en: "With Sunshine x11grab and fullscreen browser video, picom glx can freeze frames; switch to backend = \"xrender\".".into(),
+            });
+        }
+        if !l.missing_host_packages.is_empty() {
+            let pkg_list = l.missing_host_packages.join(", ");
+            warnings.push(PreflightWarning {
+                code: "linux_missing_host_packages".into(),
+                severity: "warning".into(),
+                title_ru: format!(
+                    "Отсутствуют пакеты Linux-хоста ({})",
+                    l.missing_host_packages.len()
+                ),
+                title_en: format!(
+                    "Missing Linux host packages ({})",
+                    l.missing_host_packages.len()
+                ),
+                detail_ru: format!(
+                    "Будут доустановлены автоматически при настройке хоста: {pkg_list}"
+                ),
+                detail_en: format!("Will be auto-installed during host setup: {pkg_list}"),
+            });
+        }
+        if !l.missing_storage_packages.is_empty() {
+            let pkg_list = l.missing_storage_packages.join(", ");
+            warnings.push(PreflightWarning {
+                code: "linux_missing_storage_tools".into(),
+                severity: "info".into(),
+                title_ru: "Опциональные утилиты диска не установлены".into(),
+                title_en: "Optional storage diagnostic tools missing".into(),
+                detail_ru: format!(
+                    "Отсутствуют: {pkg_list}. Можно включить их автоустановку на вкладке «Хост»."
+                ),
+                detail_en: format!(
+                    "Missing: {pkg_list}. Enable 'Storage tools' on the Host tab to auto-install."
+                ),
             });
         }
     }
@@ -885,5 +995,234 @@ pub fn collect_preflight(explicit_repo_root: Option<&Path>) -> PreflightReport {
         linux,
         windows,
         warnings,
+    }
+}
+
+pub(crate) fn augmented_path() -> std::ffi::OsString {
+    let cur = env::var_os("PATH");
+    #[cfg(windows)]
+    let home = env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from);
+    #[cfg(not(windows))]
+    let home = env::var_os("HOME").map(PathBuf::from);
+    augmented_path_from(cur.as_deref(), home.as_deref())
+}
+
+fn augmented_path_from(
+    cur_path: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        let mut parts: Vec<PathBuf> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut push_unique = |p: PathBuf| {
+            let norm = p.to_string_lossy().to_ascii_lowercase();
+            if !norm.is_empty() && seen.insert(norm) {
+                parts.push(p);
+            }
+        };
+        let existing: Vec<PathBuf> = cur_path
+            .map(env::split_paths)
+            .into_iter()
+            .flatten()
+            .collect();
+        if let Some(h) = home {
+            let cargo_bin = h.join(".cargo").join("bin");
+            let cargo_norm = cargo_bin.to_string_lossy().to_ascii_lowercase();
+            let already_has_cargo = existing
+                .iter()
+                .any(|p| p.to_string_lossy().to_ascii_lowercase() == cargo_norm);
+            if !already_has_cargo && cargo_bin.is_dir() {
+                push_unique(cargo_bin);
+            }
+        }
+        for p in existing {
+            push_unique(p);
+        }
+        return env::join_paths(&parts)
+            .unwrap_or_else(|_| cur_path.map(ToOwned::to_owned).unwrap_or_default());
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut parts: Vec<PathBuf> = Vec::new();
+        let mut seen: std::collections::HashSet<std::ffi::OsString> =
+            std::collections::HashSet::new();
+        let mut push_unique = |p: PathBuf| {
+            if !p.as_os_str().is_empty() && seen.insert(p.as_os_str().to_os_string()) {
+                parts.push(p);
+            }
+        };
+
+        let is_system_dir = |p: &Path| {
+            matches!(
+                p.to_str(),
+                Some("/usr/bin" | "/bin" | "/usr/sbin" | "/sbin")
+            )
+        };
+        let cur_segments: Vec<PathBuf> = cur_path
+            .map(env::split_paths)
+            .into_iter()
+            .flatten()
+            .collect();
+
+        for seg in &cur_segments {
+            if !is_system_dir(seg) {
+                push_unique(seg.clone());
+            }
+        }
+
+        let mut augmented_tools = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        if let Some(h) = home.filter(|h| !h.as_os_str().is_empty()) {
+            augmented_tools.push(h.join(".cargo/bin"));
+        }
+        for p in augmented_tools {
+            if p.is_dir() {
+                push_unique(p);
+            }
+        }
+
+        for seg in &cur_segments {
+            if is_system_dir(seg) {
+                push_unique(seg.clone());
+            }
+        }
+        for fallback in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            push_unique(PathBuf::from(fallback));
+        }
+        env::join_paths(&parts)
+            .unwrap_or_else(|_| cur_path.map(ToOwned::to_owned).unwrap_or_default())
+    }
+}
+
+pub(crate) fn resolved_ssh_auth_sock() -> Option<String> {
+    if let Ok(val) = env::var("SSH_AUTH_SOCK") {
+        if !val.trim().is_empty() {
+            return Some(val);
+        }
+    }
+    if current_os() == "macos" {
+        static LAUNCHCTL_SOCK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        return LAUNCHCTL_SOCK
+            .get_or_init(|| {
+                run_cmd_timeout(
+                    "/bin/launchctl",
+                    &["getenv", "SSH_AUTH_SOCK"],
+                    Duration::from_secs(2),
+                )
+                .and_then(|(ok, out, _)| {
+                    let s = out.trim();
+                    (ok && !s.is_empty()).then(|| s.to_string())
+                })
+            })
+            .clone();
+    }
+    None
+}
+
+fn should_scrub_env_key(k: &str) -> bool {
+    k.starts_with("GIT_")
+        || k.starts_with("DYLD_")
+        || k.starts_with("LD_")
+        || k.starts_with("PYTHON")
+        || matches!(
+            k,
+            "BASH_ENV"
+                | "ENV"
+                | "CDPATH"
+                | "RSYNC_RSH"
+                | "QMAKE"
+                | "MACDEPLOYQT"
+                | "MAC_CODESIGN_IDENTITY"
+                | "PERL5OPT"
+        )
+}
+
+pub(crate) fn configure_tokio_cmd_env(cmd: &mut tokio::process::Command) {
+    for (key, _) in env::vars_os() {
+        if key.to_str().is_some_and(should_scrub_env_key) {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.env("PATH", augmented_path());
+    if let Some(sock) = resolved_ssh_auth_sock() {
+        cmd.env("SSH_AUTH_SOCK", sock);
+    }
+}
+
+pub(crate) fn configure_std_cmd_env(cmd: &mut Command) {
+    for (key, _) in env::vars_os() {
+        if key.to_str().is_some_and(should_scrub_env_key) {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.env("PATH", augmented_path());
+    if let Some(sock) = resolved_ssh_auth_sock() {
+        cmd.env("SSH_AUTH_SOCK", sock);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn augmented_path_preserves_caller_prefix_before_tool_dirs_and_augments_minimal_gui_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let custom_dir = tmp.path().join("custom-bin");
+        let cargo_bin = tmp.path().join(".cargo/bin");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::create_dir_all(&cargo_bin).unwrap();
+
+        let existing = env::join_paths([
+            custom_dir.as_path(),
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ])
+        .unwrap();
+        let joined = augmented_path_from(Some(&existing), Some(tmp.path()));
+        let split: Vec<PathBuf> = env::split_paths(&joined).collect();
+
+        assert!(split.contains(&cargo_bin));
+        assert!(split.contains(&custom_dir));
+        #[cfg(not(windows))]
+        {
+            let custom_pos = split.iter().position(|p| p == &custom_dir).unwrap();
+            let cargo_pos = split.iter().position(|p| p == &cargo_bin).unwrap();
+            let usr_bin_pos = split
+                .iter()
+                .position(|p| p == Path::new("/usr/bin"))
+                .unwrap();
+            assert!(
+                custom_pos < cargo_pos,
+                "caller non-system PATH prefix must win over tool fallbacks"
+            );
+            assert!(
+                cargo_pos < usr_bin_pos,
+                "tool fallbacks must still precede /usr/bin"
+            );
+
+            // LaunchServices minimal GUI PATH gets Homebrew/cargo prepended ahead of /usr/bin
+            let gui_minimal = env::join_paths([
+                Path::new("/usr/bin"),
+                Path::new("/bin"),
+                Path::new("/usr/sbin"),
+                Path::new("/sbin"),
+            ])
+            .unwrap();
+            let gui_joined = augmented_path_from(Some(&gui_minimal), Some(tmp.path()));
+            let gui_split: Vec<PathBuf> = env::split_paths(&gui_joined).collect();
+            let gui_cargo_pos = gui_split.iter().position(|p| p == &cargo_bin).unwrap();
+            let gui_usr_pos = gui_split
+                .iter()
+                .position(|p| p == Path::new("/usr/bin"))
+                .unwrap();
+            assert!(gui_cargo_pos < gui_usr_pos);
+        }
     }
 }

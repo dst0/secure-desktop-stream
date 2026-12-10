@@ -890,6 +890,18 @@ pub fn write_atomic(dest: &Path, bytes: &[u8], executable: bool) -> Result<(), A
     Ok(())
 }
 
+/// Detects archive format via `detect_archive_kind` and extracts safely.
+pub fn extract_archive_auto(
+    archive_path: &Path,
+    dest_dir: &Path,
+    limits: ExtractionLimits,
+) -> Result<Vec<PathBuf>, ArchiveError> {
+    match detect_archive_kind(archive_path)? {
+        ArchiveKind::TarGz => extract_tar_gz_safe(archive_path, dest_dir, limits),
+        ArchiveKind::Zip => extract_zip_safe(archive_path, dest_dir, limits),
+    }
+}
+
 /// Downloads an HTTPS release artifact via `curl` (HTTPS-only, TLS >= 1.2) and verifies its SHA-256.
 pub async fn download_https_verified(
     url: &str,
