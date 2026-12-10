@@ -31,6 +31,8 @@ pub enum ValidationError {
     InvalidDisplay(String),
     #[error("invalid SHA-256 hex digest (expected 64 hex chars)")]
     InvalidSha256,
+    #[error("invalid SHA-384 hex digest (expected 96 hex chars)")]
+    InvalidSha384,
     #[error("invalid HTTPS URL: {0}")]
     InvalidHttpsUrl(String),
     #[error("unsafe or non-relative archive path: {0}")]
@@ -256,6 +258,15 @@ pub fn validate_sha256_hex(raw: &str) -> Result<String, ValidationError> {
     let s = check_basic_chars(raw, 64)?;
     if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(ValidationError::InvalidSha256);
+    }
+    Ok(s.to_ascii_lowercase())
+}
+
+/// Validates a 96-character SHA-384 hex digest and returns it normalized to lowercase.
+pub fn validate_sha384_hex(raw: &str) -> Result<String, ValidationError> {
+    let s = check_basic_chars(raw, 96)?;
+    if s.len() != 96 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ValidationError::InvalidSha384);
     }
     Ok(s.to_ascii_lowercase())
 }

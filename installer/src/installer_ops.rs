@@ -722,7 +722,7 @@ pub async fn install_client(
         ClientSource::ReleaseUrl { url, sha256 } => {
             let valid_url = validate_https_url(url).map_err(|e| e.to_string())?;
             let expected = validate_sha256_hex(sha256).map_err(|e| e.to_string())?;
-            planned.push(format!("curl --proto =https --tlsv1.2 {valid_url}"));
+            planned.push(format!("curl --proto =https --tlsv1.3 {valid_url}"));
             planned.push(format!("verify SHA-256 == {expected}"));
         }
         ClientSource::FromSource { repo_root } => {
@@ -4905,12 +4905,12 @@ async fn pinned_admin_https_request(
         }
     }
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
-    provider.cipher_suites = vec![
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
     ];
+    provider.cipher_suites =
+        vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384];
     let verifier = Arc::new(PinnedSha256ServerVerifier {
         algs: provider.signature_verification_algorithms,
         expected_sha256: expected_cert_sha256.to_string(),

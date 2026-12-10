@@ -64,6 +64,7 @@ use zip::ZipWriter;
 enum MockTlsMode {
     PqOnlyAcceptAnyCert,
     PqOnlyRejectClientCert,
+    WeakCipherPq,
     ClassicalOnly,
     Tls12Only,
 }
@@ -128,20 +129,33 @@ async fn spawn_mock_tls_server(mode: MockTlsMode) -> (u16, String, tokio::task::
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     let (versions, reject_client): (&[&rustls::SupportedProtocolVersion], bool) = match mode {
         MockTlsMode::PqOnlyAcceptAnyCert => {
-            provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
-            provider.cipher_suites = vec![
-                rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-                rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            provider.kx_groups = vec![
+                rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+                rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
             ];
+            provider.cipher_suites =
+                vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384];
             (&[&rustls::version::TLS13], false)
         }
         MockTlsMode::PqOnlyRejectClientCert => {
-            provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
-            provider.cipher_suites = vec![
-                rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-                rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            provider.kx_groups = vec![
+                rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+                rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
             ];
+            provider.cipher_suites =
+                vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384];
             (&[&rustls::version::TLS13], true)
+        }
+        MockTlsMode::WeakCipherPq => {
+            provider.kx_groups = vec![
+                rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+                rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            ];
+            provider.cipher_suites = vec![
+                rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            ];
+            (&[&rustls::version::TLS13], false)
         }
         MockTlsMode::ClassicalOnly => {
             provider.kx_groups = vec![
@@ -246,10 +260,12 @@ async fn probe_accepts_hardened_pq_server_and_rejects_downgrades() {
     assert!(rep.https_port_open);
     assert!(rep.pq_tls13_ok);
     assert!(rep.classical_kex_rejected);
+    assert!(rep.weak_cipher_rejected);
     assert!(rep.tls12_rejected);
     assert!(!rep.port_47989_http_open);
     assert!(!rep.port_47990_webui_open);
     assert_eq!(rep.cert_sha256_hex.as_deref(), Some(expected_sha.as_str()));
+    assert!(rep.cert_sha384_hex.as_ref().is_some_and(|h| h.len() == 96));
     assert_eq!(rep.verdict, HostProbeVerdict::ReadyHardened);
     h1.abort();
 
@@ -5190,4 +5206,177 @@ async fn uninstall_user_only_excludes_linux_root_paths_and_local_host_respects_a
     assert!(
         with_deps.commands_executed_or_planned.len() >= no_deps.commands_executed_or_planned.len()
     );
+}
+
+#[tokio::test]
+async fn probe_rejects_weak_tls13_cipher_server() {
+    let (weak_port, _, h) = spawn_mock_tls_server(MockTlsMode::WeakCipherPq).await;
+    let rep = probe_host(&HostProbeRequest {
+        host: "127.0.0.1".into(),
+        https_port: weak_port,
+        http_port: alloc_closed_port(),
+        webui_port: alloc_closed_port(),
+        rtsp_port: alloc_closed_port(),
+        ssh_target: None,
+        require_pq_ssh: false,
+        strict_ssh_host_key: false,
+        ssh_cert_path: None,
+    })
+    .await
+    .unwrap();
+    assert!(!rep.pq_tls13_ok);
+    assert!(!rep.weak_cipher_rejected);
+    assert_eq!(rep.verdict, HostProbeVerdict::InsecureConfiguration);
+    h.abort();
+}
+
+#[test]
+fn cnsa2_hybrid_kem_hybrid_sig_slh_dsa_aes256_and_antidowngrade() {
+    use sds_installer::archive::parse_and_verify_signed_release_manifest;
+    use sds_installer::pqc::{
+        aes256_gcm_open, aes256_gcm_seal, derive_session_stream_keys, hybrid_kem_encapsulate,
+        hybrid_sig_verify, sha384_hex, sign_pairing_manifest, sign_release_manifest_bytes,
+        slh_dsa_verify, verify_pairing_manifest, HybridKemKeypair, HybridSigKeypair,
+        PairingManifest, PairingVerificationPolicy, PqcError, SlhDsaRootKeypair,
+        CNSA2_PROTOCOL_VERSION, CNSA2_SUITE_ID,
+    };
+
+    // 1. Hybrid KEM (ML-KEM-1024 + X25519 -> HKDF-SHA384 -> 4 independent AES-256 channel keys)
+    let host_kem = HybridKemKeypair::generate().unwrap();
+    let (ct, client_ss) = hybrid_kem_encapsulate(host_kem.public_key()).unwrap();
+    let host_ss = host_kem.decapsulate(&ct).unwrap();
+    assert_eq!(client_ss.as_slice(), host_ss.as_slice());
+
+    // Tampered X25519 ephemeral key must yield a different derived key (fail-closed combiner)
+    let mut bad_ct = ct.clone();
+    bad_ct.x25519_eph_pk[0] ^= 0x42;
+    let bad_ss = host_kem.decapsulate(&bad_ct).unwrap();
+    assert_ne!(bad_ss.as_slice(), host_ss.as_slice());
+
+    let stream_keys = derive_session_stream_keys(&host_ss, b"session-salt-01").unwrap();
+    assert_ne!(
+        stream_keys.control_key.as_slice(),
+        stream_keys.video_key.as_slice()
+    );
+    assert_ne!(
+        stream_keys.audio_key.as_slice(),
+        stream_keys.mic_key.as_slice()
+    );
+
+    // 2. AES-256-GCM seal / open + tamper rejection
+    let nonce = [0x11u8; 12];
+    let aad = b"cnsa2-frame-aad";
+    let sealed = aes256_gcm_seal(&stream_keys.video_key, &nonce, aad, b"frame-payload").unwrap();
+    let opened = aes256_gcm_open(&stream_keys.video_key, &nonce, aad, &sealed).unwrap();
+    assert_eq!(opened, b"frame-payload");
+    assert_eq!(
+        aes256_gcm_open(&stream_keys.video_key, &nonce, b"wrong-aad", &sealed),
+        Err(PqcError::AuthenticationFailed)
+    );
+
+    // 3. Hybrid signature (ML-DSA-87 + Ed25519): both components required
+    let host_sig = HybridSigKeypair::generate().unwrap();
+    let h_sig = host_sig.sign(b"pairing-payload").unwrap();
+    hybrid_sig_verify(host_sig.public_key(), b"pairing-payload", &h_sig).unwrap();
+
+    let mut bad_ed = h_sig.clone();
+    bad_ed.ed25519_sig[0] ^= 0x01;
+    assert_eq!(
+        hybrid_sig_verify(host_sig.public_key(), b"pairing-payload", &bad_ed),
+        Err(PqcError::SignatureInvalid("Ed25519"))
+    );
+    let mut bad_mldsa = h_sig.clone();
+    bad_mldsa.ml_dsa_87_sig[0] ^= 0x01;
+    assert_eq!(
+        hybrid_sig_verify(host_sig.public_key(), b"pairing-payload", &bad_mldsa),
+        Err(PqcError::SignatureInvalid("ML-DSA-87"))
+    );
+
+    // 4. SLH-DSA (FIPS 205) stateless hash-based root + signed PairingManifest anti-downgrade
+    let root_slh = SlhDsaRootKeypair::generate().unwrap();
+    let cert_sha384 = sha384_hex(b"dummy-p384-cert-der");
+    let manifest = PairingManifest {
+        protocol_version: CNSA2_PROTOCOL_VERSION,
+        epoch: 7,
+        host_id: "host-01.lan".into(),
+        suite: CNSA2_SUITE_ID.into(),
+        cert_sha384_hex: cert_sha384.clone(),
+        host_kem_pk: host_kem.public_key().clone(),
+        host_sig_pk: host_sig.public_key().clone(),
+        root_slh_dsa_pk: root_slh.public_key().clone(),
+    };
+    let signed_pairing = sign_pairing_manifest(manifest, &host_sig, &root_slh).unwrap();
+    slh_dsa_verify(
+        root_slh.public_key(),
+        &sds_installer::pqc::canonical_pairing_payload(&signed_pairing.manifest).unwrap(),
+        &signed_pairing.slh_dsa_root_sig,
+    )
+    .unwrap();
+
+    let policy = PairingVerificationPolicy {
+        min_epoch: 7,
+        expected_host_id: "host-01.lan",
+        expected_cert_sha384_hex: Some(&cert_sha384),
+        pinned_root_slh_dsa_pk: root_slh.public_key(),
+        pinned_host_sig_pk: Some(host_sig.public_key()),
+    };
+    verify_pairing_manifest(&signed_pairing, &policy).unwrap();
+
+    // Downgrade tests: epoch rollback, older protocol_version, weak suite, tampered SLH-DSA sig
+    let old_epoch_policy = PairingVerificationPolicy {
+        min_epoch: 8,
+        ..policy.clone()
+    };
+    assert!(matches!(
+        verify_pairing_manifest(&signed_pairing, &old_epoch_policy),
+        Err(PqcError::DowngradeRejected(_))
+    ));
+
+    let mut downgraded = signed_pairing.clone();
+    downgraded.manifest.protocol_version = 1;
+    assert!(matches!(
+        verify_pairing_manifest(&downgraded, &policy),
+        Err(PqcError::DowngradeRejected(_))
+    ));
+
+    let mut weak_suite = signed_pairing.clone();
+    weak_suite.manifest.suite = "AES-128-GCM-RSA2048".into();
+    assert!(matches!(
+        verify_pairing_manifest(&weak_suite, &policy),
+        Err(PqcError::DowngradeRejected(_))
+    ));
+
+    let mut tampered_slh = signed_pairing.clone();
+    tampered_slh.slh_dsa_root_sig[0] ^= 0x80;
+    assert_eq!(
+        verify_pairing_manifest(&tampered_slh, &policy),
+        Err(PqcError::SignatureInvalid("SLH-DSA-SHA2-256f"))
+    );
+
+    // 5. Dual-signed release manifest (Hybrid ML-DSA-87+Ed25519 + SLH-DSA FIPS 205)
+    let release_json = format!(
+        r#"{{"format":1,"version":"0.2.0","revision":"{}","builds":{{"arm64":{{"file":"sds-0.2.0-arm64.zip","sha256":"{}","bytes":1024}}}}}}"#,
+        "b".repeat(40),
+        "c".repeat(64)
+    );
+    let release_sig =
+        sign_release_manifest_bytes(release_json.as_bytes(), 12, &host_sig, &root_slh).unwrap();
+    let verified_manifest = parse_and_verify_signed_release_manifest(
+        release_json.as_bytes(),
+        &release_sig,
+        12,
+        host_sig.public_key(),
+        root_slh.public_key(),
+    )
+    .unwrap();
+    assert_eq!(verified_manifest.version, "0.2.0");
+
+    assert!(parse_and_verify_signed_release_manifest(
+        release_json.as_bytes(),
+        &release_sig,
+        13,
+        host_sig.public_key(),
+        root_slh.public_key(),
+    )
+    .is_err());
 }

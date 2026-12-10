@@ -226,7 +226,7 @@ EOF
   printf 'APPL????' > "$source_app/Contents/PkgInfo"
   /usr/bin/codesign --force --options runtime -s "${signing_identity:--}" "$source_app"
 else
-  fetch() { /usr/bin/curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' --tlsv1.2 "$1" -o "$2"; }
+  fetch() { /usr/bin/curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' --tlsv1.3 "$1" -o "$2"; }
   if [ -n "$archive_path" ]; then
     [ -n "$archive_sha256" ] || { printf '%s\n' '--sha256 is required with --archive.' >&2; exit 2; }
     [ -f "$archive_path" ] && [ ! -L "$archive_path" ] || { printf '%s\n' 'Archive must be an existing regular file.' >&2; exit 1; }

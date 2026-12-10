@@ -6,7 +6,7 @@ use crate::validation::{
 };
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
@@ -336,6 +336,45 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, ArchiveError> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Computes lowercase hex SHA-384 (CNSA 2.0 digest) of a regular file without following symlinks.
+pub fn compute_file_sha384(path: &Path) -> Result<String, ArchiveError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(ArchiveError::SymlinkForbidden(path.display().to_string()));
+    }
+    let mut file = File::open(path)?;
+    let mut hasher = Sha384::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Parses a JSON release manifest AND verifies its dual PQC signatures
+/// (ML-DSA-87+Ed25519 hybrid AND SLH-DSA FIPS 205 root) with anti-downgrade epoch check.
+pub fn parse_and_verify_signed_release_manifest(
+    manifest_raw: &[u8],
+    sig_bundle: &crate::pqc::ReleaseSignatureBundle,
+    min_epoch: u64,
+    pinned_hybrid_pk: &crate::pqc::HybridSigPublicKey,
+    pinned_slh_pk: &crate::pqc::SlhDsaRootPublicKey,
+) -> Result<ReleaseManifest, ArchiveError> {
+    crate::pqc::verify_release_manifest_bytes(
+        manifest_raw,
+        sig_bundle,
+        min_epoch,
+        pinned_hybrid_pk,
+        pinned_slh_pk,
+    )
+    .map_err(|e| ArchiveError::InvalidManifest(e.to_string()))?;
+    parse_release_manifest_json(manifest_raw)
 }
 
 /// Verifies an archive file exists as a regular file (no symlink), fits `max_bytes`, and matches SHA-256.
@@ -931,7 +970,7 @@ pub async fn download_https_verified(
             "=https",
             "--proto-redir",
             "=https",
-            "--tlsv1.2",
+            "--tlsv1.3",
             "--connect-timeout",
             "15",
             "--max-time",

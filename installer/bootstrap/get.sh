@@ -86,7 +86,7 @@ esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/sds-bootstrap.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.3 \
   --connect-timeout 10 --max-time 60 "${release_base%/}/$target_script" -o "$work/$target_script"; then
   printf '%s\n' \
     "Failed to download bootstrap script from ${release_base%/}/$target_script." \
