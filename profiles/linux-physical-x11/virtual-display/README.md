@@ -61,6 +61,9 @@ environment file with a drop-in that overrides `EnvironmentFile=` and `ExecStart
   `/run/sds-host-virtual-display/last-failure` to retry at once). Removing an override for a real
   monitor is never held back. The hotplug units have no start limit, so no event of a burst is
   refused.
+- To run the re-check by hand, write a synthetic hotplug event to the GPU's card device as root:
+  `echo "change $(cat /proc/sys/kernel/random/uuid) HOTPLUG=1" > /sys/class/drm/cardN/uevent`.
+  Forcing a connector status through sysfs does not send a hotplug event on its own.
 - `sds-host-display-refresh` runs `xrandr --auto` as the desktop user, using the `DISPLAY` and
   `XAUTHORITY` of the session's environment file. Without that file (no X session, for example
   while a private Wayland desktop is streamed) it does nothing. `xrandr --auto` also re-enables any

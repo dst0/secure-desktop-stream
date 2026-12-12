@@ -490,11 +490,13 @@ class UnitFileTests(unittest.TestCase):
 
     def test_udev_rule_starts_both_units_on_connector_changes(self):
         rules = [l for l in self.read("70-sds-host-display-hotplug.rules").splitlines() if l and not l.startswith("#")]
-        self.assertEqual(len(rules), 1)
-        rule = rules[0]
-        for part in ('ACTION=="change"', 'SUBSYSTEM=="drm"', 'ENV{HOTPLUG}=="1"',
-                     'RUN+="/usr/bin/systemctl --no-block start sds-host-display-hotplug.service sds-host-display-refresh.service"'):
-            self.assertIn(part, rule)
+        self.assertEqual(len(rules), 2)
+        run = 'RUN+="/usr/bin/systemctl --no-block start sds-host-display-hotplug.service sds-host-display-refresh.service"'
+        # A kernel hotplug event, and a synthetic one written to the card's uevent file (HOTPLUG=1
+        # arrives as SYNTH_ARG_HOTPLUG=1 there), start the same two units.
+        for rule, key in zip(rules, ('ENV{HOTPLUG}=="1"', 'ENV{SYNTH_ARG_HOTPLUG}=="1"')):
+            for part in ('ACTION=="change"', 'SUBSYSTEM=="drm"', 'KERNEL=="card[0-9]*"', key, run):
+                self.assertIn(part, rule)
 
     def test_default_config_names_every_variable_the_units_use(self):
         defaults = self.read("sds-host-virtual-display.default")
