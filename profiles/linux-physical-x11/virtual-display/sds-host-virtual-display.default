@@ -1,0 +1,9 @@
+# /etc/default/sds-host-virtual-display
+# PCI address of the GPU that X and Sunshine use (lspci -D), e.g. 0000:01:00.0
+SDS_VIRTUAL_DISPLAY_PCI=0000:01:00.0
+# 1920x1080 EDID under /lib/firmware (root:root 0644)
+SDS_VIRTUAL_DISPLAY_FIRMWARE=edid/sds-host-1080p.bin
+# Optional sha256 pin of that EDID file (64 lowercase hex digits); empty disables the pin
+SDS_VIRTUAL_DISPLAY_SHA256=
+# The desktop session's environment file with DISPLAY= and XAUTHORITY= (the one Sunshine reads)
+SDS_DISPLAY_X_ENV=/run/user/1000/sds-host-sunshine.env

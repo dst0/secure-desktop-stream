@@ -1,0 +1,3 @@
+# Re-check the SDS virtual monitor whenever a DRM connector changes (a monitor plugged or unplugged),
+# then let a running X session pick up the result. The script acts only on its configured GPU.
+ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", ENV{HOTPLUG}=="1", RUN+="/usr/bin/systemctl --no-block start sds-host-display-hotplug.service sds-host-display-refresh.service"

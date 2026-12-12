@@ -1,0 +1,17 @@
+[Unit]
+Description=SDS virtual monitor re-check after a display hotplug
+# Started by 70-sds-host-display-hotplug.rules. Never runs alongside the boot-time unit.
+After=sds-host-virtual-display.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/sds-host-virtual-display
+ExecStart=/usr/local/libexec/sds-host-virtual-display --pci ${SDS_VIRTUAL_DISPLAY_PCI} --firmware ${SDS_VIRTUAL_DISPLAY_FIRMWARE} --sha256 ${SDS_VIRTUAL_DISPLAY_SHA256}
+TimeoutStartSec=20s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=

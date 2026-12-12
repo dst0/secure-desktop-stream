@@ -1,0 +1,22 @@
+[Unit]
+Description=SDS 1080p virtual monitor for a headless X11 host
+After=systemd-udev-trigger.service
+Before=display-manager.service
+ConditionPathIsDirectory=/sys/bus/pci/devices
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/sds-host-virtual-display
+ExecStart=/usr/local/libexec/sds-host-virtual-display --pci ${SDS_VIRTUAL_DISPLAY_PCI} --firmware ${SDS_VIRTUAL_DISPLAY_FIRMWARE} --sha256 ${SDS_VIRTUAL_DISPLAY_SHA256}
+RemainAfterExit=yes
+TimeoutStartSec=20s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=graphical.target
