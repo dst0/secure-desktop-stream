@@ -136,9 +136,11 @@ real_monitor() { # override-connector-dir-or-empty
     return 1
 }
 
+# sysfs reports a size of 0 for the connector's edid attribute, and cmp treats regular files of
+# different sizes as different without reading them, so the EDID must be compared through a pipe.
 matches() { # connector-dir
     [ "$(status_of "$1")" = connected ] &&
-        cmp -s "$blob" "$1/edid" &&
+        cat "$1/edid" | cmp -s "$blob" - &&
         grep -Fxq "$mode" "$1/modes"
 }
 
