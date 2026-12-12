@@ -48,13 +48,19 @@ environment file with a drop-in that overrides `EnvironmentFile=` and `ExecStart
 ## How it works
 
 - `sds-host-virtual-display` reads `/sys/module/drm/parameters/edid_firmware` and the GPU's
-  connector states, and makes one change at most: apply the override (`<connector>:<edid>` plus
-  `on-digital`) or remove it (empty mapping plus `detect`). A run that finds the right state
-  writes nothing. If the kernel does not confirm a 1920x1080 connected screen within 3 seconds, the
-  previous mapping is restored and the run fails.
-- Each of its own writes makes the kernel send one more hotplug event; the run that follows finds
-  the state settled and writes nothing. systemd's default start limit (5 starts in 10 seconds)
-  stops a loop if the kernel ever refuses the override repeatedly.
+  connector states. Each pass makes one change at most: apply the override (`<connector>:<edid>`
+  plus `on-digital`) or remove it (empty mapping plus `detect`). It repeats until a pass changes
+  nothing, then checks once more after half a second, so a hotplug event that systemd merges into
+  the running start job is not lost. A run that finds the right state writes nothing.
+- Runs hold a lock in `/run/sds-host-virtual-display`, so the boot and hotplug runs never
+  interleave. A mapping that is not exactly `<connector>:<this edid>` belongs to someone else and
+  is left alone.
+- If the kernel does not confirm a 1920x1080 connected screen within 3 seconds, or the run is
+  stopped, the override is removed again. The override is then not retried for 60 seconds, so a
+  refused override cannot turn its own hotplug events into a loop (delete
+  `/run/sds-host-virtual-display/last-failure` to retry at once). Removing an override for a real
+  monitor is never held back. The hotplug units have no start limit, so no event of a burst is
+  refused.
 - `sds-host-display-refresh` runs `xrandr --auto` as the desktop user, using the `DISPLAY` and
   `XAUTHORITY` of the session's environment file. Without that file (no X session, for example
   while a private Wayland desktop is streamed) it does nothing. `xrandr --auto` also re-enables any

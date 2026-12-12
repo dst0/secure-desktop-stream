@@ -50,11 +50,15 @@ if [ ! -f "$env_file" ] || [ -L "$env_file" ]; then
     exit 1
 fi
 uid=$(stat -c %u "$env_file")
-gid=$(stat -c %g "$env_file")
 if [ "$uid" -lt "$min_uid" ]; then
     echo "Refusing $env_file: owned by a system account" >&2
     exit 1
 fi
+# The session user's primary group from the account database, not the file's group.
+gid=$(getent passwd "$uid" | cut -d: -f4)
+case $gid in
+    '' | *[!0-9]*) echo "Refusing $env_file: its owner has no account" >&2; exit 1 ;;
+esac
 
 value_of() { # key
     sed -n "s/^$1=//p" "$env_file" | head -n 1

@@ -2,6 +2,7 @@
 Description=SDS X output refresh after a display hotplug
 # Started by 70-sds-host-display-hotplug.rules together with the hotplug re-check, after it.
 After=sds-host-display-hotplug.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

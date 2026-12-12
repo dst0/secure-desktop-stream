@@ -1,13 +1,20 @@
 [Unit]
 Description=SDS virtual monitor re-check after a display hotplug
-# Started by 70-sds-host-display-hotplug.rules. Never runs alongside the boot-time unit.
+# Started by 70-sds-host-display-hotplug.rules. The script's lock keeps it from running alongside
+# the boot-time unit. A plug can send several events; never refuse one (the script itself backs
+# off after a refused override, so its own events cannot loop).
 After=sds-host-virtual-display.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/default/sds-host-virtual-display
 ExecStart=/usr/local/libexec/sds-host-virtual-display --pci ${SDS_VIRTUAL_DISPLAY_PCI} --firmware ${SDS_VIRTUAL_DISPLAY_FIRMWARE} --sha256 ${SDS_VIRTUAL_DISPLAY_SHA256}
-TimeoutStartSec=20s
+TimeoutStartSec=60s
+# Shared by the boot and hotplug runs: the lock that serializes them and the failure mark.
+RuntimeDirectory=sds-host-virtual-display
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes

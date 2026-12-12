@@ -7,6 +7,8 @@ kernel: a connector forced "on-digital" becomes "connected" with the override ED
 """
 import hashlib
 import os
+import pwd
+import signal
 import re
 import shutil
 import subprocess
@@ -140,7 +142,7 @@ class VirtualDisplayTests(unittest.TestCase):
         self.host.plug("card1-HDMI-A-2")
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("A monitor is connected on card1-HDMI-A-2", r.stdout)
+        self.assertIn("State: monitor connected on card1-HDMI-A-2; no virtual display", r.stdout)
         self.assertEqual(self.host.mapping(), "")
         self.assertEqual(self.host.status("card1-HDMI-A-1"), "disconnected")
 
@@ -174,7 +176,8 @@ class VirtualDisplayTests(unittest.TestCase):
         mtime = self.host.param.stat().st_mtime_ns
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Virtual display already active", r.stdout)
+        self.assertIn("State: virtual display on HDMI-A-1 (0000:01:00.0)", r.stdout)
+        self.assertNotIn("ready", r.stdout)
         self.assertEqual(self.host.param.stat().st_mtime_ns, mtime, "a converged run must not write")
         self.assertEqual({n: self.host.status(n) for n in before}, before)
 
@@ -207,6 +210,105 @@ class VirtualDisplayTests(unittest.TestCase):
         self.assertIn("belongs to another configuration", r.stderr)
         self.assertEqual(self.host.mapping(), "DP-1:edid/someone-else.bin")
 
+    def test_mapping_list_with_our_entry_is_still_foreign(self):
+        foreign = f"HDMI-A-3:edid/other.bin,HDMI-A-1:{FIRMWARE}"
+        self.host.param.write_text(foreign + "\n")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("belongs to another configuration", r.stderr)
+        self.assertEqual(self.host.mapping(), foreign)
+
+    def test_mapping_with_extra_colon_is_foreign(self):
+        foreign = f"card1:HDMI-A-1:{FIRMWARE}"
+        self.host.param.write_text(foreign + "\n")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.host.mapping(), foreign)
+
+    def test_lost_override_is_applied_again(self):
+        """Our mapping is set but the connector no longer shows the virtual screen."""
+        self.assertEqual(self.run_script().returncode, 0)
+        (self.host.conn("card1-HDMI-A-1") / "status").write_text("disconnected\n")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("not confirmed by the kernel", r.stderr)
+        self.assert_override_on("card1-HDMI-A-1")
+
+    def test_failure_while_active_leaves_no_half_override(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        self.host.kernel_enabled = False
+        (self.host.conn("card1-HDMI-A-1") / "status").write_text("disconnected\n")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.host.mapping(), "")
+        self.assertEqual(self.host.status("card1-HDMI-A-1"), "detect")
+
+    def test_refused_override_is_not_retried_at_once(self):
+        """A refused override must not turn its own hotplug events into a loop."""
+        self.host.kernel_enabled = False
+        self.assertEqual(self.run_script().returncode, 1)
+        self.host.kernel_enabled = True
+        self.host.plug("card1-HDMI-A-1", False)
+        mtime = self.host.param.stat().st_mtime_ns
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not retrying yet", r.stderr)
+        self.assertEqual(self.host.param.stat().st_mtime_ns, mtime)
+        mark = self.tmp / "run/sds-host-virtual-display/last-failure"
+        mark.write_text(str(int(time.time()) - 120) + "\n")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_override_on("card1-HDMI-A-1")
+        self.assertFalse(mark.exists())
+
+    def test_backoff_does_not_block_removing_the_override(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        mark = self.tmp / "run/sds-host-virtual-display/last-failure"
+        mark.write_text(str(int(time.time())) + "\n")
+        self.host.plug("card1-HDMI-A-2")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.host.mapping(), "")
+
+    def test_concurrent_runs_are_serialized(self):
+        """The boot unit and a hotplug run may start together; they must not interleave."""
+        env = {"PATH": os.environ["PATH"], "SDS_VD_ROOT": str(self.tmp)}
+        args = ["sh", str(SCRIPT), "--pci", GPU, "--firmware", FIRMWARE]
+        procs = [subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(3)]
+        results = [p.communicate(timeout=60) + (p.returncode,) for p in procs]
+        for out, err, rc in results:
+            self.assertEqual(rc, 0, err)
+        self.assertEqual(sum(out.count("Virtual display ready") for out, _, _ in results), 1)
+        self.assert_override_on("card1-HDMI-A-1")
+
+    def test_event_during_a_run_is_not_lost(self):
+        """systemd merges a start request into the running job; the run must see the new state."""
+        env = {"PATH": os.environ["PATH"], "SDS_VD_ROOT": str(self.tmp)}
+        self.assertEqual(self.run_script().returncode, 0)
+        p = subprocess.Popen(["sh", str(SCRIPT), "--pci", GPU, "--firmware", FIRMWARE], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.2)  # the run is in its pause before the final check
+        self.host.plug("card1-HDMI-A-2")
+        out, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(self.host.mapping(), "")
+        self.assertIn("State: monitor connected on card1-HDMI-A-2", out)
+
+    def test_termination_restores_the_previous_state(self):
+        self.host.kernel_enabled = False
+        env = {"PATH": os.environ["PATH"], "SDS_VD_ROOT": str(self.tmp)}
+        p = subprocess.Popen(["sh", str(SCRIPT), "--pci", GPU, "--firmware", FIRMWARE], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 10
+        while self.host.mapping() != f"HDMI-A-1:{FIRMWARE}" and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.host.mapping(), f"HDMI-A-1:{FIRMWARE}")
+        p.send_signal(signal.SIGTERM)
+        p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 143)
+        self.assertEqual(self.host.mapping(), "")
+        self.assertEqual(self.host.status("card1-HDMI-A-1"), "detect")
+
     def test_override_on_another_gpu_moves_to_this_gpu(self):
         self.host.param.write_text(f"HDMI-A-3:{FIRMWARE}\n")
         (self.host.conn("card0-HDMI-A-3") / "status").write_text("on-digital\n")
@@ -225,6 +327,7 @@ class VirtualDisplayTests(unittest.TestCase):
         self.assertIn("Could not activate the virtual display", r.stderr)
         self.assertEqual(self.host.mapping(), "")
         self.assertEqual(self.host.status("card1-HDMI-A-1"), "detect")
+        self.assertTrue((self.tmp / "run/sds-host-virtual-display/last-failure").exists())
 
     def test_pinned_edid_hash(self):
         good = hashlib.sha256(EDID).hexdigest()
@@ -320,7 +423,8 @@ class DisplayRefreshTests(unittest.TestCase):
         self.write_env(":0")
         r = self.run_refresh("--x-env", str(self.env_file))
         self.assertEqual(r.returncode, 0, r.stderr)
-        uid, gid = os.getuid(), os.getgid()
+        uid = os.getuid()
+        gid = pwd.getpwuid(uid).pw_gid
         self.assertEqual(
             self.calls(),
             [
@@ -372,13 +476,15 @@ class UnitFileTests(unittest.TestCase):
         self.assertNotIn("RemainAfterExit", hotplug, "every hotplug event must run the check again")
         self.assertIn("After=sds-host-virtual-display.service", hotplug)
         for unit in (boot, hotplug):
-            for line in ("ProtectSystem=strict", "PrivateNetwork=yes", "NoNewPrivileges=yes", "CapabilityBoundingSet=\n"):
+            for line in ("ProtectSystem=strict", "PrivateNetwork=yes", "NoNewPrivileges=yes", "CapabilityBoundingSet=\n",
+                         "RuntimeDirectory=sds-host-virtual-display\n", "RuntimeDirectoryPreserve=yes\n"):
                 self.assertIn(line, unit)
-            self.assertNotIn("StartLimitIntervalSec=0", unit, "the start limit stops a hotplug loop")
+        self.assertIn("StartLimitIntervalSec=0", hotplug, "a burst of plug events must not be refused")
 
     def test_refresh_unit_runs_after_the_check(self):
         refresh = self.read("sds-host-display-refresh.service")
         self.assertIn("After=sds-host-display-hotplug.service", refresh)
+        self.assertIn("StartLimitIntervalSec=0", refresh)
         self.assertIn("ExecStart=/usr/local/libexec/sds-host-display-refresh --x-env ${SDS_DISPLAY_X_ENV}", refresh)
         self.assertIn("CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH", refresh)
 
