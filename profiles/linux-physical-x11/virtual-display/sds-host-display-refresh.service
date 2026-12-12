@@ -1,0 +1,17 @@
+[Unit]
+Description=SDS X output refresh after a display hotplug
+# Started by 70-sds-host-display-hotplug.rules together with the hotplug re-check, after it.
+After=sds-host-display-hotplug.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/sds-host-virtual-display
+ExecStart=/usr/local/libexec/sds-host-display-refresh --x-env ${SDS_DISPLAY_X_ENV}
+TimeoutStartSec=15s
+UMask=0077
+# It talks to the session's X server (its socket in /tmp, its cookie under /home or /run/user),
+# so it keeps the host's /tmp, /home and network namespace; it only drops to the session user.
+ProtectSystem=strict
+# CAP_DAC_READ_SEARCH: inspect the session's 0700 runtime and home directories before dropping.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH
