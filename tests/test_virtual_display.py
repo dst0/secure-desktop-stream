@@ -504,6 +504,16 @@ class UnitFileTests(unittest.TestCase):
         defined = set(re.findall(r"^([A-Z0-9_]+)=", defaults, re.M))
         self.assertEqual(used, defined)
 
+    def test_edid_is_compared_through_a_pipe(self):
+        """sysfs reports st_size 0 for connector/edid; cmp on the file itself says "differs".
+
+        Found on real hardware: a direct `cmp blob .../edid` failed on a correct override and the
+        script removed it. The fake sysfs uses regular files, so this is checked in the source.
+        """
+        script = SCRIPT.read_text()
+        self.assertIn('cat "$1/edid" | cmp -s "$blob" -', script)
+        self.assertNotRegex(script, r'cmp -s "\$blob" "\$1/edid"')
+
     def test_scripts_are_posix_sh(self):
         for script in (SCRIPT, REFRESH):
             self.assertTrue(script.read_text().startswith("#!/bin/sh\n"))
