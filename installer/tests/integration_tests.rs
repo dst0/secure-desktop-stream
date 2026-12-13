@@ -1089,9 +1089,9 @@ fn native_tui_renders_all_tabs_masks_passwords_and_shows_confirm() {
 /// Fresh random bytes for per-test nonces and salts. Neither is secret; drawing them from the
 /// system RNG keeps the tests from baking a fixed value into the sources.
 fn random_test_bytes<const N: usize>() -> [u8; N] {
-    let mut out = [0u8; N];
-    aws_lc_rs::rand::fill(&mut out).expect("system RNG available");
-    out
+    let mut buf = vec![0u8; N];
+    aws_lc_rs::rand::fill(&mut buf).expect("system RNG available");
+    buf.try_into().expect("buffer has N bytes")
 }
 
 fn buffer_to_string(terminal: &Terminal<TestBackend>) -> String {
