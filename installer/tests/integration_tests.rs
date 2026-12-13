@@ -5949,7 +5949,7 @@ fn tailnet_params(
 ) -> HostConfigParams {
     HostConfigParams {
         tailnet_client_ips: tailnet.iter().map(|s| s.to_string()).collect(),
-        instance_name: "sds-tailnet".into(),
+        instance_name: "sds-host".into(),
         profile,
         controller_ip: "192.168.10.20".into(),
         display: ":97".into(),
