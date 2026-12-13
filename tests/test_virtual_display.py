@@ -99,7 +99,11 @@ class FakeHost:
                         (c / "modes").write_text("1920x1080\n1280x720\n")
                         (c / "status").write_text("connected\n")
                     elif status == "detect":
-                        self.plug(c.name, self.physical.get(c.name, False))
+                        # Re-read right before acting: the script may already have forced the
+                        # connector on again, and a stale re-probe would undo that (a real kernel
+                        # handles each write in order, so this race exists only in the fake).
+                        if (c / "status").read_text().strip() == "detect":
+                            self.plug(c.name, self.physical.get(c.name, False))
             time.sleep(0.01)
 
     def __enter__(self):
