@@ -95,6 +95,50 @@ bash installer/packaging/package-release.sh [--out DIR] [--binary PATH] [--versi
 
 Ed25519 release manifests (`signing.rs`) sign staged Sunshine tarballs built once from clean `origin/main` worktrees (`wt/`), verify paired `<sdsBuildCommit>`/`<sdsBuildVersion>` provenance against remote PQ-SSH state before deployment, roll back atomically on health-probe failure, and coordinate detached macOS `.app` swaps with crash rollback (`fleet.rs`).
 
+### Remote access over a tailnet
+
+By default the host firewall admits exactly one LAN controller (`--controller-ip`). To let a
+client reach the host from a Tailscale tailnet, pass `--tailnet-client-ip <IP>` to `gen-config`
+(repeatable, one flag per client).
+
+**Prerequisites.** The host does not run Tailscale. A Tailscale subnet router on the host's LAN
+forwards the client's traffic to the host's LAN address and must preserve the tailnet source
+address (no SNAT), e.g. `tailscale up --advertise-routes=<lan>/24 --snat-subnet-routes=false`
+(with the route approved in the admin console). The client keeps connecting to the host's
+**LAN** IP (the client only accepts RFC 1918 targets), so `--controller-ip` stays a LAN
+address. The generated rules match the packet source, so without a SNAT-free subnet router
+they never match and nothing is exposed.
+
+**Accepted values.** Each `--tailnet-client-ip` must be an IPv4 address inside `100.64.0.0/10`
+(`validate_tailnet_client_ip`). Refused: public and RFC 1918 addresses, loopback, IPv6 (of any
+kind, including Tailscale's `fd7a:115c:a1e0::/48`; the stream is IPv4-only over a subnet
+router), the range's network (`100.64.0.0`) and broadcast (`100.127.255.255`) addresses, and
+`100.100.100.100` (Tailscale's own MagicDNS service address, never a client). Duplicates are
+collapsed. Only the listed addresses are allowed: never the whole `100.64.0.0/10`.
+
+**Generated rules.** For every listed address, and in every firewall backend (ufw, firewalld,
+nftables, Windows), the same per-port allow rules as for the controller, nothing more:
+TCP 47984 and 48010, UDP 47998-48000, and UDP 48002 when the microphone is enabled. They are
+marked as tailnet rules (ufw comments `sds-https-tailnet`, `sds-rtsp-tailnet`, `sds-av-tailnet`,
+`sds-mic-tailnet`; nftables `sds-tcp-tailnet`, `sds-av-tailnet`, `sds-mic-tailnet`; Windows
+rules `SDS-Allow-*-Tailnet`) and are removed by the same cleanup/uninstall command as the
+controller rules. Example (ufw, microphone enabled, `--tailnet-client-ip 100.64.0.10`):
+
+```text
+sudo ufw allow in from 100.64.0.10 to any port 47984 proto tcp comment "sds-https-tailnet"
+sudo ufw allow in from 100.64.0.10 to any port 48010 proto tcp comment "sds-rtsp-tailnet"
+sudo ufw allow in from 100.64.0.10 to any port 47998:48000 proto udp comment "sds-av-tailnet"
+sudo ufw allow in from 100.64.0.10 to any port 48002 proto udp comment "sds-mic-tailnet"
+```
+
+**What does not change.** Without the flag the generated firewall commands are byte-identical
+to before. With it, the web UI port 47990 stays blocked, 47989 (pairing) is still only opened
+for the LAN controller, and Sunshine configuration is untouched. SSH access over the tailnet
+is not generated here; manage it separately. On Windows the shared
+`configure-windows-host.ps1` gains an optional `-TailnetClientIp` parameter (no effect when
+omitted): the listed addresses are excluded from the non-controller block rules, because
+Windows block rules would otherwise win over the allow rules.
+
 ### 3. Build & Test
 ```bash
 cd installer
