@@ -408,6 +408,7 @@ impl HostFormState {
         };
 
         Ok(HostConfigParams {
+            tailnet_client_ips: Vec::new(),
             instance_name,
             controller_ip,
             profile: self.profile,

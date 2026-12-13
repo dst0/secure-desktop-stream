@@ -5618,6 +5618,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let bundle = generate_host_bundle(&HostConfigParams {
+            tailnet_client_ips: Vec::new(),
             instance_name: "sds-test".into(),
             controller_ip: "192.168.10.20".into(),
             profile: HostProfileKind::LinuxVirtualWayland,

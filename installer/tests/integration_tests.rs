@@ -17,8 +17,8 @@ use sds_installer::archive::{
 };
 use sds_installer::cli::{run_cli_status, Cli, Commands, DesktopPrivilegesArg};
 use sds_installer::config_gen::{
-    generate_firewall_commands, generate_host_bundle, DesktopPrivilegeMode, EncoderKind,
-    FirewallBackend, HostConfigParams, HostProfileKind,
+    generate_firewall_commands, generate_firewall_commands_with_tailnet, generate_host_bundle,
+    DesktopPrivilegeMode, EncoderKind, FirewallBackend, HostConfigParams, HostProfileKind,
 };
 use sds_installer::deps::{check_dependencies, DependencyCheckRequest, DependencyRole};
 use sds_installer::elevation::{
@@ -50,7 +50,7 @@ use sds_installer::uninstall::{
 };
 use sds_installer::validation::{validate_https_url, validate_lan_controller_ip};
 use std::io::Write;
-use std::net::{IpAddr, Ipv6Addr, TcpListener as StdTcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener as StdTcpListener};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -555,6 +555,7 @@ fn config_generator_enforces_hardening_and_systemd_privileges_split() {
         HostProfileKind::WindowsHost,
     ] {
         let bundle = generate_host_bundle(&HostConfigParams {
+            tailnet_client_ips: Vec::new(),
             instance_name: "sds-host".into(),
             controller_ip: "192.168.10.20".into(),
             profile,
@@ -619,6 +620,7 @@ fn config_generator_enforces_hardening_and_systemd_privileges_split() {
 
     // Restricted virtual desktop mode sets NoNewPrivileges=true on display unit as well.
     let restricted_bundle = generate_host_bundle(&HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-host".into(),
         controller_ip: "192.168.10.20".into(),
         profile: HostProfileKind::LinuxVirtualX11,
@@ -679,6 +681,7 @@ fn config_generator_enforces_hardening_and_systemd_privileges_split() {
 
     // Invalid parameters must be rejected
     assert!(generate_host_bundle(&HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "bad;name".into(),
         controller_ip: "192.168.10.20".into(),
         profile: HostProfileKind::LinuxVirtualX11,
@@ -1449,6 +1452,7 @@ async fn allow_sudo_clears_stale_nnp_dropin_and_plans_cleanup() {
 
     // 4. Dry-run plans include drop-in cleanup for LinuxVirtualX11 + AllowSudo and omit for NoNewPrivileges
     let mut cfg = HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-host-a".into(),
         controller_ip: "192.168.10.20".into(),
         profile: HostProfileKind::LinuxVirtualX11,
@@ -1575,6 +1579,7 @@ async fn allow_sudo_clears_stale_nnp_dropin_and_plans_cleanup() {
 #[test]
 fn config_gen_virtual_x11_includes_display_audio_dropin_user_dirs_and_preserve_flags() {
     let bundle = generate_host_bundle(&HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-host".into(),
         controller_ip: "192.168.10.20".into(),
         profile: HostProfileKind::LinuxVirtualX11,
@@ -1663,6 +1668,7 @@ fn systemd_user_reachable_parser_distinguishes_bus_failure_from_degraded() {
 async fn install_host_local_rejects_windows_from_source_and_cross_os_apply() {
     let emit = ProgressEmitter::new(None);
     let win_cfg = HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-win".into(),
         controller_ip: "192.168.10.20".into(),
         profile: HostProfileKind::WindowsHost,
@@ -1730,6 +1736,7 @@ async fn install_host_local_rejects_windows_from_source_and_cross_os_apply() {
 
     // LinuxVirtualX11 dry-run with archive includes elevated install into /opt
     let linux_cfg = HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-host".into(),
         controller_ip: "192.168.10.20".into(),
         profile: HostProfileKind::LinuxVirtualX11,
@@ -1776,6 +1783,7 @@ async fn install_host_local_rejects_windows_from_source_and_cross_os_apply() {
 async fn deploy_host_ssh_dry_run_with_archive_plans_remote_install_to_opt() {
     let emit = ProgressEmitter::new(None);
     let cfg = HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-host-a".into(),
         controller_ip: "192.168.10.20".into(),
         profile: HostProfileKind::LinuxVirtualX11,
@@ -2312,6 +2320,7 @@ fn virtual_wayland_and_dual_display_bundles_and_packages_work() {
     use sds_installer::host_deps::{required_host_packages_with_dual, LinuxDistroFamily};
 
     let wl_only = generate_host_bundle(&HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-wl".into(),
         controller_ip: "192.168.10.20".into(),
         profile: HostProfileKind::LinuxVirtualWayland,
@@ -2348,6 +2357,7 @@ fn virtual_wayland_and_dual_display_bundles_and_packages_work() {
     assert!(!wl_sun.contains("SUNSHINE_PRIVATE_X11_INPUT=1"));
 
     let x11_dual = generate_host_bundle(&HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-dual".into(),
         controller_ip: "192.168.10.20".into(),
         profile: HostProfileKind::LinuxVirtualX11,
@@ -2955,6 +2965,7 @@ async fn fleet_update_security_rejections_work() {
 fn dual_display_session_type_display_validation_and_wayland_readiness_work() {
     let base =
         |profile: HostProfileKind, enable_dual_display: bool, display: &str| HostConfigParams {
+            tailnet_client_ips: Vec::new(),
             instance_name: "sds-test".into(),
             controller_ip: "192.168.10.20".into(),
             profile,
@@ -3125,6 +3136,7 @@ async fn obsolete_sunshine_and_wayland_dropins_cleaned_on_profile_switches() {
 
     let make_bundle = |profile: HostProfileKind, dual: bool| {
         generate_host_bundle(&HostConfigParams {
+            tailnet_client_ips: Vec::new(),
             instance_name: "sds-switch".into(),
             controller_ip: "192.168.10.20".into(),
             profile,
@@ -3222,6 +3234,7 @@ async fn obsolete_sunshine_and_wayland_dropins_cleaned_on_profile_switches() {
 
     // 4. Dry-run plans (local + SSH) include obsolete Sunshine drop-in cleanup
     let cfg_wl_only = HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-switch".into(),
         controller_ip: "192.168.10.20".into(),
         profile: HostProfileKind::LinuxVirtualWayland,
@@ -3297,6 +3310,7 @@ async fn obsolete_sunshine_and_wayland_dropins_cleaned_on_profile_switches() {
 fn windows_host_script_is_rendered_from_the_shared_profile() {
     let render = |enable_mic: bool, install_dir: Option<&str>| {
         generate_host_bundle(&HostConfigParams {
+            tailnet_client_ips: Vec::new(),
             instance_name: "sds-win".into(),
             profile: HostProfileKind::WindowsHost,
             controller_ip: "192.168.10.20".into(),
@@ -3368,6 +3382,7 @@ fn windows_host_script_is_rendered_from_the_shared_profile() {
 #[test]
 fn windows_host_strict_lan_validation_ipv6_config_and_ps1_guards_work() {
     let make_params = |profile: HostProfileKind, controller_ip: &str| HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-win".into(),
         profile,
         controller_ip: controller_ip.into(),
@@ -3674,6 +3689,7 @@ async fn probe_custom_instance_glob_and_installer_ops_helpers_work() {
             require_pq_ssh: true,
             strict_ssh_host_key: false,
             config: HostConfigParams {
+                tailnet_client_ips: Vec::new(),
                 instance_name: "sds-v6".into(),
                 controller_ip: "fd00::2".into(),
                 profile: HostProfileKind::LinuxVirtualX11,
@@ -3899,6 +3915,7 @@ async fn audit_fixes_elevation_windows_payload_reparse_firewalld_and_pq_ssh_work
 
     // 5. install_local_generated_file installs configure-windows-host.ps1 into <install_dir>
     let win_bundle = generate_host_bundle(&HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-win".into(),
         profile: HostProfileKind::WindowsHost,
         controller_ip: "192.168.10.20".into(),
@@ -3920,6 +3937,7 @@ async fn audit_fixes_elevation_windows_payload_reparse_firewalld_and_pq_ssh_work
     assert!(win_bundle.is_err());
 
     let ps1_bundle = generate_host_bundle(&HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-win".into(),
         profile: HostProfileKind::WindowsHost,
         controller_ip: "192.168.10.20".into(),
@@ -3955,6 +3973,7 @@ async fn audit_fixes_elevation_windows_payload_reparse_firewalld_and_pq_ssh_work
     ] {
         assert!(
             generate_host_bundle(&HostConfigParams {
+                tailnet_client_ips: Vec::new(),
                 instance_name: "sds-win".into(),
                 profile: HostProfileKind::WindowsHost,
                 controller_ip: "192.168.10.20".into(),
@@ -3983,6 +4002,7 @@ async fn audit_fixes_elevation_windows_payload_reparse_firewalld_and_pq_ssh_work
     ] {
         assert!(
             generate_host_bundle(&HostConfigParams {
+                tailnet_client_ips: Vec::new(),
                 instance_name: "sds-win".into(),
                 profile: HostProfileKind::WindowsHost,
                 controller_ip: "192.168.10.20".into(),
@@ -4027,6 +4047,7 @@ async fn audit_fixes_elevation_windows_payload_reparse_firewalld_and_pq_ssh_work
             require_pq_ssh: true,
             strict_ssh_host_key: false,
             config: HostConfigParams {
+                tailnet_client_ips: Vec::new(),
                 instance_name: "sds-host".into(),
                 controller_ip: "192.168.10.20".into(),
                 profile: HostProfileKind::LinuxVirtualX11,
@@ -4240,6 +4261,7 @@ fn wave2_fixes_strip_sudo_colon_bundle_rollback_and_windows_deferred_uac() {
 
     // 4. Deferred sunshine.conf / configure-windows-host.ps1 wrapper generation on protected path
     let win_bundle = generate_host_bundle(&HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-win".into(),
         profile: HostProfileKind::WindowsHost,
         controller_ip: "192.168.10.20".into(),
@@ -4522,6 +4544,7 @@ fn audit_v2_windows_deferred_payload_bundle_target_user_terminal_launcher_and_da
 
             // 1.7: install_local_generated_file MUST return Err on PermissionDenied (never silently discard)
             let win_bundle = generate_host_bundle(&HostConfigParams {
+                tailnet_client_ips: Vec::new(),
                 instance_name: "sds-win".into(),
                 profile: HostProfileKind::WindowsHost,
                 controller_ip: "192.168.10.20".into(),
@@ -4980,6 +5003,7 @@ fn wave2_critic_acl_owner_readonly_reparse_stage_parent_and_debug_redaction() {
 
     // 1. Protect-PrivateDirectory & render_windows_private_dir_acl_script validate owner fail-closed and never pass O: to Set-Acl
     let win_bundle = generate_host_bundle(&HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-win".into(),
         profile: HostProfileKind::WindowsHost,
         controller_ip: "192.168.10.20".into(),
@@ -5203,6 +5227,7 @@ async fn uninstall_user_only_excludes_linux_root_paths_and_local_host_respects_a
         .any(|c| c.contains("/opt/secure-desktop-stream-") || c.contains("60-sds-uinput.rules")));
 
     let win_cfg = HostConfigParams {
+        tailnet_client_ips: Vec::new(),
         instance_name: "sds-host".into(),
         controller_ip: "192.168.10.20".into(),
         profile: HostProfileKind::WindowsHost,
@@ -5904,4 +5929,454 @@ int main(int argc, char **argv) {
     assert!(gcm_out.status.success());
     let dec_hex = String::from_utf8(gcm_out.stdout).unwrap();
     assert_eq!(hex::decode(dec_hex.trim()).unwrap(), msg);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Remote access over a tailnet: `--tailnet-client-ip`
+// ---------------------------------------------------------------------------------------------
+
+const TAILNET_A: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 10);
+const TAILNET_B: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 7);
+
+fn lan_controller() -> IpAddr {
+    "192.168.10.20".parse().unwrap()
+}
+
+fn tailnet_params(
+    profile: HostProfileKind,
+    backend: FirewallBackend,
+    tailnet: &[&str],
+) -> HostConfigParams {
+    HostConfigParams {
+        tailnet_client_ips: tailnet.iter().map(|s| s.to_string()).collect(),
+        instance_name: "sds-host".into(),
+        profile,
+        controller_ip: "192.168.10.20".into(),
+        display: ":97".into(),
+        resolution: "1920x1080".into(),
+        encoder: EncoderKind::Auto,
+        render_device: None,
+        enable_clipboard: true,
+        enable_file_transfer: true,
+        enable_native_file_clipboard: true,
+        enable_mic: true,
+        enable_dual_display: false,
+        desktop_privileges: DesktopPrivilegeMode::AllowSudo,
+        firewall_backend: backend,
+        install_dir: None,
+    }
+}
+
+#[test]
+fn tailnet_ufw_rules_mirror_controller_rules_per_tailnet_ip() {
+    let fw = generate_firewall_commands_with_tailnet(
+        FirewallBackend::Ufw,
+        lan_controller(),
+        true,
+        &[TAILNET_A, TAILNET_B],
+    );
+    let expected = vec![
+        r#"sudo ufw allow in from 192.168.10.20 to any port 47984 proto tcp comment "sds-https""#,
+        r#"sudo ufw allow in from 192.168.10.20 to any port 48010 proto tcp comment "sds-rtsp""#,
+        r#"sudo ufw allow in from 192.168.10.20 to any port 47998:48000 proto udp comment "sds-av""#,
+        r#"sudo ufw allow in from 192.168.10.20 to any port 48002 proto udp comment "sds-mic""#,
+        r#"sudo ufw allow in from 100.64.0.10 to any port 47984 proto tcp comment "sds-https-tailnet""#,
+        r#"sudo ufw allow in from 100.64.0.10 to any port 48010 proto tcp comment "sds-rtsp-tailnet""#,
+        r#"sudo ufw allow in from 100.64.0.10 to any port 47998:48000 proto udp comment "sds-av-tailnet""#,
+        r#"sudo ufw allow in from 100.64.0.10 to any port 48002 proto udp comment "sds-mic-tailnet""#,
+        r#"sudo ufw allow in from 100.100.100.7 to any port 47984 proto tcp comment "sds-https-tailnet""#,
+        r#"sudo ufw allow in from 100.100.100.7 to any port 48010 proto tcp comment "sds-rtsp-tailnet""#,
+        r#"sudo ufw allow in from 100.100.100.7 to any port 47998:48000 proto udp comment "sds-av-tailnet""#,
+        r#"sudo ufw allow in from 100.100.100.7 to any port 48002 proto udp comment "sds-mic-tailnet""#,
+        r#"sudo ufw deny in to any port 47990 proto tcp comment "sds-block-webui""#,
+    ];
+    assert_eq!(fw.setup_streaming, expected);
+    // Pairing (47989) stays LAN-controller only.
+    assert_eq!(fw.open_pairing_47989.len(), 1);
+    assert!(fw.open_pairing_47989[0].contains("192.168.10.20"));
+    assert!(!fw.open_pairing_47989.join("\n").contains("100.64"));
+}
+
+#[test]
+fn tailnet_ufw_rules_omit_mic_rule_when_mic_disabled() {
+    let fw = generate_firewall_commands_with_tailnet(
+        FirewallBackend::Ufw,
+        lan_controller(),
+        false,
+        &[TAILNET_A],
+    );
+    let all = fw.setup_streaming.join("\n");
+    assert!(all.contains("sds-av-tailnet"));
+    assert!(!all.contains("48002"));
+    assert!(!all.contains("sds-mic-tailnet"));
+}
+
+#[test]
+fn tailnet_nftables_rules_precede_the_drop_rules() {
+    let fw = generate_firewall_commands_with_tailnet(
+        FirewallBackend::Nftables,
+        lan_controller(),
+        true,
+        &[TAILNET_A],
+    );
+    let s = &fw.setup_streaming;
+    let pos = |needle: &str| {
+        s.iter()
+            .position(|c| c.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}"))
+    };
+    assert_eq!(
+        s[pos("sds-tcp-tailnet")],
+        r#"sudo nft add rule inet sds_filter input ip saddr 100.64.0.10 tcp dport { 47984, 48010 } accept comment "sds-tcp-tailnet""#
+    );
+    assert_eq!(
+        s[pos("sds-av-tailnet")],
+        r#"sudo nft add rule inet sds_filter input ip saddr 100.64.0.10 udp dport 47998-48000 accept comment "sds-av-tailnet""#
+    );
+    assert_eq!(
+        s[pos("sds-mic-tailnet")],
+        r#"sudo nft add rule inet sds_filter input ip saddr 100.64.0.10 udp dport 48002 accept comment "sds-mic-tailnet""#
+    );
+    let first_drop = pos("sds-drop-other-tcp");
+    assert!(pos("sds-tcp-tailnet") < first_drop);
+    assert!(pos("sds-av-tailnet") < first_drop);
+    assert!(pos("sds-mic-tailnet") < first_drop);
+    // Cleanup deletes the whole table, which holds the tailnet rules too.
+    assert_eq!(
+        fw.remove_firewall,
+        vec!["sudo nft delete table inet sds_filter".to_string()]
+    );
+}
+
+#[test]
+fn tailnet_firewalld_rules_are_scoped_to_each_tailnet_ip_only() {
+    let fw = generate_firewall_commands_with_tailnet(
+        FirewallBackend::Firewalld,
+        lan_controller(),
+        true,
+        &[TAILNET_A],
+    );
+    let all = fw.setup_streaming.join("\n");
+    for (port, proto) in [
+        ("47984", "tcp"),
+        ("48010", "tcp"),
+        ("47998-48000", "udp"),
+        ("48002", "udp"),
+    ] {
+        let rule = format!(
+            "rule family=\"ipv4\" source address=\"100.64.0.10/32\" port port=\"{port}\" protocol=\"{proto}\" accept"
+        );
+        assert!(all.contains(&rule), "missing {rule}");
+    }
+    assert!(!all.contains("100.64.0.0/10"));
+    // The cleanup matches by port, so it removes the tailnet rich rules as well.
+    let cleanup = fw.remove_firewall.join("\n");
+    for port in ["47984", "48010", "47998-48000", "48002"] {
+        assert!(cleanup.contains(&format!("port=\"{port}\"")));
+    }
+    // The reload stays the last setup command, after the tailnet rules.
+    assert_eq!(
+        fw.setup_streaming.last().unwrap(),
+        "sudo firewall-cmd --reload"
+    );
+}
+
+#[test]
+fn tailnet_ufw_cleanup_pattern_matches_every_tailnet_comment() {
+    let fw = generate_firewall_commands_with_tailnet(
+        FirewallBackend::Ufw,
+        lan_controller(),
+        true,
+        &[TAILNET_A],
+    );
+    let cleanup = fw.remove_firewall.join("\n");
+    let start = cleanup.find("/sds-(").expect("alternation present") + "/sds-(".len();
+    let alternation: Vec<&str> = cleanup[start..]
+        .split(')')
+        .next()
+        .unwrap()
+        .split('|')
+        .collect();
+    let mut seen = 0;
+    for cmd in &fw.setup_streaming {
+        if let Some(c) = cmd.split("comment \"").nth(1) {
+            let comment = c.trim_end_matches('"');
+            if comment.ends_with("-tailnet") {
+                seen += 1;
+                // awk matches `sds-(alt)` as a substring of the comment text.
+                assert!(
+                    alternation
+                        .iter()
+                        .any(|alt| comment.starts_with(&format!("sds-{alt}"))),
+                    "cleanup pattern misses {comment}"
+                );
+            }
+        }
+    }
+    assert_eq!(seen, 4);
+}
+
+#[test]
+fn tailnet_windows_script_and_commands_carry_the_tailnet_clients() {
+    let fw = generate_firewall_commands_with_tailnet(
+        FirewallBackend::Windows,
+        lan_controller(),
+        true,
+        &[TAILNET_A, TAILNET_B],
+    );
+    assert_eq!(
+        fw.setup_streaming,
+        vec!["powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ControllerIp 192.168.10.20 -TailnetClientIp 100.64.0.10,100.100.100.7".to_string()]
+    );
+    assert_eq!(
+        fw.open_pairing_47989,
+        vec!["powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ControllerIp 192.168.10.20 -OpenPairing".to_string()]
+    );
+    assert_eq!(
+        fw.remove_firewall,
+        vec![
+            "powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -Uninstall"
+                .to_string()
+        ]
+    );
+
+    let bundle = generate_host_bundle(&tailnet_params(
+        HostProfileKind::WindowsHost,
+        FirewallBackend::Auto,
+        &["100.64.0.10", "100.100.100.7"],
+    ))
+    .unwrap();
+    let script = &bundle.files["configure-windows-host.ps1"].content;
+    assert!(
+        script.contains("    [string[]]$TailnetClientIp = @('100.64.0.10', '100.100.100.7'),\n")
+    );
+    for name in [
+        "SDS-Allow-HTTPS-47984-Tailnet",
+        "SDS-Allow-RTSP-48010-Tailnet",
+        "SDS-Allow-Stream-UDP-Tailnet",
+        "SDS-Allow-Mic-48002-Tailnet",
+    ] {
+        assert!(script.contains(name), "missing rule {name}");
+    }
+    // -Uninstall removes every SDS-* rule, which includes the tailnet rules.
+    assert!(script.contains("Get-NetFirewallRule -DisplayName 'SDS-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule"));
+    // Block rules must exclude the tailnet clients; they are never allowed as a whole range.
+    assert!(script.contains(
+        "Get-NonControllerRange ([System.Net.IPAddress[]]@(@($controllers) + @($tailnetClients)))"
+    ));
+    assert!(script.contains("Test-TailnetAddress"));
+    assert!(!script.contains("100.64.0.0/10'"));
+    assert_eq!(bundle.firewall.setup_streaming, fw.setup_streaming);
+}
+
+#[test]
+fn tailnet_flag_absent_leaves_firewall_output_unchanged() {
+    for backend in [
+        FirewallBackend::Ufw,
+        FirewallBackend::Firewalld,
+        FirewallBackend::Nftables,
+        FirewallBackend::Windows,
+    ] {
+        for mic in [true, false] {
+            let plain = generate_firewall_commands(backend, lan_controller(), mic);
+            let with_empty =
+                generate_firewall_commands_with_tailnet(backend, lan_controller(), mic, &[]);
+            assert_eq!(
+                serde_json::to_string(&plain).unwrap(),
+                serde_json::to_string(&with_empty).unwrap(),
+                "{backend:?} mic={mic}"
+            );
+            let all = serde_json::to_string(&plain).unwrap().to_lowercase();
+            assert!(!all.contains("tailnet"), "{backend:?} leaks tailnet rules");
+            assert!(!all.contains("100.64"));
+        }
+    }
+    // Golden: the exact pre-existing ufw / nftables / Windows output.
+    let ufw = generate_firewall_commands(FirewallBackend::Ufw, lan_controller(), true);
+    assert_eq!(
+        ufw.setup_streaming,
+        vec![
+            r#"sudo ufw allow in from 192.168.10.20 to any port 47984 proto tcp comment "sds-https""#,
+            r#"sudo ufw allow in from 192.168.10.20 to any port 48010 proto tcp comment "sds-rtsp""#,
+            r#"sudo ufw allow in from 192.168.10.20 to any port 47998:48000 proto udp comment "sds-av""#,
+            r#"sudo ufw allow in from 192.168.10.20 to any port 48002 proto udp comment "sds-mic""#,
+            r#"sudo ufw deny in to any port 47990 proto tcp comment "sds-block-webui""#,
+        ]
+    );
+    let win = generate_firewall_commands(FirewallBackend::Windows, lan_controller(), true);
+    assert_eq!(
+        win.setup_streaming,
+        vec!["powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ControllerIp 192.168.10.20".to_string()]
+    );
+
+    // Bundles: an empty list generates exactly what the default params generate, and the
+    // Windows script keeps its empty tailnet default.
+    for (profile, backend) in [
+        (HostProfileKind::LinuxVirtualX11, FirewallBackend::Ufw),
+        (HostProfileKind::LinuxVirtualX11, FirewallBackend::Nftables),
+        (HostProfileKind::LinuxVirtualX11, FirewallBackend::Firewalld),
+        (HostProfileKind::WindowsHost, FirewallBackend::Auto),
+    ] {
+        let bundle = generate_host_bundle(&tailnet_params(profile, backend, &[])).unwrap();
+        let fw = serde_json::to_string(&bundle.firewall)
+            .unwrap()
+            .to_lowercase();
+        assert!(!fw.contains("tailnet"));
+        assert!(!bundle
+            .commands_preview
+            .join("\n")
+            .to_lowercase()
+            .contains("tailnet"));
+        for (name, file) in &bundle.files {
+            if name == "configure-windows-host.ps1" {
+                assert!(file
+                    .content
+                    .contains("    [string[]]$TailnetClientIp = @(),\n"));
+            } else {
+                assert!(
+                    !file.content.to_lowercase().contains("tailnet"),
+                    "{name} mentions tailnet without the flag"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tailnet_bundle_rejects_invalid_addresses_and_dedupes() {
+    for bad in [
+        "8.8.8.8",
+        "192.168.10.30",
+        "127.0.0.1",
+        "100.64.0.0",
+        "100.127.255.255",
+        "100.100.100.100",
+        "fd7a:115c:a1e0::1",
+        "not-an-ip",
+    ] {
+        let err = generate_host_bundle(&tailnet_params(
+            HostProfileKind::LinuxVirtualX11,
+            FirewallBackend::Ufw,
+            &[bad],
+        ))
+        .expect_err(bad);
+        assert!(!err.is_empty());
+    }
+    let bundle = generate_host_bundle(&tailnet_params(
+        HostProfileKind::LinuxVirtualX11,
+        FirewallBackend::Ufw,
+        &["100.64.0.10", "100.64.0.10"],
+    ))
+    .unwrap();
+    let n = bundle
+        .firewall
+        .setup_streaming
+        .iter()
+        .filter(|c| c.contains("sds-https-tailnet"))
+        .count();
+    assert_eq!(n, 1, "duplicate tailnet IPs must collapse to one rule set");
+    assert_eq!(bundle.controller_ip, "192.168.10.20");
+}
+
+#[test]
+fn tailnet_client_ips_default_to_empty_when_deserializing_old_params() {
+    let mut value = serde_json::to_value(tailnet_params(
+        HostProfileKind::LinuxVirtualX11,
+        FirewallBackend::Ufw,
+        &[],
+    ))
+    .unwrap();
+    value.as_object_mut().unwrap().remove("tailnet_client_ips");
+    let parsed: HostConfigParams = serde_json::from_value(value).unwrap();
+    assert!(parsed.tailnet_client_ips.is_empty());
+}
+
+#[test]
+fn gen_config_cli_accepts_repeatable_tailnet_client_ip() {
+    use clap::Parser;
+    let parsed = Cli::try_parse_from([
+        "sds-installer",
+        "gen-config",
+        "--profile",
+        "linux-virtual-x11",
+        "--controller-ip",
+        "192.168.1.10",
+        "--tailnet-client-ip",
+        "100.64.0.10",
+        "--tailnet-client-ip",
+        "100.100.100.7",
+        "--out",
+        "/tmp/out",
+    ])
+    .unwrap();
+    match parsed.command.unwrap() {
+        Commands::GenConfig {
+            tailnet_client_ip, ..
+        } => assert_eq!(tailnet_client_ip, vec!["100.64.0.10", "100.100.100.7"]),
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+    let none = Cli::try_parse_from([
+        "sds-installer",
+        "gen-config",
+        "--profile",
+        "linux-virtual-x11",
+        "--controller-ip",
+        "192.168.1.10",
+        "--out",
+        "/tmp/out",
+    ])
+    .unwrap();
+    match none.command.unwrap() {
+        Commands::GenConfig {
+            tailnet_client_ip, ..
+        } => assert!(tailnet_client_ip.is_empty()),
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+}
+
+#[test]
+fn gen_config_cli_writes_tailnet_rules_and_rejects_bad_tailnet_ip() {
+    let dir = tempdir().unwrap();
+    let run = |tailnet: &[&str], out: &Path| {
+        let mut args = vec![
+            "sds-installer",
+            "gen-config",
+            "--profile",
+            "linux-virtual-x11",
+            "--controller-ip",
+            "192.168.10.20",
+            "--firewall",
+            "ufw",
+            "--out",
+            out.to_str().unwrap(),
+        ];
+        for ip in tailnet {
+            args.push("--tailnet-client-ip");
+            args.push(ip);
+        }
+        run_cli_status(<Cli as clap::Parser>::try_parse_from(args).unwrap())
+    };
+
+    let with_out = dir.path().join("with");
+    assert_eq!(run(&["100.64.0.10"], &with_out), 0);
+    let fw = std::fs::read_to_string(with_out.join("firewall-commands.json")).unwrap();
+    assert!(fw.contains(
+        "from 100.64.0.10 to any port 47984 proto tcp comment \\\"sds-https-tailnet\\\""
+    ));
+
+    let without_out = dir.path().join("without");
+    assert_eq!(run(&[], &without_out), 0);
+    let fw = std::fs::read_to_string(without_out.join("firewall-commands.json")).unwrap();
+    assert!(!fw.contains("tailnet"));
+
+    for bad in [
+        "8.8.8.8",
+        "192.168.10.30",
+        "fd7a:115c:a1e0::1",
+        "100.64.0.0",
+    ] {
+        let bad_out = dir.path().join("bad");
+        assert_eq!(run(&[bad], &bad_out), 1, "{bad} must be refused");
+        assert!(!bad_out.exists(), "nothing is written for {bad}");
+    }
 }

@@ -3,11 +3,11 @@
 
 use crate::validation::{
     validate_instance_name, validate_lan_controller_ip, validate_render_device,
-    validate_resolution, validate_x11_display,
+    validate_resolution, validate_tailnet_client_ips, validate_x11_display,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -98,6 +98,10 @@ pub struct HostConfigParams {
     #[serde(default = "default_instance_name")]
     pub instance_name: String,
     pub controller_ip: String,
+    /// Tailscale client addresses (`100.64.0.0/10`) additionally allowed through the host
+    /// firewall; empty by default (no tailnet rules).
+    #[serde(default)]
+    pub tailnet_client_ips: Vec<String>,
     pub profile: HostProfileKind,
     #[serde(default = "default_display")]
     pub display: String,
@@ -258,6 +262,8 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
     let instance = validate_instance_name(&params.instance_name).map_err(|e| e.to_string())?;
     let controller_ip =
         validate_lan_controller_ip(&params.controller_ip).map_err(|e| e.to_string())?;
+    let tailnet_ips =
+        validate_tailnet_client_ips(&params.tailnet_client_ips).map_err(|e| e.to_string())?;
     let needs_x11_display = params.profile == HostProfileKind::LinuxVirtualX11
         || (params.profile == HostProfileKind::LinuxVirtualWayland && params.enable_dual_display);
     let display = if needs_x11_display {
@@ -296,7 +302,12 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
         (_, other) => other,
     };
 
-    let firewall = generate_firewall_commands(effective_fw, controller_ip, params.enable_mic);
+    let firewall = generate_firewall_commands_with_tailnet(
+        effective_fw,
+        controller_ip,
+        params.enable_mic,
+        &tailnet_ips,
+    );
     let mut files = BTreeMap::new();
     let mut commands_preview = Vec::new();
     let mut security_notes = vec![
@@ -790,6 +801,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                     content: render_windows_host_ps1(
                         &install_dir,
                         controller_ip,
+                        &tailnet_ips,
                         params.enable_mic,
                     ),
                 },
@@ -820,6 +832,19 @@ pub fn generate_firewall_commands(
     controller_ip: IpAddr,
     enable_mic: bool,
 ) -> FirewallCommands {
+    generate_firewall_commands_with_tailnet(backend, controller_ip, enable_mic, &[])
+}
+
+/// Like [`generate_firewall_commands`], and additionally allows each listed tailnet client
+/// address (never the whole `100.64.0.0/10`) the same streaming ports as the controller. The
+/// extra rules are marked `*-tailnet` and removed by the normal cleanup. With an empty list
+/// the output is identical to [`generate_firewall_commands`] without tailnet support.
+pub fn generate_firewall_commands_with_tailnet(
+    backend: FirewallBackend,
+    controller_ip: IpAddr,
+    enable_mic: bool,
+    tailnet_ips: &[Ipv4Addr],
+) -> FirewallCommands {
     let ip_str = controller_ip.to_string();
     match backend {
         FirewallBackend::Ufw | FirewallBackend::Auto => {
@@ -832,6 +857,14 @@ pub fn generate_firewall_commands(
                 setup.push(format!(
                     "sudo ufw allow in from {ip_str} to any port 48002 proto udp comment \"sds-mic\""
                 ));
+            }
+            for t in tailnet_ips {
+                setup.push(format!("sudo ufw allow in from {t} to any port 47984 proto tcp comment \"sds-https-tailnet\""));
+                setup.push(format!("sudo ufw allow in from {t} to any port 48010 proto tcp comment \"sds-rtsp-tailnet\""));
+                setup.push(format!("sudo ufw allow in from {t} to any port 47998:48000 proto udp comment \"sds-av-tailnet\""));
+                if enable_mic {
+                    setup.push(format!("sudo ufw allow in from {t} to any port 48002 proto udp comment \"sds-mic-tailnet\""));
+                }
             }
             setup.push(
                 "sudo ufw deny in to any port 47990 proto tcp comment \"sds-block-webui\""
@@ -864,6 +897,14 @@ pub fn generate_firewall_commands(
             ];
             if enable_mic {
                 setup.push(format!("sudo firewall-cmd --permanent --add-rich-rule='rule family=\"{family}\" source address=\"{cidr}\" port port=\"48002\" protocol=\"udp\" accept'"));
+            }
+            for t in tailnet_ips {
+                setup.push(format!("sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" source address=\"{t}/32\" port port=\"47984\" protocol=\"tcp\" accept'"));
+                setup.push(format!("sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" source address=\"{t}/32\" port port=\"48010\" protocol=\"tcp\" accept'"));
+                setup.push(format!("sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" source address=\"{t}/32\" port port=\"47998-48000\" protocol=\"udp\" accept'"));
+                if enable_mic {
+                    setup.push(format!("sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" source address=\"{t}/32\" port port=\"48002\" protocol=\"udp\" accept'"));
+                }
             }
             setup.push("sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv4\" port port=\"47990\" protocol=\"tcp\" reject'".into());
             setup.push("sudo firewall-cmd --permanent --add-rich-rule='rule family=\"ipv6\" port port=\"47990\" protocol=\"tcp\" reject'".into());
@@ -903,6 +944,13 @@ pub fn generate_firewall_commands(
                     "sudo nft add rule inet sds_filter input {match_expr} {ip_lit} udp dport 48002 accept comment \"sds-mic\""
                 ));
             }
+            for t in tailnet_ips {
+                setup.push(format!("sudo nft add rule inet sds_filter input ip saddr {t} tcp dport {{ 47984, 48010 }} accept comment \"sds-tcp-tailnet\""));
+                setup.push(format!("sudo nft add rule inet sds_filter input ip saddr {t} udp dport 47998-48000 accept comment \"sds-av-tailnet\""));
+                if enable_mic {
+                    setup.push(format!("sudo nft add rule inet sds_filter input ip saddr {t} udp dport 48002 accept comment \"sds-mic-tailnet\""));
+                }
+            }
             setup.push(
                 "sudo nft add rule inet sds_filter input tcp dport { 47984, 47989, 48010 } drop comment \"sds-drop-other-tcp\"".into()
             );
@@ -922,10 +970,17 @@ pub fn generate_firewall_commands(
                 verify_status: vec!["sudo nft list table inet sds_filter".into()],
             }
         }
-        FirewallBackend::Windows => FirewallCommands {
+        FirewallBackend::Windows => {
+            let tailnet_arg = if tailnet_ips.is_empty() {
+                String::new()
+            } else {
+                let list: Vec<String> = tailnet_ips.iter().map(Ipv4Addr::to_string).collect();
+                format!(" -TailnetClientIp {}", list.join(","))
+            };
+            FirewallCommands {
             backend: "windows".into(),
             setup_streaming: vec![format!(
-                "powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ControllerIp {ip_str}"
+                "powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ControllerIp {ip_str}{tailnet_arg}"
             )],
             open_pairing_47989: vec![format!(
                 "powershell -ExecutionPolicy Bypass -File configure-windows-host.ps1 -ControllerIp {ip_str} -OpenPairing"
@@ -940,7 +995,8 @@ pub fn generate_firewall_commands(
             verify_status: vec![
                 "powershell -NoProfile -Command \"Get-NetFirewallRule -DisplayName 'SDS-*' | Select-Object DisplayName,Enabled,Direction,Action\"".into(),
             ],
-        },
+        }
+        }
     }
 }
 
@@ -1273,7 +1329,12 @@ fn render_physical_session_script(
 const WINDOWS_HOST_PS1: &str =
     include_str!("../../profiles/windows-host/configure-windows-host.ps1");
 
-fn render_windows_host_ps1(install_dir: &str, controller_ip: IpAddr, enable_mic: bool) -> String {
+fn render_windows_host_ps1(
+    install_dir: &str,
+    controller_ip: IpAddr,
+    tailnet_ips: &[Ipv4Addr],
+    enable_mic: bool,
+) -> String {
     // install_dir is validated to contain no quotes, `$`, backticks or `;`, so it is safe in a
     // single-quoted PowerShell literal; an IP literal never contains quotes.
     let substitutions = [
@@ -1293,6 +1354,20 @@ fn render_windows_host_ps1(install_dir: &str, controller_ip: IpAddr, enable_mic:
             ),
         ),
     ];
+    let mut substitutions = substitutions.to_vec();
+    if !tailnet_ips.is_empty() {
+        substitutions.push((
+            "    [string[]]$TailnetClientIp = @(),\n",
+            format!(
+                "    [string[]]$TailnetClientIp = @({}),\n",
+                tailnet_ips
+                    .iter()
+                    .map(|ip| format!("'{ip}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
     let mut script = WINDOWS_HOST_PS1.replace("\r\n", "\n");
     for required_fragment in [
         "    [string]$TargetUserSid = '',\n",
