@@ -43,15 +43,16 @@ def add_test_device(state: dict, name: str, cert_pem: str, device_uuid: str) -> 
     return new
 
 
-def remove_test_devices(state: dict, name: str | None = None) -> tuple[dict, int]:
-    """Remove the named test device (or every sds-e2e-* device). Never removes other devices."""
+def remove_test_devices(state: dict, name: str | set[str] | None = None) -> tuple[dict, int]:
+    """Remove the named test device(s) (or every sds-e2e-* device). Never removes other devices."""
+    names = {name} if isinstance(name, str) else name
     new = json.loads(json.dumps(state))
     devices = new.get("root", {}).get("named_devices", [])
     keep = []
     removed = 0
     for d in devices:
         n = d.get("name", "")
-        if n.startswith(TEST_DEVICE_PREFIX) and (name is None or n == name):
+        if n.startswith(TEST_DEVICE_PREFIX) and (names is None or n in names):
             removed += 1
         else:
             keep.append(d)
@@ -208,26 +209,53 @@ def device_name(label: str) -> str:
     return TEST_DEVICE_PREFIX + re.sub(r"[^a-z0-9-]", "-", label.lower())
 
 
-def cmd_pair(host: Host, client: Client) -> None:
+def api_device_name(label: str) -> str:
+    """Second test identity, used by the harness itself for HTTPS requests (serverinfo, F1/F10)."""
+    return device_name(label) + "-api"
+
+
+def make_api_identity(folder: Path, openssl: str, common_name: str) -> tuple[Path, Path]:
+    """Create (once) a P-384 key and self-signed certificate for the harness's own HTTPS requests."""
+    d = folder / "api"
+    cert, key = d / "cert.pem", d / "key.pem"
+    if cert.exists() and key.exists():
+        return cert, key
+    d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    old = os.umask(0o077)
+    try:
+        subprocess.run([openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384",
+                        "-sha384", "-nodes", "-days", "30", "-subj", f"/CN={common_name}",
+                        "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+    finally:
+        os.umask(old)
+    os.chmod(key, 0o600)
+    return cert, key
+
+
+def cmd_pair(host: Host, client: Client, openssl: str) -> None:
     cert = client.ensure_identity()
+    api_cert, _ = make_api_identity(client.folder, openssl, api_device_name(host.name))
     state = json.loads(host.read("state_file"))
     server_cert = host.read("server_cert")
     host_uuid = state["root"]["uniqueid"]
     name = device_name(host.name)
+    new = add_test_device(state, name, cert, str(uuid.uuid4()).upper())
+    new = add_test_device(new, api_device_name(host.name), api_cert.read_text(), str(uuid.uuid4()).upper())
     host.unit("stop")
     try:
-        host.write_state(add_test_device(state, name, cert, str(uuid.uuid4()).upper()))
+        host.write_state(new)
     finally:
         host.unit("start")
     client.write([{"key": "hosts/size", "int": 1}] +
                  host_entry_values(1, host_uuid, host.cfg.get("display_name", host.name), host.cfg["address"],
                                    int(host.cfg.get("http_port", 47989)), server_cert))
-    print(f"paired test device {name} with {host.name}")
+    print(f"paired test devices {name} and {api_device_name(host.name)} with {host.name}")
 
 
 def cmd_unpair(host: Host, client: Client) -> None:
     state = json.loads(host.read("state_file"))
-    new, removed = remove_test_devices(state, device_name(host.name))
+    new, removed = remove_test_devices(state, {device_name(host.name), api_device_name(host.name)})
     if removed:
         host.unit("stop")
         try:
@@ -249,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     host = Host(args.host, cfg["hosts"][args.host])
     client = Client(cfg["client_app"], args.client_root / args.host, Path(cfg.get("qsettings_ini", QSI_DEFAULT)))
     if args.action == "pair":
-        cmd_pair(host, client)
+        cmd_pair(host, client, cfg.get("openssl", "openssl"))
     elif args.action == "unpair":
         cmd_unpair(host, client)
     else:

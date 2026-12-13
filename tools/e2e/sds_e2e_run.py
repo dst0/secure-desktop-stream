@@ -1,4 +1,4 @@
-"""Unattended flows F2-F10 of docs/E2E-ACCEPTANCE.md (imported by sds_e2e.py)."""
+"""Unattended flows F1-F10 of docs/E2E-ACCEPTANCE.md (imported by sds_e2e.py)."""
 from __future__ import annotations
 
 import base64
@@ -9,6 +9,8 @@ import secrets
 import shlex
 import subprocess
 import time
+import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from sds_e2e import Client, Host, Report, parse_log_events
@@ -40,6 +42,78 @@ def video_stats(client_log: str) -> dict:
             nums[key] = float(m.group(1))
     nums["present"] = bool(block)
     return nums
+
+
+def parse_serverinfo(response: str) -> dict:
+    """Return the <root> children of a serverinfo HTTP response; raise ValueError on an error status."""
+    start = response.find("<root")
+    if start < 0:
+        raise ValueError(f"no serverinfo XML in response: {response[:120]!r}")
+    end = response.rfind("</root>")
+    xml = response[start:end + len("</root>")] if end > start else response[start:]
+    root = ET.fromstring(xml)
+    if root.get("status_code", "200") != "200":
+        raise ValueError(f"serverinfo status {root.get('status_code')}: {root.get('status_message', '')}")
+    return {child.tag: (child.text or "").strip() for child in root}
+
+
+def parse_tls_brief(text: str) -> dict:
+    """Protocol, cipher suite and key-exchange group from 'openssl s_client -brief' output."""
+    out = {}
+    for key, pattern in {"protocol": r"Protocol version: (\S+)", "cipher": r"Ciphersuite: (\S+)",
+                         "group": r"Negotiated TLS1\.3 group: (\S+)"}.items():
+        m = re.search(pattern, text)
+        if m:
+            out[key] = m.group(1)
+    return out
+
+
+def tls_is_cnsa(tls: dict) -> bool:
+    return (tls.get("protocol") == "TLSv1.3" and tls.get("cipher") == "TLS_AES_256_GCM_SHA384"
+            and "MLKEM" in tls.get("group", ""))
+
+
+def check_display_backends(info: dict, expected: list[str] | None) -> tuple[bool, str]:
+    """F10: the host advertises its display backends; the client shows the selector for more than one."""
+    advertised = [b for b in info.get("sdsDisplayBackends", "").split(",") if b]
+    default = info.get("sdsDefaultDisplayBackend", "")
+    selector = "selector shown" if len(advertised) > 1 else "selector hidden"
+    why = f"advertised={advertised} default={default!r} expected={expected}; client {selector}"
+    ok = bool(advertised) and default in advertised and (expected is None or set(expected) == set(advertised))
+    return ok, why
+
+
+def serverinfo(host: Host, cert: Path, key: Path, openssl: str) -> tuple[dict, dict]:
+    """GET /serverinfo over HTTPS with the harness's API identity; return (tls summary, serverinfo)."""
+    address = host.cfg["address"]
+    port = int(host.cfg.get("https_port", 47984))
+    request = (f"GET /serverinfo?uniqueid=0123456789ABCDEF&uuid={uuid.uuid4()} HTTP/1.1\r\n"
+               f"Host: {address}:{port}\r\nConnection: close\r\n\r\n")
+    p = subprocess.run([openssl, "s_client", "-connect", f"{address}:{port}", "-tls1_3",
+                        "-groups", "X25519MLKEM768:MLKEM1024", "-cert", str(cert), "-key", str(key),
+                        "-brief", "-ign_eof"], input=request, capture_output=True, text=True, timeout=30)
+    return parse_tls_brief(p.stderr + p.stdout), parse_serverinfo(p.stdout)
+
+
+def run_pairing_and_backends(host: Host, client: Client, cfg: dict, rep: Report) -> None:
+    """F1 (paired over CNSA TLS, the client lists the Desktop app) and F10 (display backends)."""
+    cert, key = client.folder / "api" / "cert.pem", client.folder / "api" / "key.pem"
+    if not cert.exists():
+        rep.add("F1 pair", False, "no API identity; run 'pair' first")
+        rep.add("F10 display backends", False, "no API identity; run 'pair' first")
+        return
+    try:
+        tls, info = serverinfo(host, cert, key, cfg.get("openssl", "openssl"))
+    except (ValueError, ET.ParseError, subprocess.TimeoutExpired) as e:
+        rep.add("F1 pair", False, f"serverinfo failed: {e}")
+        rep.add("F10 display backends", False, f"serverinfo failed: {e}")
+        return
+    listed = client.run("list", host.cfg["address"], timeout=90)
+    has_desktop = "Desktop" in listed.stdout
+    rep.add("F1 pair", info.get("PairStatus") == "1" and tls_is_cnsa(tls) and has_desktop,
+            f"PairStatus={info.get('PairStatus')} tls={tls} list_exit={listed.returncode} desktop={has_desktop}")
+    ok, why = check_display_backends(info, host.cfg.get("display_backends"))
+    rep.add("F10 display backends", ok, why)
 
 
 def front_pid() -> int | None:
@@ -146,6 +220,7 @@ def run(host: Host, client: Client, cfg: dict) -> Report:
     pbsnap = cfg["pbsnap"]
     for p in client.folder.glob("Moonlight-*.log"):
         p.unlink()
+    run_pairing_and_backends(host, client, cfg, rep)
     with Pasteboard(pbsnap, client.folder):
         offset = host.log_size()
         proc = client.start(*stream_args(cfg, address))

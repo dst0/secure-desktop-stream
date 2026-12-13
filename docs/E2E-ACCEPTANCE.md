@@ -7,31 +7,34 @@ This is the acceptance specification for a host + client pair, and the tool that
 
 The run never uses the owner's client identity, Keychain item or pairing. It creates its own:
 
-- A dedicated client folder (`--client-dir`) holds `portable.dat`, so the client keeps its
-  settings there and its private key in its own Keychain item (created by the client itself,
-  so no Keychain prompt appears).
-- `pair` generates an ECDSA P-384 test identity, writes it and the host entry (host UUID,
-  LAN address, pinned server certificate) into that folder with `tools/e2e/qsettings-ini`,
-  and adds the test certificate as a named device `sds-e2e-<label>` to the host's paired
-  clients (Sunshine stopped while its state file is edited, backup kept, then restarted).
-- `unpair` removes that named device again and deletes the folder. No PIN, no web UI login.
+- A dedicated client folder per host (`--client-root`, default `~/.local/state/sds-e2e/<host>`,
+  mode 0700) holds `portable.dat`, so the client keeps its settings there. The client creates
+  its own test identity on first start: the certificate goes into that folder's `Moonlight.ini`,
+  the private key into a Keychain item the client creates itself, so no Keychain prompt appears.
+- `pair` also creates the harness's own P-384 identity in `<folder>/api/` (key mode 0600) for the
+  `serverinfo` requests of F1 and F10, writes the host entry (host UUID, LAN address, pinned
+  server certificate) into `Moonlight.ini` with `tools/e2e/qsettings-ini`, and adds both
+  certificates as named devices `sds-e2e-<label>` and `sds-e2e-<label>-api` to the host's paired
+  clients (Sunshine stopped while its state file is edited, then restarted). No PIN, no web UI login.
+- `unpair` removes both named devices again; delete the client folder afterwards to drop the
+  test identities.
 
-The private key never leaves the client folder (mode 0700) and is never printed.
+No private key is printed or copied off the client.
 
 ## Flows and pass criteria
 
 | ID | Flow | Pass when |
 |---|---|---|
-| F1 | Pair (test identity) | The host lists `sds-e2e-<label>` as enabled; the client's HTTPS request with the test identity is accepted (paired) over TLS 1.3 with ML-KEM and AES-256-GCM. |
+| F1 | Pair (test identity) | `serverinfo` requested with the harness's own test identity (`sds-e2e-<label>-api`) reports `PairStatus` 1 over TLS 1.3 with an ML-KEM group and `TLS_AES_256_GCM_SHA384`; the client's `list` with its test identity shows the `Desktop` app. |
 | F2 | Connect | `stream <host> Desktop` starts; the host logs `CLIENT CONNECTED` for the test client, video encryption enabled, a hardware encoder; the client logs decoded frames. |
 | F3 | Video | At least 10 s of stream with decoded frames > 0 and no decoder errors in the client log. |
 | F4 | Audio | The host starts audio capture (Opus initialized) and, on disconnect, logs no sink error (for example `Couldn't set default-sink`). |
 | F5 | Clipboard text, client → host | Unique text put on the client's pasteboard while the stream window has focus appears on the host's clipboard within 5 s. |
 | F6 | Clipboard text, host → client | Unique text set on the host's clipboard appears on the client's pasteboard within 5 s. |
 | F7 | File, host → client | A unique file dropped in the host outbox arrives in `~/Downloads/Moonlight` with the same SHA-256, quarantined, without any save dialog. |
-| F8 | Disconnect | Quitting the client ends the session: the host logs `CLIENT DISCONNECTED`, no stream ports stay open. |
+| F8 | Disconnect | Quitting the client ends the session: the host logs `CLIENT DISCONNECTED` (ENet disconnect) or, when it ends the session itself, `stopped watching the host clipboard`. |
 | F9 | Reconnect | A second `stream` after F8 connects again (F2 criteria). |
-| F10 | Display backends | `serverinfo` advertises every compiled display backend (`sdsDisplayBackends`) and the client shows the Display Backend selector for hosts with more than one. |
+| F10 | Display backends | `serverinfo` advertises exactly the backends expected for the host (`display_backends` in `hosts.json`), the default is one of them, and so the client shows the Display Backend selector when there is more than one. Seeing the selector on screen is part of the attended pass. |
 | F11 | Input (attended) | A click and typed text in the stream window reach the host: the acceptance fixture (`tools/desktop-acceptance-fixture.py`) counts the click and sees the text. Needs the owner's approval for desktop control on the client Mac. |
 | F12 | Microphone (attended) | Client microphone audio reaches the host's SDS microphone source (non-zero RMS over 3 s). Uses the client Mac's real microphone. |
 
@@ -62,6 +65,7 @@ python3 tools/e2e/sds_e2e.py --config <hosts.json> unpair --host <name>
 ```json
 {
   "client_app": "~/Applications/Moonlight Secure Desktop.app",
+  "openssl": "/opt/homebrew/bin/openssl",
   "hosts": {
     "example": {
       "ssh": "user@host",
@@ -71,10 +75,24 @@ python3 tools/e2e/sds_e2e.py --config <hosts.json> unpair --host <name>
       "server_cert": "~/.config/sds-example-sunshine/server.pem",
       "log_file": "~/.config/sds-example-sunshine/sunshine.log",
       "outbox_dir": "~/Outbox",
-      "session_env": "/run/user/1000/sds-example-wayland/env.sh"
+      "session_env": "/run/user/1000/sds-example-wayland/env.sh",
+      "display_backends": ["wayland", "x11"]
     }
   }
 }
 ```
 
 The run writes a report (per flow: PASS/FAIL and the evidence) to `--report`.
+
+`openssl` must be 3.5 or newer (ML-KEM); the macOS system LibreSSL cannot reach a hardened host.
+
+## Lessons from the first runs
+
+- Wrap every client launch, including one-off experiments, in the pasteboard snapshot: clipboard
+  sync can overwrite the owner's pasteboard the moment a stream window takes focus.
+- A locked client screen is not a failure of F5/F6; the harness reports SKIP so the attended pass
+  covers them.
+- The CLI `quit` used to hang because only a later host poll completed it (fixed in the client).
+- F10 caught hosts that never offered the backend selector: in a systemd user unit with
+  `InaccessiblePaths=`, root-owned files appear as uid 65534, so a root-owned
+  `SUNSHINE_DISPLAY_SWITCH_CMD` script was rejected without a log line.

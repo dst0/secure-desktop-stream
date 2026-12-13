@@ -1,7 +1,10 @@
 """Tests for the pure parts of tools/e2e (pairing state edits, client settings, log parsing)."""
 import base64
 import os
+import stat
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "e2e"))
@@ -58,6 +61,91 @@ class PairingStateTests(unittest.TestCase):
 
     def test_device_name_is_sanitized(self):
         self.assertEqual(sds_e2e.device_name("Lab Host_2"), "sds-e2e-lab-host-2")
+
+    def test_api_identity_has_its_own_test_device_name(self):
+        self.assertEqual(sds_e2e.api_device_name("Lab Host_2"), "sds-e2e-lab-host-2-api")
+
+    def test_unpair_removes_both_identities_of_one_host_only(self):
+        s = state(OWNER)
+        for n in ("sds-e2e-host", "sds-e2e-host-api", "sds-e2e-hostx"):
+            s = sds_e2e.add_test_device(s, n, CERT, n)
+        new, removed = sds_e2e.remove_test_devices(s, {"sds-e2e-host", "sds-e2e-host-api"})
+        self.assertEqual(removed, 2)
+        self.assertEqual([d["name"] for d in new["root"]["named_devices"]], ["owner-mac", "sds-e2e-hostx"])
+
+
+class ApiIdentityTests(unittest.TestCase):
+    def test_creates_a_private_p384_identity_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            cert, key = sds_e2e.make_api_identity(sds_e2e.Path(d), "openssl", "sds-e2e-host-api")
+            self.assertEqual(stat.S_IMODE(os.stat(key).st_mode), 0o600)
+            text = subprocess.run(["openssl", "x509", "-in", str(cert), "-noout", "-text"],
+                                  capture_output=True, text=True, check=True).stdout
+            self.assertIn("CN=sds-e2e-host-api", text.replace(" = ", "="))
+            self.assertRegex(text, r"(P-384|secp384r1)")
+            before = cert.read_bytes()
+            sds_e2e.make_api_identity(sds_e2e.Path(d), "openssl", "sds-e2e-host-api")
+            self.assertEqual(cert.read_bytes(), before)
+
+
+SERVERINFO = """HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\r\n<?xml version="1.0" encoding="utf-8"?>
+<root status_code="200"><hostname>lab</hostname><PairStatus>1</PairStatus>
+<sdsDisplayBackends>wayland,x11</sdsDisplayBackends><sdsDefaultDisplayBackend>wayland</sdsDefaultDisplayBackend>
+<sdsCnsa2Suite>CNSA-2.0-MLKEM1024</sdsCnsa2Suite></root>"""
+
+BRIEF = """Connecting to 192.0.2.10
+CONNECTION ESTABLISHED
+Protocol version: TLSv1.3
+Ciphersuite: TLS_AES_256_GCM_SHA384
+Peer certificate: CN=Sunshine Gamestream Host
+Hash used: SHA384
+Signature type: ecdsa_secp384r1_sha384
+Verification error: self-signed certificate
+Negotiated TLS1.3 group: X25519MLKEM768
+DONE
+"""
+
+
+class ServerInfoTests(unittest.TestCase):
+    def test_parses_the_xml_body_of_an_http_response(self):
+        info = sds_e2e_run.parse_serverinfo(SERVERINFO)
+        self.assertEqual(info["PairStatus"], "1")
+        self.assertEqual(info["sdsDisplayBackends"], "wayland,x11")
+
+    def test_rejects_an_error_status(self):
+        with self.assertRaises(ValueError):
+            sds_e2e_run.parse_serverinfo('HTTP/1.1 200 OK\r\n\r\n<root status_code="401" status_message="x"/>')
+
+    def test_rejects_a_response_without_xml(self):
+        with self.assertRaises(ValueError):
+            sds_e2e_run.parse_serverinfo("HTTP/1.1 400 Bad Request\r\n\r\n")
+
+    def test_tls_summary(self):
+        tls = sds_e2e_run.parse_tls_brief(BRIEF)
+        self.assertEqual(tls, {"protocol": "TLSv1.3", "cipher": "TLS_AES_256_GCM_SHA384",
+                               "group": "X25519MLKEM768"})
+        self.assertTrue(sds_e2e_run.tls_is_cnsa(tls))
+        self.assertFalse(sds_e2e_run.tls_is_cnsa(dict(tls, group="X25519")))
+        self.assertFalse(sds_e2e_run.tls_is_cnsa(dict(tls, cipher="TLS_AES_128_GCM_SHA256")))
+        self.assertFalse(sds_e2e_run.tls_is_cnsa({}))
+
+    def test_display_backends_match_the_expected_set(self):
+        info = sds_e2e_run.parse_serverinfo(SERVERINFO)
+        ok, why = sds_e2e_run.check_display_backends(info, ["x11", "wayland"])
+        self.assertTrue(ok, why)
+        self.assertIn("selector shown", why)
+
+    def test_display_backends_fail_on_a_missing_backend_or_bad_default(self):
+        info = sds_e2e_run.parse_serverinfo(SERVERINFO)
+        self.assertFalse(sds_e2e_run.check_display_backends(info, ["wayland"])[0])
+        self.assertFalse(sds_e2e_run.check_display_backends(dict(info, sdsDefaultDisplayBackend="vnc"), None)[0])
+        self.assertFalse(sds_e2e_run.check_display_backends({"PairStatus": "1"}, None)[0])
+
+    def test_a_single_backend_hides_the_selector(self):
+        info = {"sdsDisplayBackends": "x11", "sdsDefaultDisplayBackend": "x11"}
+        ok, why = sds_e2e_run.check_display_backends(info, ["x11"])
+        self.assertTrue(ok, why)
+        self.assertIn("selector hidden", why)
 
 
 class ClientSettingsTests(unittest.TestCase):
