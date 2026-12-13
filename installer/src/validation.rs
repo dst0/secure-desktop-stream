@@ -25,6 +25,10 @@ pub enum ValidationError {
     InvalidIpLiteral(String),
     #[error("controller IP must be a LAN address (RFC 1918, link-local 169.254/16, IPv6 ULA fc00::/7, or IPv6 link-local fe80::/10): {0}")]
     NonLanControllerIp(String),
+    #[error("tailnet client IP must be an IPv4 host address inside 100.64.0.0/10 (not its network/broadcast address or 100.100.100.100): {0}")]
+    NonTailnetClientIp(String),
+    #[error("at most {0} tailnet client IPs are supported")]
+    TooManyTailnetClientIps(usize),
     #[error("invalid SSH target (expected user@host or host): {0}")]
     InvalidSshTarget(String),
     #[error("invalid X11 display (expected :1 through :99): {0}")]
@@ -150,6 +154,51 @@ pub fn validate_lan_controller_ip(raw: &str) -> Result<IpAddr, ValidationError> 
         return Err(ValidationError::NonLanControllerIp(raw.trim().to_string()));
     }
     Ok(ip)
+}
+
+/// Maximum number of `--tailnet-client-ip` values accepted for one host.
+pub const MAX_TAILNET_CLIENT_IPS: usize = 16;
+
+/// Validates a Tailscale client address that may be allowed through the host firewall when a
+/// SNAT-free subnet router forwards tailnet traffic to the host's LAN address.
+///
+/// Only IPv4 host addresses inside `100.64.0.0/10` are accepted. Refused: everything outside
+/// that range (public, RFC 1918, loopback, link-local), all IPv6 (including Tailscale's
+/// `fd7a:115c:a1e0::/48`, because the stream is IPv4-only behind a subnet router), the range's
+/// network (`100.64.0.0`) and broadcast (`100.127.255.255`) addresses, and `100.100.100.100`,
+/// Tailscale's MagicDNS service address, which is never a client.
+pub fn validate_tailnet_client_ip(raw: &str) -> Result<Ipv4Addr, ValidationError> {
+    let ip = validate_ipv4_or_ipv6_literal(raw)?;
+    let refuse = || ValidationError::NonTailnetClientIp(raw.trim().to_string());
+    let IpAddr::V4(v4) = ip else {
+        return Err(refuse());
+    };
+    let o = v4.octets();
+    let in_range = o[0] == 100 && (64..=127).contains(&o[1]);
+    let is_network = v4 == Ipv4Addr::new(100, 64, 0, 0);
+    let is_broadcast = v4 == Ipv4Addr::new(100, 127, 255, 255);
+    let is_magic_dns = v4 == Ipv4Addr::new(100, 100, 100, 100);
+    if !in_range || is_network || is_broadcast || is_magic_dns {
+        return Err(refuse());
+    }
+    Ok(v4)
+}
+
+/// Validates a list of tailnet client addresses, dropping duplicates while keeping order.
+pub fn validate_tailnet_client_ips(raw: &[String]) -> Result<Vec<Ipv4Addr>, ValidationError> {
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for item in raw {
+        let ip = validate_tailnet_client_ip(item)?;
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    if out.len() > MAX_TAILNET_CLIENT_IPS {
+        return Err(ValidationError::TooManyTailnetClientIps(
+            MAX_TAILNET_CLIENT_IPS,
+        ));
+    }
+    Ok(out)
 }
 
 /// Formats an `scp` remote specification (`user@[v6]:path` or `target:path`), bracketing IPv6 literals.
@@ -554,6 +603,84 @@ mod tests {
         }
         // SSH/probe targets explicitly permit Tailscale CGNAT space alongside LAN/loopback.
         assert!(is_private_or_loopback_ip("100.64.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn tailnet_client_ip_accepts_only_cgnat_hosts() {
+        for ok in [
+            "100.64.0.1",
+            "100.64.0.10",
+            "100.100.100.7",
+            "100.127.255.254",
+            " 100.64.0.10 ",
+            "[100.64.0.10]",
+        ] {
+            assert!(
+                validate_tailnet_client_ip(ok).is_ok(),
+                "{ok} should be accepted"
+            );
+        }
+        assert_eq!(
+            validate_tailnet_client_ip("100.64.0.10").unwrap(),
+            Ipv4Addr::new(100, 64, 0, 10)
+        );
+        for bad in [
+            "8.8.8.8",           // public
+            "100.63.255.255",    // just below the range
+            "100.128.0.1",       // just above the range
+            "192.168.10.20",     // RFC 1918
+            "10.0.0.5",          // RFC 1918
+            "127.0.0.1",         // loopback
+            "169.254.1.2",       // link-local
+            "100.64.0.0",        // range network address
+            "100.127.255.255",   // range broadcast address
+            "100.100.100.100",   // Tailscale MagicDNS service address
+            "fd7a:115c:a1e0::1", // Tailscale ULA: IPv6 is not supported
+            "::1",
+            "::ffff:100.64.0.10",
+            "2001:4860::8888",
+        ] {
+            assert!(
+                matches!(
+                    validate_tailnet_client_ip(bad),
+                    Err(ValidationError::NonTailnetClientIp(_))
+                ),
+                "{bad} should be refused as a non-tailnet client address"
+            );
+        }
+        for bad in [
+            "",
+            "garbage",
+            "100.64.0",
+            "100.64.0.10/32",
+            "0.0.0.0",
+            "224.0.0.1",
+        ] {
+            assert!(
+                validate_tailnet_client_ip(bad).is_err(),
+                "{bad:?} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn tailnet_client_ips_dedupe_and_cap() {
+        let list = vec![
+            "100.64.0.10".to_string(),
+            "100.64.0.11".to_string(),
+            "100.64.0.10".to_string(),
+        ];
+        assert_eq!(
+            validate_tailnet_client_ips(&list).unwrap(),
+            vec![Ipv4Addr::new(100, 64, 0, 10), Ipv4Addr::new(100, 64, 0, 11)]
+        );
+        assert!(validate_tailnet_client_ips(&[]).unwrap().is_empty());
+        let bad = vec!["100.64.0.10".to_string(), "192.168.10.20".to_string()];
+        assert!(validate_tailnet_client_ips(&bad).is_err());
+        let many: Vec<String> = (1..=(MAX_TAILNET_CLIENT_IPS as u32 + 1))
+            .map(|i| format!("100.64.1.{i}"))
+            .collect();
+        assert!(validate_tailnet_client_ips(&many).is_err());
     }
 
     #[test]

@@ -1,6 +1,9 @@
 param(
     # One or more LAN controller addresses (array or comma-separated string).
     [string[]]$ControllerIp = @(),
+    # Optional Tailscale client addresses (100.64.0.0/10, IPv4 host addresses) reaching the host through a
+    # SNAT-free subnet router; each gets the same allow rules as a controller, never the whole range.
+    [string[]]$TailnetClientIp = @(),
     [string]$InstallDir = '%LOCALAPPDATA%\Programs\SecureDesktopStream\Sunshine',
     # sunshine.exe the program-scoped rules apply to; defaults to <InstallDir>\sunshine.exe.
     [string]$SunshineExe = '',
@@ -45,6 +48,14 @@ function Test-LanAddress([System.Net.IPAddress]$Ip) {
             ($b[0] -eq 192 -and $b[1] -eq 168) -or ($b[0] -eq 169 -and $b[1] -eq 254)
     }
     return (($b[0] -band 0xfe) -eq 0xfc) -or ($b[0] -eq 0xfe -and ($b[1] -band 0xc0) -eq 0x80)
+}
+
+function Test-TailnetAddress([System.Net.IPAddress]$Ip) {
+    if ($Ip.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $false }
+    $b = $Ip.GetAddressBytes()
+    if ($b[0] -ne 100 -or $b[1] -lt 64 -or $b[1] -gt 127) { return $false }
+    $text = $Ip.ToString()
+    return -not ($text -eq '100.64.0.0' -or $text -eq '100.127.255.255' -or $text -eq '100.100.100.100')
 }
 
 function ConvertTo-Number([System.Net.IPAddress]$Ip) {
@@ -109,6 +120,25 @@ function Get-RuleLanAddresses([string]$RuleName) {
     return $found
 }
 
+function Get-RuleTailnetAddresses([string]$RuleName) {
+    $found = @()
+    $rule = Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue
+    if ($rule) {
+        foreach ($filter in @($rule | Get-NetFirewallAddressFilter -ErrorAction SilentlyContinue)) {
+            if ($null -ne $filter -and $filter.RemoteAddress) {
+                foreach ($entry in @($filter.RemoteAddress)) {
+                    $candidate = (([string]$entry).Trim()) -replace '/(?:32|255\.255\.255\.255)$', ''
+                    $parsedExisting = $null
+                    if ([System.Net.IPAddress]::TryParse($candidate, [ref]$parsedExisting) -and (Test-TailnetAddress $parsedExisting)) {
+                        $found += $parsedExisting
+                    }
+                }
+            }
+        }
+    }
+    return $found
+}
+
 if ($ClosePairing) {
     Get-NetFirewallRule -DisplayName 'SDS-Pairing-47989' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     $blockPairingRules = @(Get-NetFirewallRule -DisplayName 'SDS-Block-Pairing-47989' -ErrorAction SilentlyContinue)
@@ -120,7 +150,8 @@ if ($ClosePairing) {
     if ($existingControllers.Count -eq 0) {
         throw 'Cannot restore non-controller block rules on -ClosePairing: SDS-Allow-HTTPS-47984 has no valid LAN controller addresses; re-run full configuration with -ControllerIp.'
     }
-    $nonController = Get-NonControllerRange $existingControllers
+    $existingTailnet = @(Get-RuleTailnetAddresses 'SDS-Allow-HTTPS-47984-Tailnet')
+    $nonController = Get-NonControllerRange ([System.Net.IPAddress[]]@(@($existingControllers) + @($existingTailnet)))
     $nonCtrlTcpRules = @(Get-NetFirewallRule -DisplayName 'SDS-Block-NonController-TCP' -ErrorAction SilentlyContinue)
     $nonCtrlProgRules = @(Get-NetFirewallRule -DisplayName 'SDS-Block-Sunshine-NonController-In' -ErrorAction SilentlyContinue)
     if ($nonCtrlTcpRules.Count -eq 0 -or $nonCtrlProgRules.Count -eq 0) {
@@ -150,7 +181,25 @@ foreach ($item in $ControllerIp) {
 }
 if ($controllers.Count -eq 0) { throw 'At least one -ControllerIp is required.' }
 $remote = @($controllers | ForEach-Object { $_.ToString() } | Sort-Object -Unique)
-$nonController = Get-NonControllerRange $controllers
+
+$tailnetClients = @()
+foreach ($item in $TailnetClientIp) {
+    foreach ($part in ($item -split ',')) {
+        $text = $part.Trim()
+        if (-not $text) { continue }
+        $parsed = $null
+        if (-not [System.Net.IPAddress]::TryParse($text, [ref]$parsed)) {
+            throw "TailnetClientIp must be an IPv4 literal: $text"
+        }
+        if (-not (Test-TailnetAddress $parsed)) {
+            throw "TailnetClientIp must be an IPv4 host address inside 100.64.0.0/10: $text"
+        }
+        $tailnetClients += $parsed
+    }
+}
+$tailnetRemote = @($tailnetClients | ForEach-Object { $_.ToString() } | Sort-Object -Unique)
+# Block rules win over allow rules on Windows, so tailnet clients must be excluded from the block ranges too.
+$nonController = Get-NonControllerRange ([System.Net.IPAddress[]]@(@($controllers) + @($tailnetClients)))
 
 $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 if ($TargetUserSid) {
@@ -243,7 +292,7 @@ if (-not $OpenPairing) {
 
 # 47989/tcp stays blocked for everyone (block rules win over allow rules) except while pairing.
 if ($OpenPairing) {
-    $allControllers = [System.Net.IPAddress[]]@(@($controllers) + @(Get-RuleLanAddresses 'SDS-Allow-HTTPS-47984'))
+    $allControllers = [System.Net.IPAddress[]]@(@($controllers) + @(Get-RuleLanAddresses 'SDS-Allow-HTTPS-47984') + @(Get-RuleTailnetAddresses 'SDS-Allow-HTTPS-47984-Tailnet') + @($tailnetClients))
     $pairingNonController = Get-NonControllerRange $allControllers
     Get-NetFirewallRule -DisplayName 'SDS-Block-NonController-TCP' -ErrorAction SilentlyContinue | Set-NetFirewallRule -RemoteAddress $pairingNonController
     Get-NetFirewallRule -DisplayName 'SDS-Block-Sunshine-NonController-In' -ErrorAction SilentlyContinue | Set-NetFirewallRule -RemoteAddress $pairingNonController
@@ -271,6 +320,14 @@ try {
     $createdRules += New-SdsRule @{ DisplayName = 'SDS-Allow-Stream-UDP'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP'; LocalPort = '47998-48000'; RemoteAddress = $remote; Profile = 'Private,Domain' }
     if ($EnableMic) {
         $createdRules += New-SdsRule @{ DisplayName = 'SDS-Allow-Mic-48002'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP'; LocalPort = 48002; RemoteAddress = $remote; Profile = 'Private,Domain' }
+    }
+    if ($tailnetRemote.Count -gt 0) {
+        $createdRules += New-SdsRule @{ DisplayName = 'SDS-Allow-HTTPS-47984-Tailnet'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 47984; RemoteAddress = $tailnetRemote; Profile = 'Private,Domain' }
+        $createdRules += New-SdsRule @{ DisplayName = 'SDS-Allow-RTSP-48010-Tailnet'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 48010; RemoteAddress = $tailnetRemote; Profile = 'Private,Domain' }
+        $createdRules += New-SdsRule @{ DisplayName = 'SDS-Allow-Stream-UDP-Tailnet'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP'; LocalPort = '47998-48000'; RemoteAddress = $tailnetRemote; Profile = 'Private,Domain' }
+        if ($EnableMic) {
+            $createdRules += New-SdsRule @{ DisplayName = 'SDS-Allow-Mic-48002-Tailnet'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'UDP'; LocalPort = 48002; RemoteAddress = $tailnetRemote; Profile = 'Private,Domain' }
+        }
     }
 } catch {
     if ($createdRules.Count -gt 0) {

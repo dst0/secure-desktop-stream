@@ -294,6 +294,10 @@ pub enum Commands {
         profile: ProfileArg,
         #[arg(long)]
         controller_ip: String,
+        /// Tailscale client address (100.64.0.0/10) to allow through the host firewall, for remote
+        /// access via a SNAT-free subnet router; repeatable
+        #[arg(long = "tailnet-client-ip", value_name = "IP")]
+        tailnet_client_ip: Vec<String>,
         #[arg(long, default_value = "sds-host")]
         instance_name: String,
         #[arg(long, default_value = ":97")]
@@ -935,6 +939,7 @@ pub fn run_cli_status(cli: Cli) -> u8 {
         Commands::GenConfig {
             profile,
             controller_ip,
+            tailnet_client_ip,
             instance_name,
             display,
             resolution,
@@ -952,6 +957,7 @@ pub fn run_cli_status(cli: Cli) -> u8 {
         } => {
             let profile: HostProfileKind = profile.into();
             let params = HostConfigParams {
+                tailnet_client_ips: tailnet_client_ip,
                 instance_name,
                 controller_ip,
                 profile,
@@ -1125,6 +1131,7 @@ pub fn run_cli_status(cli: Cli) -> u8 {
             let profile: HostProfileKind = profile.into();
             let req = LocalHostInstallRequest {
                 config: HostConfigParams {
+                    tailnet_client_ips: Vec::new(),
                     instance_name,
                     controller_ip,
                     profile,
@@ -1244,6 +1251,7 @@ pub fn run_cli_status(cli: Cli) -> u8 {
                 require_pq_ssh: !no_require_pq_ssh,
                 strict_ssh_host_key,
                 config: HostConfigParams {
+                    tailnet_client_ips: Vec::new(),
                     instance_name,
                     controller_ip,
                     profile,
