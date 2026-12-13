@@ -12,13 +12,13 @@ Goals:
   native/lazy file clipboard (`file_clipboard` / `lazy_clipboard`, Copy metadata -> Paste pull).
 * In-stream file transfer in both directions (resumable chunked inbox uploads via OS file picker
   or drag-and-drop, outbox downloads, and coordinate-mapped X11 XDND v5 drops via `xdnd_drop`).
-* Low-latency encrypted microphone passthrough (`client -> host` Opus over AES-128-GCM UDP).
+* Low-latency encrypted microphone passthrough (`client -> host` Opus over AES-GCM UDP, AES-256-GCM with the 32-byte session key).
 * High-clarity remote desktop video extensions: hardware Packed YCoCg-R 4:4:4 (`ycocgr_p010_a1`),
   adaptive dirty-tile lossless QOI refinement (`SDTR` v1), true bit-exact lossless RGB24 video
   (`SDLL` v1, including Wayland zero-copy DMA-BUF -> Vulkan import & GPU pinning) with decoupled X11/Wayland hardware cursor (`SDCU` v1), per-session GPU/encoder/display-backend/Wayland+XRandR
   overrides, and live self-process resource telemetry (`/sds/v1/metrics`) + paired build provenance (`<sdsBuildCommit>`/`<sdsBuildVersion>`).
 * Process-isolated simultaneous multi-host streaming windows on the client (`StreamSessionManager`) with cross-process `FOCUS` activation and dynamic per-host window titles.
-* Strict post-quantum mTLS (`TLS 1.3 + X25519MLKEM768`), active-stream binding, and per-client
+* Strict post-quantum mTLS (`TLS 1.3`, `MLKEM1024` / `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384`), CNSA 2.0 AES-256-GCM streams, active-stream binding, and per-client
   permissions on every sensitive operation.
 
 Non-goals: internet/WAN traversal, external STUN/TURN relays, background directory sync,
@@ -52,7 +52,7 @@ Each "must not" maps to concrete runtime checks and automated regression tests i
   `GET /sds/v1/lossless-stream` (`101 Switching Protocols`, `Upgrade: sds-lossless-v1`) into a
   framed bidirectional TLS stream carrying `SDLL` video frames, `SDCU` hardware cursor packets,
   and `SDLC` client control/ACK messages.
-* **Microphone passthrough** uses a dedicated AES-128-GCM UDP stream (`base + 13`, default
+* **Microphone passthrough** uses a dedicated AES-GCM UDP stream (AES-256-GCM with the 32-byte session key) (`base + 13`, default
   `48002/udp`) negotiated over encrypted RTSP (`rtspenc://`).
 
 ### 3.0 Host HTTP/TLS engine (`sds-http-rs`) & worker model
@@ -63,9 +63,9 @@ Sunshine HTTP servers (`47989` HTTP, `47984` mTLS HTTPS, `47990` Admin HTTPS) by
 `aws-lc-rs` + `httparse`, C ABI wrapped in `std::panic::catch_unwind`):
 
 * **Post-quantum TLS 1.3 enforcement (`src/tls.rs`):** `pq_crypto_provider()` restricts key
-  exchange strictly to `X25519MLKEM768` and protocol version to `TLS 1.3` (`AES_256_GCM_SHA384`,
-  `AES_128_GCM_SHA256`, `CHACHA20_POLY1305_SHA256`). Classical ECDHE (`X25519`, `P-256`) and
-  TLS 1.2 handshakes are rejected. TLS session resumption and tickets are disabled
+  exchange strictly to `MLKEM1024` and `X25519MLKEM768`, the protocol version to `TLS 1.3`, and the
+  cipher suites to `TLS13_AES_256_GCM_SHA384` only (CNSA 2.0). Classical ECDHE (`X25519`, `P-256`),
+  TLS 1.2, `AES_128_GCM_SHA256` and `CHACHA20_POLY1305_SHA256` handshakes are rejected. TLS session resumption and tickets are disabled
   (`NoServerSessionStorage`, `send_tls13_tickets = 0`) so every connection performs a fresh
   `CertificateVerify` handshake.
 * **Per-connection mTLS identity & live keep-alive revocation (`src/nvhttp.cpp`):** During the
@@ -152,7 +152,7 @@ HTTP error codes; overrides revert automatically on launch failure, `/cancel`, o
 Client TLS pinning (`CertPinning` in `app/backend/certpinning.cpp`): applied uniformly across all
 five HTTPS client paths (`NvHTTP`, `SdsClient`, `SdsTileRefinementClient`, `/sds/v1/metrics`
 poller, and `SdsLosslessClient` `QSslSocket`). The CA store contains only the pinned host cert,
-protocol is `TlsV1_3OrLater`, OpenSSL `Groups` is locked to `X25519MLKEM768`, `3xx` redirects are
+protocol is `TlsV1_3OrLater`, OpenSSL `Groups` is locked to `MLKEM1024:X25519MLKEM768`, the cipher suite to `TLS_AES_256_GCM_SHA384` (re-checked after the handshake), `3xx` redirects are
 rejected, peer leaf DER is re-verified byte-for-byte after encryption, and once paired `NvHTTP`
 never falls back to plain HTTP (`47989`).
 
@@ -192,7 +192,7 @@ Path patterns enforce `{id} = [0-9a-f]{32}` and `{offer}` / `{entry} = [0-9A-Za-
 
 ### 4.1 Authorization pipeline (every request, in this order)
 
-1. Request arrived on `47984/tcp` over PQ TLS 1.3 (`X25519MLKEM768`) with a verified client
+1. Request arrived on `47984/tcp` over PQ TLS 1.3 (`MLKEM1024` / `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384`) with a verified client
    certificate. Otherwise rejected before HTTP.
 2. Map `connection_id` -> enabled paired client record (`uuid`). Unknown/disabled -> `401` + close.
 3. Global feature switch enabled and backend available. Disabled -> `404`.
@@ -459,9 +459,9 @@ See [native-file-clipboard.md](native-file-clipboard.md) for UX and consent deta
   the first valid ping's source `(IP, port)` matching the RTSP peer IP and enforces exclusive binding
   across active mic sessions (`_bind_mutex` rejects an in-use endpoint with `ping_rejected`).
 * UDP datagrams (`29..1400 B`): 12-byte big-endian AAD header
-  `[u8 version=1, u8 flags=0, u16 reserved=0, u32 sequence_be32, u32 timestamp_be32]` + `tag[16]` + AES-128-GCM
+  `[u8 version=1, u8 flags=0, u16 reserved=0, u32 sequence_be32, u32 timestamp_be32]` + `tag[16]` + AES-GCM
   ciphertext (`1..1372 B` 48 kHz mono 20 ms Opus VOIP frame, `48 kbit/s` VBR, in-band FEC).
-  Key = session `rikey`; 12-byte IV = `LE32(sequence) || 0x00*6 || 'C' || 'M'` (sequence halts
+  Key = the mic channel key (the 32-byte session `rikey` unless per-channel keys are negotiated, so AES-256-GCM; the packet cipher also accepts a 16-byte key); 12-byte IV = `LE32(sequence) || 0x00*6 || 'C' || 'M'` (sequence halts
   at `2^32 - 1`). Host enforces active-permission check (`1 s`), bound source endpoint, token
   bucket (`200 pkt/s`, burst `40`), header check, `128`-packet replay window, and GCM tag.
 
@@ -642,7 +642,7 @@ Host (`sunshine/`):
 | `src/sds/tile_refiner.h/.cpp`, `tile_qoi.h/.cpp` | `SDTR` v1 `64x64` settle, BT.601 chroma-error check, QOI encoder & invalidation queue |
 | `src/sds/lossless_codec.*`, `lossless_hash.*`, `lossless_stream.*`, `lossless_gpu_{vulkan,d3d11,metal}.*`, `src_assets/linux/assets/shaders/vulkan/sds_lossless_encode.comp` | `SDLL`/`SDCU`/`SDLC` v1 codecs, hybrid GPU+SIMD (`AVX-512`/`AVX2`/`NEON`), Wayland DMA-BUF Vulkan import, `cursor_send_budget_t`, `CRC32C` & `BLAKE3` |
 | `src/sds/metrics.h/.cpp` | Non-blocking `1000 ms`-cached self-process CPU/GPU/RAM/VRAM sampler (`/sds/v1/metrics`) |
-| `src/sds/mic.h/.cpp`, `src/platform/linux/{mic_linux.cpp,mic_pipewire.cpp,mic_pipewire_frames.h,mic_sinks.h}`, `src/platform/windows/mic_wasapi.cpp` | AES-128-GCM UDP mic receiver, exclusive endpoint binding, replay/rate gates, jitter buffer, PipeWire / isolated PulseAudio `PA_STREAM_DONT_MOVE` / WASAPI sinks |
+| `src/sds/mic.h/.cpp`, `src/platform/linux/{mic_linux.cpp,mic_pipewire.cpp,mic_pipewire_frames.h,mic_sinks.h}`, `src/platform/windows/mic_wasapi.cpp` | AES-GCM (AES-256-GCM) UDP mic receiver, exclusive endpoint binding, replay/rate gates, jitter buffer, PipeWire / isolated PulseAudio `PA_STREAM_DONT_MOVE` / WASAPI sinks |
 | `src/video_packed444.h/.cpp`, `src_assets/linux/assets/shaders/opengl/ConvertYCoCgRPack*.frag` | Layout A1 `1.5W x 2H` P010 luma packing & VAAPI HEVC Main10 validation |
 | `src/platform/virtualhid_input.{h,cpp}`, `src/platform/linux/protocols/virtual-keyboard-unstable-v1.xml`, `src/platform/linux/{clipboard_wayland.cpp,clipboard_x11.cpp,clipboard_portal.cpp,xdnd_x11.cpp,wayland_display_mode.cpp,wayland_cursor.*,wayland_virtual_input.h,x11_display_mode.cpp,x11_virtual_input.h,vulkan_device_select.*,wlgrab.cpp,x11grab.cpp}` | Wayland `wlr-data-control`/X11/Portal clipboards, XDND v5, `zwlr_output_manager_v1` & XRandR CVT modes, `ext-image-copy-capture-v1` & X11 `SDCU` cursors, Vulkan DRM pinning, confined `wlr`/XTEST input (`src/platform/linux/protocols/virtual-keyboard-unstable-v1.xml`, `src/platform/virtualhid_input.{h,cpp}`) |
 | `src/nvhttp.cpp`, `src/confighttp.cpp`, `src/webui_auth.cpp`, `src/rtsp.cpp` | mTLS keep-alive revocation, pairing caps, `/serverinfo` & `/launch` SDS overrides, loopback Web UI, `sds_session` cookies, atomic login limiter, `X-CSRF-Token`, RTSP mic |
@@ -665,7 +665,7 @@ Protocol, Client & Installer (`moonlight-common-c/`, `moonlight-qt/`, `installer
 | # | Invariant | Automated Test Coverage |
 | --- | --- | --- |
 | S1 | `/sds/v1/*` returns `404` on plain HTTP (`47989`); `<sds*>` stripped on HTTP `/serverinfo` | `sunshine/tests/unit/sds/test_sds_http.cpp`, `test_nvhttp_https.cpp` |
-| S2 | PQ TLS 1.3 `X25519MLKEM768` enforced; TLS 1.2, classical ECDHE, unpaired certs & redirects rejected; zero HTTP fallback once paired | `sds-http-rs` (`src/http.rs`, `src/server.rs`, `tests/integration_tests.rs`), `tst_certpinning`, `tst_nvhttp`, `tst_sdsclient`, `installer` `probe` tests |
+| S2 | PQ TLS 1.3 (`MLKEM1024` / `X25519MLKEM768`, `TLS_AES_256_GCM_SHA384` only) enforced; TLS 1.2, classical ECDHE, unpaired certs & redirects rejected; zero HTTP fallback once paired | `sds-http-rs` (`src/http.rs`, `src/server.rs`, `tests/integration_tests.rs`), `tst_certpinning`, `tst_nvhttp`, `tst_sdsclient`, `installer` `probe` tests |
 | S3 | Live keep-alive revocation (`401` + close) & revocable worker `authority_t` on stream end / permission change | `test_nvhttp_verified_clients.cpp`, `test_sds_http.cpp`, `test_sds_module.cpp` |
 | S4 | Active stream (`409`), global switch (`404`), and per-endpoint permission (`403`) enforced | `test_sds_auth.cpp`, `test_sds_nvhttp_permissions.cpp`, `test_sds_lossless_nvhttp.cpp` |
 | S5 | Two-stage fair-share connection admission, IPv6 grouping, `2 s`/`5 s`/`10 s` transport deadlines, body/output/worker memory caps, `60 s` prep-command tree kill & Windows job containment | `sds-http-rs` (`http.rs`, `integration_tests.rs`), `test_sds_http.cpp`, `test_sds_worker.cpp`, `test_httpcommon.cpp`, `test_http_pairing.cpp`, `test_process.cpp`, `test_network.cpp` |
@@ -675,13 +675,31 @@ Protocol, Client & Installer (`moonlight-common-c/`, `moonlight-qt/`, `installer
 | S9 | No-overwrite `O_EXCL` (`name (n)`), cross-client upload/drop & unified `404` lazy-offer isolation, duplicate `complete` `409`, `staging_budget_t` (`64 MiB` floor), shared `1 GiB` client floor, single-shot picker, X11 clipboard-manager blocking & source-mutation `409` | `test_sds_files.cpp`, `test_sds_module.cpp`, `test_clipboard_x11.cpp`, `tst_downloaddir`, `tst_sdsclient`, `tst_controller`, `tst_filepicker` |
 | S10–S13 | Upload/drop shared concurrency & rate limits (`S12`), clipboard UTF-8/PNG IHDR checks (`S13`), global switch `404` / auth caps (`S10`–`S11`) | `test_sds_clipboard.cpp`, `test_sds_auth.cpp`, `tst_clipboard`, `tst_sdsclient` |
 | S14 | Received files non-executable; mandatory Windows `Zone.Identifier` (`ZoneId=3`) + macOS `com.apple.quarantine` xattr (and host-string `Text.PlainText` / `QmlNetworkPolicy` confinement) | `test_sds_fs.cpp`, `platform/windows/test_sds_fs.cpp`, `tst_downloaddir`, `tst_sdsclient` |
-| S15–S16 | `SdsMic` AES-128-GCM tag/AAD, `128`-pkt replay window, exclusive ping binding, `PA_STREAM_DONT_MOVE`, `200 pkt/s` cap, full stream-end teardown, simultaneous macOS mic | `sds_hardening_test.c`, `sds_mic_test.c`, `sds_mic_stream_test.c`, `test_sds_mic.cpp`, `test_sds_rtsp.cpp`, `test_sds_module.cpp`, `moonlight-mic-tests` |
+| S15–S16 | `SdsMic` AES-GCM tag/AAD, `128`-pkt replay window, exclusive ping binding, `PA_STREAM_DONT_MOVE`, `200 pkt/s` cap, full stream-end teardown, simultaneous macOS mic | `sds_hardening_test.c`, `sds_mic_test.c`, `sds_mic_stream_test.c`, `test_sds_mic.cpp`, `test_sds_rtsp.cpp`, `test_sds_module.cpp`, `moonlight-mic-tests` |
 | S17 | Lazy host image offers capped at `min(clipboard_image_max, 64 MiB)`, never staged, PNG-checked before pasteboard; lazy files enforce `1 GiB` floor & mandatory `X-SDS-File-Sha256` | `tst_sdsclient` (`lazyHostImageCappedAndAlwaysValidated`, `lazyFetchNeedsFileHashAndFreeSpace`), `tst_controller`, `tst_fileclipboard` |
 | S18 | `SDLL` frames mismatched to negotiated dimensions rejected before buffering; queue bounded (`4` / `64 MiB`); OOM drops frame & requests keyframe; Metal/Vulkan/D3D11 bounds & `3000 ms` grace + bounded keyframe desktop resize | `test_lossless_codec.cpp`, `test_metal_lossless.mm`, `test_vulkan_lossless.cpp`, `test_d3d11_lossless.cpp`, `test_lossless_dmabuf_hybrid.cpp`, `test_lossless_scroll_hashes.cpp`, `test_lossless_vulkan_select.cpp`, `test_video.cpp` |
 | S19–S20 | Host strings sanitized & rendered as `Text.PlainText`, `QmlNetworkPolicy` blocks remote URLs, zero external URLs (`S19`); shaders, `ModeSeven.ttf` & `gamecontrollerdb.txt` loaded only from `qrc:`/`:/data/`, QML & RHI pipeline caches disabled (`S20`) | `tst_qmlsafety`, `tst_startuphardening`, `tst_sourcepolicy`, `check-no-external-urls.sh` |
 | S21 | Hardened source-built `SDL3-3.4.22` & `sdl2-compat-2.32.74` with dynamic API compiled out (`@loader_path/libSDL3.dylib`-only lookup), 50-var bundle env scrub, `OPENSSL_INIT_NO_LOAD_CONFIG`, Metal-only Qt Quick, `qt.conf` plugin confinement, and direct + LaunchServices canary smoke | `tools/test_bundle_sdl_runtime.py`, `tst_startuphardening`, `tst_sourcepolicy`, `moonlight-qt/tests/smoke/macos-bundle-smoke.sh` |
 | S22 | `SDCU` hardware cursor accepted only when `clientCursor` enabled, `1..256` px BGRA8 + inside hotspot, drawn `<= 128` pt only while strictly inside stream window, `<= 16 ms` cursor update cadence | `test_wayland_cursor.cpp`, `tst_losslesscursor` / `test_metal_lossless.mm` |
 | S23–S24 | Physical-LAN-bound Wake-on-LAN (`WakePlan`, no `255.255.255.255` or non-LAN/VPN interfaces) + `AI_NUMERICHOST` + Keychain non-sync item (`S23`); dual Wayland/X11 switching, confined `zwlr_virtual_pointer_v1`/`zwp_virtual_keyboard_v1`, Wayland `zwlr_data_control_v1` `120 s` lazy clipboard & `/drops` inbox fallback, Packed `YCoCg-R` A1, `SDTR` `cs_validate_tiles`, self-process `/sds/v1/metrics` & `sds::build_info`, `SudoSecret` zeroization, Ed25519 fleet signing, & allowlist uninstaller (`S24`) | `sds_hardening_test.c`, `tst_lanpolicy`, `tst_streamsessionmanager`, `test_session_overrides_and_modes.cpp`, `test_sds_config.cpp`, `test_packed444.*`, `test_tile_refiner.cpp`, `test_metal_refinement.mm`, `test_sds_metrics.cpp`, `test_sds_build_info.cpp`, `tst_nvhttp`, `tst_preferences`, `tst_updatemanager`, `installer` Rust + bootstrap + `audit-pii` suites |
+
+## 12a. Cryptography (CNSA 2.0)
+
+Specification of what the merged code does (host: `sunshine/src/{crypto,nvhttp,httpcommon,rtsp,stream}.cpp`,
+`third-party/sds-http-rs/src/tls.rs`; client: `moonlight-qt/app/{backend/certpinning.cpp,backend/identitymanager.cpp,streaming/session.cpp}`,
+`moonlight-common-c/src/{RtspConnection,SdpGenerator,AudioStream,PlatformCrypto,SdsMic*}.c`; installer: `installer/src/{pqc,probe}.rs`).
+User-facing summary: [SECURITY.md](../SECURITY.md#cryptography-cnsa-20).
+
+* **Suite id:** `CNSA-2.0-MLKEM1024-X25519-MLDSA87-ED25519-SLHDSA256F-AES256GCM-SHA384` (also `sdsCnsa2Suite` in `/serverinfo`; `sdsCnsa2Required` reports `require_cnsa2`).
+* **TLS (`47984`, `47990`; Rust `rustls` + `aws-lc-rs`):** TLS 1.3 only, groups `MLKEM1024` and `X25519MLKEM768`, cipher suite `TLS13_AES_256_GCM_SHA384`, no tickets or resumption. The client (`CertPinning`, Qt/OpenSSL) sets the same groups and suite and aborts a handshake that is not TLS 1.3 with a 256-bit AES-GCM cipher; the installer `probe` uses the same provider and also proves that classical-only, TLS 1.2 and AES-128/ChaCha20 handshakes fail.
+* **Identities:** new host certificates are ECDSA P-384 signed with SHA-384 (`gen_cnsa2_tls_creds`); new client identities are P-384 / SHA-384 (`IdentityManager`). At startup the host keeps an existing EC key of 384 bits or more or RSA of 3072 bits or more; any other key (for example RSA-2048) logs a warning and keeps working, unless `require_cnsa2 = enabled`, in which case Sunshine refuses to start. Migration: delete the host certificate and key, restart, re-pair every client.
+* **Pairing:** the PIN challenge-response keeps the GameStream-compatible primitives (AES-128-ECB key from a salted SHA-256, SHA-256 signatures) and is not a CNSA 2.0 channel.
+* **Session key:** the Moonlight client draws 32 random bytes per session (`rikey`), always sets `requireCnsa2`, and refuses a non-Sunshine host or a stream without AES-256-GCM, encrypted RTSP, control, video and audio. The host accepts 16- or 32-byte `rikey`; with `require_cnsa2` it rejects 16 bytes and `corever < 1`. The AES variant follows the key length (32 bytes: AES-256-GCM).
+* **Channels:** RTSP (`rtspenc://`), control, video, audio and microphone use AES-GCM with the session key. Per-channel HKDF-SHA384 keys (`sds-stream-{control,video,audio,mic,rtsp}-v2`, salt = 4-byte `rikeyid`) are derived by the host only when the client sends `sdsChannelKdf=1` or `sdsKemCt`; the in-tree client sends neither, and the RTSP cipher always uses the session key. Audio uses a monotonic 64-bit big-endian counter (sent in front of each packet, IV = counter, two zero bytes, `'H' 'A'`) and the client enforces a 512-packet sliding replay window; the microphone uses the 128-packet host window above.
+* **Optional hybrid session KEM:** `sdsKemCt` = hex(ML-KEM-1024 ciphertext) `:` hex(X25519 ephemeral public key). The host decapsulates with an in-memory key pair (created once per process, never persisted); the shared secret is `HKDF-SHA384(ML-KEM ss || X25519 ss, salt "sds-cnsa2-hybrid-kem-v2", info "ML-KEM-1024+X25519")`, then combined with the `rikey` through `HKDF-SHA384(salt "sds-cnsa2-session-kem-v2", info = rikey hex)` into the new 32-byte session key. An invalid ciphertext rejects the launch.
+* **Optional signed manifest:** with `/serverinfo?sdsPqcManifest=1` the host adds `sdsPqcCertSha384`, `sdsPqcKemPk`, `sdsPqcSigPk`, `sdsSlhDsaPk`, `sdsPqcHybridSig` (ML-DSA-87 + Ed25519, both must verify; domain `sds-cnsa2-hybrid-sig-v2`) and `sdsPqcSlhSig` (SLH-DSA-SHA2-256f, context `sds-cnsa2-root-v2`) over `suite:cert_sha384:kem_pk:sig_pk:slh_pk`. The in-tree client does not request it. `sds-installer` (`pqc.rs`) verifies its own signed pairing manifest (epoch anti-downgrade, host id, certificate SHA-384, pinned SLH-DSA root and hybrid key) and signed release manifests with the same primitives.
+* **OpenSSL < 3.5:** no ML-KEM, ML-DSA, SLH-DSA or signature context strings; the host's optional primitives fail closed (no key pair, no manifest, `sdsKemCt` rejected). TLS key exchange is unaffected (`aws-lc-rs`).
+* **Known gap:** `sds::mic::session_t::start()` accepts only a 16-byte key while the client sends microphone packets under the 32-byte key, so microphone passthrough does not start in a 32-byte-key session.
 
 ## 13. Revision log
 
@@ -691,3 +709,4 @@ Protocol, Client & Installer (`moonlight-common-c/`, `moonlight-qt/`, `installer
 * **`2026-12-04` (Display Backend Switching):** Added dual headless Wayland (`labwc` + `wlr` DMA-BUF, default) + X11 (`:97` `dummy`, fallback) virtual Linux host support: `host_display_backend`, `<sdsDisplayBackends>`, `<sdsDefaultDisplayBackend>`, `/launch`/`/resume` `sdsDisplayBackend`, `zwlr_output_manager_v1` resize/revert, `zwlr_data_control_v1` Wayland clipboard/`file_clipboard`, private `zwlr_virtual_pointer_v1`/`zwp_virtual_keyboard_v1` input (no `/dev/uinput`), Moonlight per-host `Display Backend (Linux)` selector (shown only for Linux dual-backend hosts), and `sds-installer` `linux-virtual-wayland` + dual-display option.
 * **`2026-12-08` (Hardening, Wayland Zero-Copy, Focus & Fleet Update Sync):** Synced Sunshine PR #6/#8/#10/#11 + Wave 1/4 fixes (two-stage fair-share admission, IPv6 grouping, Web UI `sds_session` & atomic login limiter, `host_state_mutex`, `60 s` prep-command tree kill, `staging_budget_t`/`64 MiB` floor, unified `404` lazy-offer isolation, production `mic::sink_available()` probe, runtime `SUNSHINE_ASSETS_DIR` override & FreeBSD `KERN_PROC_PATHNAME` build-info lookup, Wayland DMA-BUF zero-copy `SDLL` & `ext-image-copy-capture-v1` `SDCU`, `VK_EXT_physical_device_drm` GPU pinning, paired `<sdsBuildCommit>`/`<sdsBuildVersion>` telemetry, 6 updated upstream CI workflows), Moonlight PR #5/#8/#10/#11 + Wave 1/4 fixes (`StartupHardening` 50-var env scrub, `QmlNetworkPolicy`, `WakePlan`, `StreamWindowLaunch` UUID argv, focus-gated clipboard, single-shot `FilePickerGate`, mandatory `X-SDS-File-Sha256` & shared `1 GiB` floor, client SDLL/cursor bounds, `MOONLIGHT_CONTROL_PIPE=1` `FOCUS` & titles, `StreamSessionManager` host-metrics stall watchdog & kill escalation, `SessionQuitFilter`, `AVAudioEngine` App Nap/VPIO-fallback/route-change resilience, `FleetUpdateDialog`/`UpdateManager` elide & `--dest-app`, v6.3.0 UI `buildCommit` display, hardened source-built `SDL3`/`sdl2-compat` passing `macos-bundle-smoke.sh`), and `sds-installer` signed fleet-update orchestrator + stale drop-in cleanup + `profiles/windows-host/` multi-controller firewall & SDDL hardening.
 * **`2026-12-09` (Dynamic Resolution Adaptation, UI Mutual Exclusivity & Patch Version Bump):** Added `<sdsStreamWidth>`/`<sdsStreamHeight>` negotiated stream dimensions on `/launch` & `/resume`, multi-head/multi-GPU `output_name` & `sdsCaptureAdapter` target output selection in Wayland/X11 mode switchers, Windows `sdsMatchRes`/`sdsRevertRes` session override integration, `SDTR` Wayland VRAM sidecar BGRA8 readback & aspect-preserving bilinear rescaling on mismatched capture/stream sizes, client bounded dynamic `SDLL` keyframe desktop resize (`64..7680x4320`) across all 4 renderers + `Session`/`SdlInputHandler`, even-dimension normalization, strict UI mutual exclusivity with explicit override notices & per-PC override badges (`SettingsView.qml` & `PcView.qml`), and patch version bumps (`Moonlight v6.3.2`, `sds-installer v0.1.1`, `sds-http-rs v0.1.1`).
+* **`2026-12-13` (CNSA 2.0 documentation):** Rewrote the crypto claims to match the merged code: `MLKEM1024` / `X25519MLKEM768` with `TLS_AES_256_GCM_SHA384` only, ECDSA P-384 identities, AES-256-GCM streams with 32-byte session keys, optional `require_cnsa2` (default disabled), optional ML-KEM-1024 + X25519 session KEM and ML-DSA-87 + Ed25519 / SLH-DSA-SHA2-256f signed manifest, OpenSSL < 3.5 fail-closed behaviour, and the RSA-2048 to P-384 migration (section 12a, `SECURITY.md`).

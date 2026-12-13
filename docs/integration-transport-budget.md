@@ -10,7 +10,7 @@ queue and retain memory independently of queued job count.
 Originally (`2026-11-22`), narrow admission and lifetime hooks were added to the C++
 `Simple-Web-Server` adapter. Subsequently, `Simple-Web-Server` was completely removed and replaced
 in-tree by **`sunshine/third-party/sds-http-rs`** (`tokio` multi-threaded runtime + `rustls 0.23`
-(`>= 0.23.25`, locked `0.23.46`) + `aws-lc-rs` + `httparse`), which implements strict post-quantum TLS 1.3 (`X25519MLKEM768` only,
+(`>= 0.23.25`, locked `0.23.46`) + `aws-lc-rs` + `httparse`), which implements strict post-quantum TLS 1.3 (`MLKEM1024` / `X25519MLKEM768` and `TLS_AES_256_GCM_SHA384` only,
 zero session resumption), single-deadline header reads, and raw HTTP `101 Switching Protocols`
 stream upgrades while preserving and enforcing the exact C++ `sds::http::transport_budget_t`
 four-layer admission contract below.
@@ -81,7 +81,7 @@ default `128 MiB` per-client byte limit.
 ## Automated Regression Coverage
 
 * **`sunshine/third-party/sds-http-rs` (`cargo test`, `20` tests):** Unit (`8`) and loopback mTLS integration (`12`) tests
-  covering PQ `X25519MLKEM768` enforcement, classical KEX & TLS 1.2 rejection, slowloris single
+  covering PQ `MLKEM1024`/`X25519MLKEM768` + `TLS_AES_256_GCM_SHA384` enforcement, classical KEX & TLS 1.2 rejection, slowloris single
   deadline, `2 s` handshake/first-byte deadline, `10 s` pre-auth lifetime & eviction, parked responses
   outliving `timeout_content` + peer EOF, IPv6 link-local scope preservation, NUL/bare-LF/`obs-fold`/`Transfer-Encoding`/duplicate-`Host` framing rejection,
   keep-alive lease release, and `101 Switching Protocols` bidirectional upgrade backpressure + early close.

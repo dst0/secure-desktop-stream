@@ -5,13 +5,13 @@ Post-quantum hardened remote desktop streaming umbrella monorepo combining a sec
 ## Architecture: 1 Controller -> N Managed Hosts
 
 ```text
-+-----------------------------------+          47984/tcp (PQ mTLS 1.3: X25519MLKEM768)
++-----------------------------------+          47984/tcp (PQ mTLS 1.3: MLKEM1024/768)
 |      Controller (Client)          | <==============================================> +-----------------------------------+
 |  Moonlight Secure Desktop (Qt6)   |  Control, Capabilities, Clipboard, File Xfer     |     Managed Host (Server)         |
 |  - Strict TLS cert pinning        |                                                  |     Hardened Sunshine             |
 |  - Keychain / OS secret storage   |  48010/tcp (rtspenc://) + 47998-48002/udp        |     - Linux Virtual Wayland       |
 |  - Hardware Metal / YCoCg-R 4:4:4 | <==============================================> |     - Linux Virtual/Physical X11  |
-|  - Mic passthrough (48002/udp)    |  AES-128-GCM Video, Audio, Input, Mic            |     - Windows Host                |
+|  - Mic passthrough (48002/udp)    |  AES-256-GCM Video, Audio, Input, Mic            |     - Windows Host                |
 +-----------------------------------+                                                  +-----------------------------------+
                   |                                                                                      ^
                   +------ PQ SSH Tunnel (127.0.0.1:ephemeral -> 127.0.0.1:47990) ------------------------+
@@ -21,12 +21,12 @@ Post-quantum hardened remote desktop streaming umbrella monorepo combining a sec
 ## Key Capabilities & Hardening
 
 - **Post-Quantum Transport & Fail-Closed Security:**
-  - Enforces **TLS 1.3 with `X25519MLKEM768`** for paired HTTPS (`47984/tcp`), rejecting TLS 1.2 and classical-only key exchange.
-  - Fail-closed **`rtspenc://`** control negotiation and mandatory encrypted streams (`ENCFLG_ALL`, `lan_encryption_mode = 2`, `wan_encryption_mode = 2`).
+  - Enforces **TLS 1.3 with `MLKEM1024` or `X25519MLKEM768`** and the single cipher suite `TLS_AES_256_GCM_SHA384` for paired HTTPS (`47984/tcp`), rejecting TLS 1.2, classical-only key exchange, AES-128-GCM and ChaCha20-Poly1305.
+  - Fail-closed **`rtspenc://`** control negotiation and mandatory encrypted streams (`ENCFLG_ALL`, `lan_encryption_mode = 2`, `wan_encryption_mode = 2`) with **AES-256-GCM** and 32-byte session keys (CNSA 2.0). New host and client certificates are **ECDSA P-384 / SHA-384**; optional `require_cnsa2 = enabled` (default: disabled) makes the host refuse weaker certificates, 16-byte keys and plaintext RTSP. The host also implements an optional hybrid **ML-KEM-1024 + X25519** session KEM and an **ML-DSA-87 + Ed25519** / **SLH-DSA-SHA2-256f** signed `serverinfo` manifest (OpenSSL 3.5+, fail-closed otherwise). See [SECURITY.md](SECURITY.md#cryptography-cnsa-20); an existing RSA-2048 host certificate needs the P-384 migration described there.
   - Removes STUN/NAT64 probes (`ipv4only.arpa`), disables UPnP and mDNS advertisement, binds the Sunshine Web UI strictly to `127.0.0.1:47990` with CSRF enforcement, and closes `47989/tcp` after pairing.
   - Strict client certificate pinning without plaintext HTTP fallback, UUID/SHA-256 path containment, `0700` staging, and non-synchronizable Keychain secrets on macOS.
 - **Memory-Safe Rust HTTP/TLS Layer (`sds-http-rs`) & Rust Installer (`sds-installer`):**
-  - Replaces legacy C++ `Simple-Web-Server` with an in-tree `tokio` + `rustls`/`aws-lc-rs` (`X25519MLKEM768`) + `httparse` backend (`sunshine/third-party/sds-http-rs`, see [Branch Sync Guide](docs/SYNCING-BRANCHES.md)).
+  - Replaces legacy C++ `Simple-Web-Server` with an in-tree `tokio` + `rustls`/`aws-lc-rs` (`MLKEM1024`/`X25519MLKEM768`, `TLS_AES_256_GCM_SHA384`) + `httparse` backend (`sunshine/third-party/sds-http-rs`, see [Branch Sync Guide](docs/SYNCING-BRANCHES.md)).
 - **High-Fidelity Streaming & Color:**
   - Supports **hardware-packed `YCoCg-R` 4:4:4 over 10-bit `P010` HEVC Main10** (VAAPI on AMD/Intel Linux -> Apple M4 VideoToolbox + Metal unpack, avoiding 4:2:0 subpixel chroma smear), **true bit-exact SDLL v1 lossless video mode** (delta-tile + GPU/CPU lossless transport over TLS 1.3 with Metal/Vulkan/D3D11/SDL decoders and UDP/HTTPS stats telemetry), **per-PC adaptive dirty-tile lossless QOI refinement** (high-FPS hardware 4:2:0 video paired with lossless RGB refinement of settled UI/text tiles over mTLS), **host GPU/encoder selection** (`<sdsAdapters>`, `<sdsEncoders>`, `software` 4:4:4 fallback), and **dynamic native host resolution** (`XRandR` + rootless `Xorg + dummy` up to `4096x4096`).
 - **Interactive Desktop Features (Opt-In Per Client):**
