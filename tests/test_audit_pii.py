@@ -173,13 +173,13 @@ class AuditPiiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             self._init_repo(repo)
-            secret_token = "host-alpha-private-slug"
-            (repo / "doc.md").write_text(f"connect to {secret_token}\n", encoding="utf-8")
+            synthetic_label = "host-alpha-private-slug"
+            (repo / "doc.md").write_text(f"connect to {synthetic_label}\n", encoding="utf-8")
             self._git(repo, ["add", "doc.md"])
             self._git(repo, ["commit", "-m", "doc"], CLEAN_AUTHOR_ENV)
 
             rules_b64 = base64.b64encode(
-                json.dumps([{"id": "synthetic-host", "pattern": secret_token}]).encode("utf-8")
+                json.dumps([{"id": "synthetic-host", "pattern": synthetic_label}]).encode("utf-8")
             ).decode("ascii")
             res = self._run_audit(
                 repo,
@@ -188,8 +188,8 @@ class AuditPiiTests(unittest.TestCase):
             )
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("[private-rule:synthetic-host] redacted match", res.stderr)
-            self.assertNotIn(secret_token, res.stdout)
-            self.assertNotIn(secret_token, res.stderr)
+            self.assertNotIn(synthetic_label, res.stdout)
+            self.assertNotIn(synthetic_label, res.stderr)
 
     def test_base_sha_limits_scope_to_downstream_delta(self) -> None:
         with tempfile.TemporaryDirectory() as td:

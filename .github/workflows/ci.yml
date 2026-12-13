@@ -129,3 +129,30 @@ jobs:
       - name: Run macOS SDL bundle hardening tests
         if: runner.os == 'macOS'
         run: python3 -m unittest tools/test_bundle_sdl_runtime.py -v
+
+  installer-audit:
+    name: Installer dependency audit (cargo-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo-audit binary
+        id: cargo-audit-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-0.22.1-${{ runner.os }}
+
+      - name: Install cargo-audit
+        if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --version 0.22.1 cargo-audit
+
+      # Fails on vulnerabilities, unsound/yanked/unmaintained crates. Accepted exceptions
+      # (advisory id, reason, link) live in installer/.cargo/audit.toml.
+      - name: Audit Cargo.lock
+        working-directory: installer
+        run: cargo audit --deny warnings
