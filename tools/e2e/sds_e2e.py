@@ -22,6 +22,16 @@ from pathlib import Path
 TEST_DEVICE_PREFIX = "sds-e2e-"
 HERE = Path(__file__).resolve().parent
 QSI_DEFAULT = Path(os.environ.get("SDS_E2E_QSI", HERE / "qsettings-ini" / "build" / "qsettings-ini"))
+PBSNAP_DEFAULT = HERE / "pbsnap" / "build" / "pbsnap"
+
+
+def pbsnap_tool(cfg: dict) -> Path:
+    """The pasteboard snapshot tool: hosts.json "pbsnap", else the build in tools/e2e/pbsnap/build."""
+    tool = Path(os.path.expanduser(cfg.get("pbsnap", str(PBSNAP_DEFAULT))))
+    if not tool.exists():
+        raise FileNotFoundError(f"{tool} is missing; build it with: swiftc -O -o {PBSNAP_DEFAULT} "
+                                f"{HERE / 'pbsnap' / 'pbsnap.swift'}")
+    return tool
 
 
 # ---------- pure helpers (unit-tested) ----------

@@ -44,11 +44,19 @@ has exited; test files are deleted on both sides afterwards.
 
 ## Running
 
-Build the settings helper once (Homebrew Qt 6):
+Build the two helpers once: the settings helper (Homebrew Qt 6) and `pbsnap`, which snapshots
+every item and type of the client's pasteboard before a run and restores it after the client exits:
 
 ```bash
 (cd tools/e2e/qsettings-ini && mkdir -p build && cd build && qmake6 .. && make)
 ```
+
+```bash
+mkdir -p tools/e2e/pbsnap/build && swiftc -O -o tools/e2e/pbsnap/build/pbsnap tools/e2e/pbsnap/pbsnap.swift
+```
+
+`tools/e2e/pbsnap/test-pbsnap.sh` checks the round trip on a private named pasteboard; it never
+touches the general one. A run refuses to start without `pbsnap`.
 
 The client's screen must be unlocked for F5/F6: clipboard sync only runs while the stream window
 has focus, so on a locked screen the run reports them as SKIP (attended).
