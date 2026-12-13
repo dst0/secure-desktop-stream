@@ -13,6 +13,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import sds_e2e
 from sds_e2e import Client, Host, Report, parse_log_events
 
 DOWNLOADS = Path.home() / "Downloads" / "Moonlight"
@@ -217,7 +218,7 @@ def end_session(host: Host, client: Client, proc: subprocess.Popen, offset: int,
 def run(host: Host, client: Client, cfg: dict) -> Report:
     rep = Report(host.name)
     address = host.cfg["address"]
-    pbsnap = cfg["pbsnap"]
+    pbsnap = str(sds_e2e.pbsnap_tool(cfg))  # fail before any client launch if it is missing
     for p in client.folder.glob("Moonlight-*.log"):
         p.unlink()
     run_pairing_and_backends(host, client, cfg, rep)

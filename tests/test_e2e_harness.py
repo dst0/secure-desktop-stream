@@ -197,6 +197,21 @@ class LogParsingTests(unittest.TestCase):
         self.assertFalse(sds_e2e_run.video_stats("no stats here")["present"])
 
 
+class ToolPathTests(unittest.TestCase):
+    def test_pbsnap_defaults_to_the_build_next_to_its_source(self):
+        self.assertTrue((sds_e2e.HERE / "pbsnap" / "pbsnap.swift").exists())
+        self.assertEqual(sds_e2e.PBSNAP_DEFAULT, sds_e2e.HERE / "pbsnap" / "build" / "pbsnap")
+
+    def test_missing_pbsnap_fails_before_any_launch_with_the_build_command(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(FileNotFoundError) as cm:
+                sds_e2e.pbsnap_tool({"pbsnap": os.path.join(d, "absent")})
+            self.assertIn("swiftc", str(cm.exception))
+            present = os.path.join(d, "pbsnap")
+            open(present, "w").close()
+            self.assertEqual(str(sds_e2e.pbsnap_tool({"pbsnap": present})), present)
+
+
 class ReportTests(unittest.TestCase):
     def test_report_fails_when_any_flow_fails(self):
         rep = sds_e2e.Report("h")
