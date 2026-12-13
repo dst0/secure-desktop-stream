@@ -22,11 +22,10 @@ fips205 = "0.5"
 flate2 = "1.1"
 hex = "0.4"
 iced = { version = "0.13.1", default-features = false, features = ["tiny-skia", "tokio", "auto-detect-theme", "fira-sans", "advanced"] }
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = "0.30"
+crossterm = "0.29"
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 rustls = { version = "0.23.25", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-rustls-pemfile = "2.2"
 rustls-pki-types = "1.11"
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 serde = { version = "1.0", features = ["derive"] }

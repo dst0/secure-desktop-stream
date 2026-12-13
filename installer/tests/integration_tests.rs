@@ -1086,6 +1086,14 @@ fn native_tui_renders_all_tabs_masks_passwords_and_shows_confirm() {
     assert!(modal_text.contains("Install SDS Client cleanly"));
 }
 
+/// Fresh random bytes for per-test nonces and salts. Neither is secret; drawing them from the
+/// system RNG keeps the tests from baking a fixed value into the sources.
+fn random_test_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    aws_lc_rs::rand::fill(&mut out).expect("system RNG available");
+    out
+}
+
 fn buffer_to_string(terminal: &Terminal<TestBackend>) -> String {
     let buf = terminal.backend().buffer();
     let mut out = String::new();
@@ -5309,7 +5317,7 @@ fn cnsa2_hybrid_kem_hybrid_sig_slh_dsa_aes256_and_antidowngrade() {
     let bad_ss = host_kem.decapsulate(&bad_ct).unwrap();
     assert_ne!(bad_ss.as_slice(), host_ss.as_slice());
 
-    let stream_keys = derive_session_stream_keys(&host_ss, b"session-salt-01").unwrap();
+    let stream_keys = derive_session_stream_keys(&host_ss, &random_test_bytes::<16>()).unwrap();
     assert_ne!(
         stream_keys.control_key.as_slice(),
         stream_keys.video_key.as_slice()
@@ -5320,7 +5328,7 @@ fn cnsa2_hybrid_kem_hybrid_sig_slh_dsa_aes256_and_antidowngrade() {
     );
 
     // 2. AES-256-GCM seal / open + tamper rejection
-    let nonce = [0x11u8; 12];
+    let nonce = random_test_bytes::<12>();
     let aad = b"cnsa2-frame-aad";
     let sealed = aes256_gcm_seal(&stream_keys.video_key, &nonce, aad, b"frame-payload").unwrap();
     let opened = aes256_gcm_open(&stream_keys.video_key, &nonce, aad, &sealed).unwrap();
@@ -5888,7 +5896,7 @@ int main(int argc, char **argv) {
     assert_eq!(ss2.len(), 32);
 
     // 6. Rust AES-256-GCM seal -> C++ OpenSSL 4.1.0 decrypt
-    let nonce = [0x42u8; 12];
+    let nonce = random_test_bytes::<12>();
     let aad = b"cnsa2-aad-interop";
     let sealed = aes256_gcm_seal(&rust_ss, &nonce, aad, msg).unwrap();
     let gcm_out = std::process::Command::new(&bin_path)

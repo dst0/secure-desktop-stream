@@ -1,0 +1,40 @@
+# cargo-audit configuration, used by the "Dependency audit" job in .github/workflows/ci.yml
+# (`cargo audit --deny warnings`, run from installer/). Any advisory that is not listed here
+# fails CI: vulnerabilities, unsound and yanked crates, and new unmaintained crates.
+#
+# Every ignore below needs: the advisory id, the reason it cannot be fixed now, and the link.
+# Re-check the list whenever iced is upgraded (all entries are transitive dependencies of the
+# GUI toolkit iced 0.13.x) and delete entries that no longer apply.
+
+[advisories]
+ignore = [
+    # instant 0.1.13 - unmaintained. Transitive via iced_futures -> wasm-timer (wasm targets only
+    # in practice). No maintained replacement is reachable without moving off iced 0.13.
+    # https://rustsec.org/advisories/RUSTSEC-2024-0384
+    "RUSTSEC-2024-0384",
+
+    # pin-utils 0.1.1 - unmaintained. Transitive via iced_futures -> wasm-timer. The functionality
+    # lives in core::pin; removal needs an iced upgrade.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0441
+    "RUSTSEC-2026-0441",
+
+    # rustybuzz 0.14.1 - unmaintained. Transitive via iced -> cosmic-text 0.12 (text shaping).
+    # Needs a cosmic-text/iced upgrade.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0206
+    "RUSTSEC-2026-0206",
+
+    # ttf-parser 0.20.0, 0.21.1 and 0.25.1 - unmaintained. Transitive via cosmic-text/fontdb
+    # (0.20, 0.21) and ab_glyph/winit's sctk-adwaita (0.25). Fonts bundled with the installer
+    # are fixed (fira-sans), no untrusted font files are parsed.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0192
+    "RUSTSEC-2026-0192",
+
+    # zbus_names 3.0.0, zvariant 4.2.0, zvariant_derive 4.2.0 - unmaintained. Transitive via
+    # iced_core -> dark-light -> zbus 4.4 (desktop light/dark theme detection on Linux).
+    # https://rustsec.org/advisories/RUSTSEC-2026-0371
+    "RUSTSEC-2026-0371",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0370
+    "RUSTSEC-2026-0370",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0372
+    "RUSTSEC-2026-0372",
+]
