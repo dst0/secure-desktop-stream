@@ -4890,9 +4890,13 @@ fn verify_signed_pairing_manifest_if_configured(
         .as_deref()
         .ok_or_else(|| "PQC pairing requires pairing_policy_path".to_string())?;
 
+    const MAX_PQC_JSON_BYTES: usize = 1024 * 1024;
     let manifest_bytes =
-        fs::read(manifest_path).map_err(|e| format!("read pairing manifest: {e}"))?;
-    let policy_bytes = fs::read(policy_path).map_err(|e| format!("read pairing policy: {e}"))?;
+        crate::archive::read_bounded_regular_file(Path::new(manifest_path), MAX_PQC_JSON_BYTES)
+            .map_err(|e| format!("read pairing manifest: {e}"))?;
+    let policy_bytes =
+        crate::archive::read_bounded_regular_file(Path::new(policy_path), MAX_PQC_JSON_BYTES)
+            .map_err(|e| format!("read pairing policy: {e}"))?;
     let signed: SignedPairingManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| format!("parse pairing manifest: {e}"))?;
     let policy_file: PinnedPairingPolicyFile =

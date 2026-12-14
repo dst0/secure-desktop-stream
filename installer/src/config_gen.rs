@@ -1022,6 +1022,7 @@ fn render_sunshine_conf(
     }
     out.push_str("lan_encryption_mode = 2\n");
     out.push_str("wan_encryption_mode = 2\n");
+    out.push_str("require_cnsa2 = enabled\n");
     out.push_str("upnp = disabled\n");
     out.push_str("mdns_advertise = disabled\n");
     out.push_str("sds_default_permissions =\n");

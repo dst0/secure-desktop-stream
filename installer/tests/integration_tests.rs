@@ -578,6 +578,7 @@ fn config_generator_enforces_hardening_and_systemd_privileges_split() {
         assert!(conf.contains("origin_web_ui_allowed = pc"));
         assert!(conf.contains("lan_encryption_mode = 2"));
         assert!(conf.contains("wan_encryption_mode = 2"));
+        assert!(conf.contains("require_cnsa2 = enabled"));
         assert!(conf.contains("upnp = disabled"));
         assert!(conf.contains("mdns_advertise = disabled"));
         assert!(conf.contains("sds_default_permissions ="));
