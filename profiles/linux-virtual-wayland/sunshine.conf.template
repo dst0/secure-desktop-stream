@@ -4,6 +4,7 @@
 origin_web_ui_allowed = pc
 lan_encryption_mode = 2
 wan_encryption_mode = 2
+require_cnsa2 = enabled
 upnp = disabled
 mdns_advertise = disabled
 sds_default_permissions =

@@ -379,7 +379,10 @@ pub fn pqc_manifest_required_from_env() -> bool {
     )
 }
 
-fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ArchiveError> {
+pub(crate) fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ArchiveError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(ArchiveError::SymlinkForbidden(path.display().to_string()));
@@ -397,6 +400,20 @@ fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, A
         });
     }
     let mut f = File::open(path)?;
+    let opened_meta = f.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(ArchiveError::InvalidManifest(format!(
+            "not a regular file: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened_meta.dev(), opened_meta.ino()) != (meta.dev(), meta.ino()) {
+            return Err(ArchiveError::SymlinkForbidden(path.display().to_string()));
+        }
+    }
     let mut buf = Vec::with_capacity(meta.len() as usize);
     (&mut f)
         .take((max_bytes + 1) as u64)
@@ -1170,4 +1187,35 @@ pub async fn download_https_verified(
     let size = verify_archive_file(&tmp_path, &expected, max_bytes)?;
     tmp.persist(dest).map_err(|e| ArchiveError::Io(e.error))?;
     Ok(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_regular_file_rejects_oversized_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ok_path = dir.path().join("small.json");
+        fs::write(&ok_path, b"{\"ok\":true}").expect("write small");
+        let got = read_bounded_regular_file(&ok_path, 64).expect("read small");
+        assert_eq!(got, b"{\"ok\":true}");
+
+        let big_path = dir.path().join("big.json");
+        fs::write(&big_path, vec![b'a'; 128]).expect("write big");
+        assert!(matches!(
+            read_bounded_regular_file(&big_path, 64),
+            Err(ArchiveError::SizeLimitExceeded { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&ok_path, &link_path).expect("symlink");
+            assert!(matches!(
+                read_bounded_regular_file(&link_path, 64),
+                Err(ArchiveError::SymlinkForbidden(_))
+            ));
+        }
+    }
 }

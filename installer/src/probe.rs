@@ -912,7 +912,8 @@ pub async fn probe_host(req: &HostProbeRequest) -> Result<HostProbeReport, Strin
     if let Some(ref e) = weak.error_note {
         notes.push(format!("Weak-cipher negative probe: {e}"));
     }
-    let weak_cipher_rejected = !weak.handshake_completed && !weak.server_sig_verified;
+    let weak_cipher_rejected =
+        weak.tls_handshake_rejected && !weak.handshake_completed && !weak.server_sig_verified;
     if weak_cipher_rejected {
         findings.push(ProbeFinding {
             severity: "ok".into(),
@@ -1244,6 +1245,7 @@ mod tests {
         assert!(!rep.pq_tls13_ok);
         assert!(!rep.classical_kex_rejected);
         assert!(!rep.tls12_rejected);
+        assert!(!rep.weak_cipher_rejected);
         assert_eq!(rep.verdict, HostProbeVerdict::InsecureConfiguration);
 
         server_task.abort();
