@@ -66,6 +66,10 @@ impl From<ProfileArg> for HostProfileKind {
     }
 }
 
+fn resolve_require_cnsa2(_require_cnsa2: bool, no_require_cnsa2: bool) -> bool {
+    !no_require_cnsa2
+}
+
 fn resolve_dual_display(
     profile: HostProfileKind,
     dual_display: bool,
@@ -322,6 +326,10 @@ pub enum Commands {
         dual_display: bool,
         #[arg(long, conflicts_with = "dual_display")]
         no_dual_display: bool,
+        #[arg(long, conflicts_with = "no_require_cnsa2")]
+        require_cnsa2: bool,
+        #[arg(long, conflicts_with = "require_cnsa2")]
+        no_require_cnsa2: bool,
         #[arg(long, value_enum, default_value = "allow-sudo")]
         desktop_privileges: DesktopPrivilegesArg,
         #[arg(long)]
@@ -395,6 +403,10 @@ pub enum Commands {
         dual_display: bool,
         #[arg(long, conflicts_with = "dual_display")]
         no_dual_display: bool,
+        #[arg(long, conflicts_with = "no_require_cnsa2")]
+        require_cnsa2: bool,
+        #[arg(long, conflicts_with = "require_cnsa2")]
+        no_require_cnsa2: bool,
         #[arg(long)]
         archive: Option<String>,
         #[arg(long)]
@@ -442,6 +454,10 @@ pub enum Commands {
         dual_display: bool,
         #[arg(long, conflicts_with = "dual_display")]
         no_dual_display: bool,
+        #[arg(long, conflicts_with = "no_require_cnsa2")]
+        require_cnsa2: bool,
+        #[arg(long, conflicts_with = "require_cnsa2")]
+        no_require_cnsa2: bool,
         #[arg(long)]
         archive: Option<String>,
         #[arg(long)]
@@ -952,6 +968,8 @@ pub fn run_cli_status(cli: Cli) -> u8 {
             no_mic,
             dual_display,
             no_dual_display,
+            require_cnsa2,
+            no_require_cnsa2,
             desktop_privileges,
             out,
         } => {
@@ -972,6 +990,7 @@ pub fn run_cli_status(cli: Cli) -> u8 {
                 enable_dual_display: resolve_dual_display(profile, dual_display, no_dual_display),
                 desktop_privileges: desktop_privileges.into(),
                 firewall_backend: firewall.into(),
+                require_cnsa2: resolve_require_cnsa2(require_cnsa2, no_require_cnsa2),
                 install_dir: None,
             };
             match generate_host_bundle(&params) {
@@ -1111,6 +1130,8 @@ pub fn run_cli_status(cli: Cli) -> u8 {
             desktop_privileges,
             dual_display,
             no_dual_display,
+            require_cnsa2,
+            no_require_cnsa2,
             archive,
             sha256,
             from_source,
@@ -1150,6 +1171,7 @@ pub fn run_cli_status(cli: Cli) -> u8 {
                     ),
                     desktop_privileges: desktop_privileges.into(),
                     firewall_backend: firewall.into(),
+                    require_cnsa2: resolve_require_cnsa2(require_cnsa2, no_require_cnsa2),
                     install_dir: None,
                 },
                 archive_path: archive,
@@ -1227,6 +1249,8 @@ pub fn run_cli_status(cli: Cli) -> u8 {
             desktop_privileges,
             dual_display,
             no_dual_display,
+            require_cnsa2,
+            no_require_cnsa2,
             archive,
             sha256,
             no_require_pq_ssh,
@@ -1270,6 +1294,7 @@ pub fn run_cli_status(cli: Cli) -> u8 {
                     ),
                     desktop_privileges: desktop_privileges.into(),
                     firewall_backend: firewall.into(),
+                    require_cnsa2: resolve_require_cnsa2(require_cnsa2, no_require_cnsa2),
                     install_dir: None,
                 },
                 archive_path: archive,

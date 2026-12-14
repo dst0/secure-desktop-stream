@@ -570,6 +570,7 @@ fn config_generator_enforces_hardening_and_systemd_privileges_split() {
             enable_dual_display: profile.default_dual_display(),
             desktop_privileges: DesktopPrivilegeMode::AllowSudo,
             firewall_backend: FirewallBackend::Auto,
+            require_cnsa2: true,
             install_dir: None,
         })
         .unwrap();
@@ -636,6 +637,7 @@ fn config_generator_enforces_hardening_and_systemd_privileges_split() {
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::NoNewPrivileges,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: None,
     })
     .unwrap();
@@ -697,6 +699,7 @@ fn config_generator_enforces_hardening_and_systemd_privileges_split() {
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Ufw,
+        require_cnsa2: true,
         install_dir: None,
     })
     .is_err());
@@ -1476,6 +1479,7 @@ async fn allow_sudo_clears_stale_nnp_dropin_and_plans_cleanup() {
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: None,
     };
 
@@ -1603,6 +1607,7 @@ fn config_gen_virtual_x11_includes_display_audio_dropin_user_dirs_and_preserve_f
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: None,
     })
     .unwrap();
@@ -1692,6 +1697,7 @@ async fn install_host_local_rejects_windows_from_source_and_cross_os_apply() {
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Windows,
+        require_cnsa2: true,
         install_dir: None,
     };
 
@@ -1760,6 +1766,7 @@ async fn install_host_local_rejects_windows_from_source_and_cross_os_apply() {
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: None,
     };
     let dry = install_host_local(
@@ -1807,6 +1814,7 @@ async fn deploy_host_ssh_dry_run_with_archive_plans_remote_install_to_opt() {
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: None,
     };
     let res = deploy_host_ssh(
@@ -2344,6 +2352,7 @@ fn virtual_wayland_and_dual_display_bundles_and_packages_work() {
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: None,
     })
     .unwrap();
@@ -2381,6 +2390,7 @@ fn virtual_wayland_and_dual_display_bundles_and_packages_work() {
         enable_dual_display: true,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: None,
     })
     .unwrap();
@@ -2989,6 +2999,7 @@ fn dual_display_session_type_display_validation_and_wayland_readiness_work() {
             enable_dual_display,
             desktop_privileges: DesktopPrivilegeMode::AllowSudo,
             firewall_backend: FirewallBackend::Auto,
+            require_cnsa2: true,
             install_dir: None,
         };
 
@@ -3160,6 +3171,7 @@ async fn obsolete_sunshine_and_wayland_dropins_cleaned_on_profile_switches() {
             enable_dual_display: dual,
             desktop_privileges: DesktopPrivilegeMode::AllowSudo,
             firewall_backend: FirewallBackend::Auto,
+            require_cnsa2: true,
             install_dir: None,
         })
         .unwrap()
@@ -3258,6 +3270,7 @@ async fn obsolete_sunshine_and_wayland_dropins_cleaned_on_profile_switches() {
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: None,
     };
     let local_dry = install_host_local(
@@ -3334,6 +3347,7 @@ fn windows_host_script_is_rendered_from_the_shared_profile() {
             enable_dual_display: false,
             desktop_privileges: DesktopPrivilegeMode::AllowSudo,
             firewall_backend: FirewallBackend::Auto,
+            require_cnsa2: true,
             install_dir: install_dir.map(str::to_string),
         })
         .unwrap()
@@ -3406,6 +3420,7 @@ fn windows_host_strict_lan_validation_ipv6_config_and_ps1_guards_work() {
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: None,
     };
 
@@ -3713,6 +3728,7 @@ async fn probe_custom_instance_glob_and_installer_ops_helpers_work() {
                 enable_dual_display: false,
                 desktop_privileges: DesktopPrivilegeMode::AllowSudo,
                 firewall_backend: FirewallBackend::Nftables,
+                require_cnsa2: true,
                 install_dir: None,
             },
             archive_path: None,
@@ -3939,6 +3955,7 @@ async fn audit_fixes_elevation_windows_payload_reparse_firewalld_and_pq_ssh_work
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: Some(format!("{}", win_dest.display())),
     });
     // Note: on Unix `win_dest` starts with `/`, so WindowsHost install_dir validation rejects Unix root;
@@ -3961,6 +3978,7 @@ async fn audit_fixes_elevation_windows_payload_reparse_firewalld_and_pq_ssh_work
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: Some(r"%USERPROFILE%\SDS\Sunshine".into()),
     })
     .unwrap();
@@ -3997,6 +4015,7 @@ async fn audit_fixes_elevation_windows_payload_reparse_firewalld_and_pq_ssh_work
                 enable_dual_display: false,
                 desktop_privileges: DesktopPrivilegeMode::AllowSudo,
                 firewall_backend: FirewallBackend::Auto,
+                require_cnsa2: true,
                 install_dir: Some(bad.into()),
             })
             .is_err(),
@@ -4026,6 +4045,7 @@ async fn audit_fixes_elevation_windows_payload_reparse_firewalld_and_pq_ssh_work
                 enable_dual_display: false,
                 desktop_privileges: DesktopPrivilegeMode::AllowSudo,
                 firewall_backend: FirewallBackend::Auto,
+                require_cnsa2: true,
                 install_dir: Some(good.into()),
             })
             .is_ok(),
@@ -4071,6 +4091,7 @@ async fn audit_fixes_elevation_windows_payload_reparse_firewalld_and_pq_ssh_work
                 enable_dual_display: false,
                 desktop_privileges: DesktopPrivilegeMode::AllowSudo,
                 firewall_backend: FirewallBackend::Nftables,
+                require_cnsa2: true,
                 install_dir: None,
             },
             archive_path: Some("/tmp/fake.tar.gz".into()),
@@ -4285,6 +4306,7 @@ fn wave2_fixes_strip_sudo_colon_bundle_rollback_and_windows_deferred_uac() {
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: Some(r"%USERPROFILE%\ProtectedProgFiles\Sunshine".into()),
     })
     .unwrap();
@@ -4568,6 +4590,7 @@ fn audit_v2_windows_deferred_payload_bundle_target_user_terminal_launcher_and_da
                 enable_dual_display: false,
                 desktop_privileges: DesktopPrivilegeMode::AllowSudo,
                 firewall_backend: FirewallBackend::Auto,
+                require_cnsa2: true,
                 install_dir: Some(r"%USERPROFILE%\ProgFiles\Sunshine".into()),
             })
             .unwrap();
@@ -5027,6 +5050,7 @@ fn wave2_critic_acl_owner_readonly_reparse_stage_parent_and_debug_redaction() {
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
         install_dir: None,
     })
     .unwrap();
@@ -5251,6 +5275,7 @@ async fn uninstall_user_only_excludes_linux_root_paths_and_local_host_respects_a
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: FirewallBackend::Windows,
+        require_cnsa2: true,
         install_dir: None,
     };
     let no_deps = install_host_local(
@@ -5972,6 +5997,7 @@ fn tailnet_params(
         enable_dual_display: false,
         desktop_privileges: DesktopPrivilegeMode::AllowSudo,
         firewall_backend: backend,
+        require_cnsa2: true,
         install_dir: None,
     }
 }
@@ -6388,4 +6414,89 @@ fn gen_config_cli_writes_tailnet_rules_and_rejects_bad_tailnet_ip() {
         assert_eq!(run(&[bad], &bad_out), 1, "{bad} must be refused");
         assert!(!bad_out.exists(), "nothing is written for {bad}");
     }
+}
+
+#[test]
+fn host_config_require_cnsa2_defaults_enabled_and_supports_override() {
+    let mut value = serde_json::to_value(tailnet_params(
+        HostProfileKind::LinuxVirtualX11,
+        FirewallBackend::Ufw,
+        &[],
+    ))
+    .unwrap();
+    value.as_object_mut().unwrap().remove("require_cnsa2");
+    let parsed: HostConfigParams = serde_json::from_value(value).unwrap();
+    assert!(parsed.require_cnsa2);
+
+    let default_bundle = generate_host_bundle(&parsed).unwrap();
+    assert!(default_bundle.files["sunshine.conf"]
+        .content
+        .contains("require_cnsa2 = enabled"));
+
+    let mut disabled = parsed;
+    disabled.require_cnsa2 = false;
+    let disabled_bundle = generate_host_bundle(&disabled).unwrap();
+    assert!(disabled_bundle.files["sunshine.conf"]
+        .content
+        .contains("require_cnsa2 = disabled"));
+}
+
+#[test]
+fn gen_config_cli_require_cnsa2_defaults_enabled_and_allows_override() {
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    let default_out = dir.path().join("default");
+    assert_eq!(
+        run_cli_status(
+            Cli::try_parse_from([
+                "sds-installer",
+                "gen-config",
+                "--profile",
+                "linux-virtual-wayland",
+                "--controller-ip",
+                "192.168.10.20",
+                "--out",
+                default_out.to_str().unwrap(),
+            ])
+            .unwrap()
+        ),
+        0
+    );
+    let default_conf = std::fs::read_to_string(default_out.join("sunshine.conf")).unwrap();
+    assert!(default_conf.contains("require_cnsa2 = enabled"));
+
+    let disabled_out = dir.path().join("disabled");
+    assert_eq!(
+        run_cli_status(
+            Cli::try_parse_from([
+                "sds-installer",
+                "gen-config",
+                "--profile",
+                "linux-virtual-wayland",
+                "--controller-ip",
+                "192.168.10.20",
+                "--no-require-cnsa2",
+                "--out",
+                disabled_out.to_str().unwrap(),
+            ])
+            .unwrap()
+        ),
+        0
+    );
+    let disabled_conf = std::fs::read_to_string(disabled_out.join("sunshine.conf")).unwrap();
+    assert!(disabled_conf.contains("require_cnsa2 = disabled"));
+
+    assert!(Cli::try_parse_from([
+        "sds-installer",
+        "gen-config",
+        "--profile",
+        "linux-virtual-wayland",
+        "--controller-ip",
+        "192.168.10.20",
+        "--require-cnsa2",
+        "--no-require-cnsa2",
+        "--out",
+        default_out.to_str().unwrap(),
+    ])
+    .is_err());
 }

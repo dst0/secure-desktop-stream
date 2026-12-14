@@ -423,6 +423,7 @@ impl HostFormState {
             enable_dual_display,
             desktop_privileges: self.desktop_privileges,
             firewall_backend: self.firewall_backend,
+            require_cnsa2: true,
             install_dir: None,
         })
     }

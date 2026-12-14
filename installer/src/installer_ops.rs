@@ -5637,6 +5637,7 @@ mod tests {
             enable_dual_display: false,
             desktop_privileges: DesktopPrivilegeMode::AllowSudo,
             firewall_backend: FirewallBackend::Ufw,
+            require_cnsa2: true,
             install_dir: None,
         })
         .unwrap();

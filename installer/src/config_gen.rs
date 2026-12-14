@@ -125,6 +125,8 @@ pub struct HostConfigParams {
     pub desktop_privileges: DesktopPrivilegeMode,
     #[serde(default = "default_firewall")]
     pub firewall_backend: FirewallBackend,
+    #[serde(default = "default_true")]
+    pub require_cnsa2: bool,
     #[serde(default)]
     pub install_dir: Option<String>,
 }
@@ -316,6 +318,17 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
         "Default paired client permissions are empty; grant clipboard/files/mic explicitly per paired certificate.".into(),
     ];
 
+    if params.require_cnsa2 {
+        security_notes.push(
+            "CNSA 2.0 enforced (require_cnsa2 = enabled: TLS 1.3 /pair-v2, ECDSA P-384, AES-256-GCM + AAD)."
+                .into(),
+        );
+    } else {
+        security_notes.push(
+            "WARNING: require_cnsa2 = disabled permits legacy HTTP pairing and mixed-version compatibility."
+                .into(),
+        );
+    }
     let sunshine_conf = render_sunshine_conf(
         &instance,
         controller_ip,
@@ -327,6 +340,7 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
         params.enable_native_file_clipboard,
         params.enable_mic,
         params.enable_dual_display,
+        params.require_cnsa2,
     );
     files.insert(
         "sunshine.conf".into(),
@@ -1012,6 +1026,7 @@ fn render_sunshine_conf(
     enable_native_file_clipboard: bool,
     enable_mic: bool,
     enable_dual_display: bool,
+    require_cnsa2: bool,
 ) -> String {
     let b = |v: bool| if v { "enabled" } else { "disabled" };
     let mut out = String::new();
@@ -1022,7 +1037,7 @@ fn render_sunshine_conf(
     }
     out.push_str("lan_encryption_mode = 2\n");
     out.push_str("wan_encryption_mode = 2\n");
-    out.push_str("require_cnsa2 = enabled\n");
+    out.push_str(&format!("require_cnsa2 = {}\n", b(require_cnsa2)));
     out.push_str("upnp = disabled\n");
     out.push_str("mdns_advertise = disabled\n");
     out.push_str("sds_default_permissions =\n");
