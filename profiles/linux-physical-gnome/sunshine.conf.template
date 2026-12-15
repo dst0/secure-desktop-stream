@@ -1,0 +1,17 @@
+# Hardened Secure Desktop Stream Sunshine configuration (Physical GNOME Wayland)
+origin_web_ui_allowed = pc
+lan_encryption_mode = 2
+wan_encryption_mode = 2
+require_cnsa2 = enabled
+upnp = disabled
+mdns_advertise = disabled
+sds_default_permissions =
+# Use "portal-virtual" on headless GNOME hosts with no physical monitor, or "portal" with a physical monitor.
+capture = portal-virtual
+stream_audio = enabled
+clipboard = enabled
+file_transfer = enabled
+file_clipboard = enabled
+mic_passthrough = enabled
+encoder = vaapi
+# Optional: adapter_name = /dev/dri/renderD128
