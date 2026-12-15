@@ -3060,22 +3060,73 @@ pub fn install_local_generated_file_or_defer(
     let is_sunshine_conf = dest.file_name().and_then(|n| n.to_str()) == Some("sunshine.conf");
     // Preserve existing sunshine_state/credentials; if sunshine.conf exists, safely back it up.
     if is_sunshine_conf && dest.exists() {
-        let bak = dest.with_extension(format!("conf.bak.{}", now_unix()));
-        assert_not_reparse_point(&bak)?;
-        match fs::copy(&dest, &bak) {
-            Ok(_) => {
+        assert_not_reparse_point(&dest)?;
+        let ts = now_unix();
+        let copy_backup = || -> Result<(), String> {
+            let mut src = fs::File::open(&dest).map_err(|e| {
+                if allow_defer && e.kind() == std::io::ErrorKind::PermissionDenied {
+                    format!("PERMISSION_DENIED: {e}")
+                } else {
+                    format!("open {}: {e}", dest.display())
+                }
+            })?;
+            let mut last_exists_err = None;
+            for suffix in 0..=16u32 {
+                let bak = if suffix == 0 {
+                    dest.with_extension(format!("conf.bak.{ts}"))
+                } else {
+                    dest.with_extension(format!("conf.bak.{ts}.{suffix}"))
+                };
+                assert_not_reparse_point(&bak)?;
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create_new(true);
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&bak, fs::Permissions::from_mode(0o600));
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&bak) {
+                    Ok(mut out) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            out.set_permissions(fs::Permissions::from_mode(0o600))
+                                .map_err(|e| format!("chmod {}: {e}", bak.display()))?;
+                        }
+                        std::io::copy(&mut src, &mut out)
+                            .and_then(|_| out.sync_all())
+                            .map_err(|e| format!("backup sunshine.conf: {e}"))?;
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_exists_err = Some(e);
+                        continue;
+                    }
+                    Err(e) if allow_defer && e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Err(format!("PERMISSION_DENIED: {e}"));
+                    }
+                    Err(e) => return Err(format!("backup sunshine.conf: {e}")),
                 }
             }
-            Err(e) if allow_defer && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(format!(
+                "backup sunshine.conf: {}",
+                last_exists_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "backup slots exhausted".to_string())
+            ))
+        };
+        match copy_backup() {
+            Ok(()) => {}
+            Err(msg)
+                if allow_defer
+                    && (msg.starts_with("PERMISSION_DENIED:")
+                        || msg.contains("Permission denied")) =>
+            {
                 emit.emit(
                     "install-host",
                     "warn",
                     format!(
-                        "Deferring write of {} until UAC elevation: {e}",
+                        "Deferring write of {} until UAC elevation: {msg}",
                         dest.display()
                     ),
                 );
@@ -3085,7 +3136,7 @@ pub fn install_local_generated_file_or_defer(
                     preserve_if_exists: file.preserve_if_exists,
                 }));
             }
-            Err(e) => return Err(format!("backup sunshine.conf: {e}")),
+            Err(msg) => return Err(msg),
         }
     }
     if is_sunshine_conf
@@ -4003,7 +4054,7 @@ fn build_remote_user_unit_install_cmd(
             .any(|l| l.trim() == "require_cnsa2 = enabled")
     }) {
         install_user_cmd.push(format!(
-            "{{ ts=$(date +%s); for pair in \"$HOME/.config/{inst}-sunshine/config/sunshine/credentials/cacert.pem:$HOME/.config/{inst}-sunshine/config/sunshine/credentials/cakey.pem\" \"$HOME/.config/{inst}-sunshine/credentials/cacert.pem:$HOME/.config/{inst}-sunshine/credentials/cakey.pem\"; do crt=${{pair%%:*}}; key=${{pair#*:}}; if [ -f \"$crt\" ] && [ ! -L \"$crt\" ] && command -v openssl >/dev/null 2>&1; then txt=$(openssl x509 -in \"$crt\" -noout -text 2>/dev/null || true); ok=0; if printf '%s' \"$txt\" | grep -Eq 'ASN1 OID: (secp384r1|secp521r1)|Public-Key: \\(([3-9][0-9]{{3}}|[4-9][0-9]{{2}}) bit\\)'; then if ! printf '%s' \"$txt\" | grep -Eq 'Signature Algorithm: .*(sha1|sha256|SHA256)'; then ok=1; fi; fi; if [ \"$ok\" -eq 0 ]; then mv -f \"$crt\" \"$crt.legacy.bak.$ts\"; if [ -f \"$key\" ] && [ ! -L \"$key\" ]; then (umask 077 && mv -f \"$key\" \"$key.legacy.bak.$ts\"); fi; fi; fi; done; }}",
+            "{{ ts=$(date +%s); for pair in \"$HOME/.config/{inst}-sunshine/config/sunshine/credentials/cacert.pem:$HOME/.config/{inst}-sunshine/config/sunshine/credentials/cakey.pem\" \"$HOME/.config/{inst}-sunshine/credentials/cacert.pem:$HOME/.config/{inst}-sunshine/credentials/cakey.pem\"; do crt=${{pair%%:*}}; key=${{pair#*:}}; if [ -f \"$crt\" ] && [ ! -L \"$crt\" ] && command -v openssl >/dev/null 2>&1; then txt=$(openssl x509 -in \"$crt\" -noout -text 2>/dev/null || true); ok=0; if (printf '%s' \"$txt\" | grep -Eq 'ASN1 OID: (secp384r1|secp521r1)' || (printf '%s' \"$txt\" | grep -Eq 'Public Key Algorithm: rsaEncryption' && printf '%s' \"$txt\" | grep -Eq 'Public-Key: \\((307[2-9]|30[89][0-9]|3[1-9][0-9]{{2}}|[4-9][0-9]{{3}}|[1-9][0-9]{{4,}}) bit\\)') || printf '%s' \"$txt\" | grep -Eq 'Public Key Algorithm: (ML-DSA-65|ML-DSA-87|SLH-DSA-SHA2-256f|SLH-DSA-SHAKE-256f)'); then if printf '%s' \"$txt\" | grep -Eiq 'Signature Algorithm: .*(sha384|sha512|ml-dsa|slh-dsa)' && ! printf '%s' \"$txt\" | grep -Eiq 'Signature Algorithm: .*(md5|sha1|sha224|sha256)'; then ok=1; fi; fi; if [ \"$ok\" -eq 0 ] && [ ! -L \"$crt.legacy.bak.$ts\" ] && [ ! -e \"$crt.legacy.bak.$ts\" ]; then mv \"$crt\" \"$crt.legacy.bak.$ts\"; if [ -f \"$key\" ] && [ ! -L \"$key\" ] && [ ! -L \"$key.legacy.bak.$ts\" ] && [ ! -e \"$key.legacy.bak.$ts\" ]; then (umask 077 && chmod 600 \"$key\" && mv \"$key\" \"$key.legacy.bak.$ts\"); fi; fi; fi; done; }}",
             inst = bundle.instance_name
         ));
     }
@@ -4078,26 +4129,49 @@ fn is_der_cert_cnsa2_compliant(der: &[u8]) -> bool {
         return false;
     };
 
-    // Reject SHA-1 / SHA-256 signature OIDs:
-    // sha1WithRSAEncryption (1.2.840.113549.1.1.5): 2A 86 48 86 F7 0D 01 01 05
-    // sha256WithRSAEncryption (1.2.840.113549.1.1.11): 2A 86 48 86 F7 0D 01 01 0B
-    // ecdsa-with-SHA1 (1.2.840.10045.4.1): 2A 86 48 CE 3D 04 01
-    // ecdsa-with-SHA256 (1.2.840.10045.4.3.2): 2A 86 48 CE 3D 04 03 02
-    const WEAK_SIG_OIDS: &[&[u8]] = &[
-        &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05],
-        &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B],
-        &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01],
-        &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02],
+    // Explicit allowlist of CNSA 2.0 / SHA-384+ / FIPS 204 / FIPS 205 signature OIDs:
+    // sha384WithRSAEncryption (1.2.840.113549.1.1.12), sha512WithRSAEncryption (1.2.840.113549.1.1.13),
+    // ecdsa-with-SHA384 (1.2.840.10045.4.3.3), ecdsa-with-SHA512 (1.2.840.10045.4.3.4),
+    // ML-DSA-65 (2.16.840.1.101.3.4.3.18), ML-DSA-87 (2.16.840.1.101.3.4.3.19),
+    // SLH-DSA-SHA2-256f (2.16.840.1.101.3.4.3.25), SLH-DSA-SHAKE-256f (2.16.840.1.101.3.4.3.31).
+    const OID_ML_DSA_65: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
+    const OID_ML_DSA_87: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13];
+    const OID_SLH_DSA_SHA2_256F: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x19];
+    const OID_SLH_DSA_SHAKE_256F: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x1F];
+    const ALLOWED_SIG_OIDS: &[&[u8]] = &[
+        &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C],
+        &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D],
+        &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03],
+        &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04],
+        OID_ML_DSA_65,
+        OID_ML_DSA_87,
+        OID_SLH_DSA_SHA2_256F,
+        OID_SLH_DSA_SHAKE_256F,
     ];
-    if WEAK_SIG_OIDS.contains(&outer_sig_oid) {
+    if !ALLOWED_SIG_OIDS.contains(&outer_sig_oid) {
         return false;
     }
 
-    // Parse tbsCertificate fields up to subjectPublicKeyInfo (index 5 without [0], 6 with [0]).
+    // Parse tbsCertificate: optional [0] version, serialNumber (idx 0), signature (idx 1),
+    // issuer (idx 2), validity (idx 3), subject (idx 4), subjectPublicKeyInfo (idx 5).
     if let Some((0xA0, _, next)) = read_der_tlv(tbs) {
         tbs = next;
     }
-    for _ in 0..5 {
+    let Some((_, _, next)) = read_der_tlv(tbs) else {
+        return false;
+    };
+    tbs = next;
+    let Some((0x30, tbs_sig_alg, next)) = read_der_tlv(tbs) else {
+        return false;
+    };
+    let Some((0x06, tbs_sig_oid, _)) = read_der_tlv(tbs_sig_alg) else {
+        return false;
+    };
+    if tbs_sig_oid != outer_sig_oid {
+        return false;
+    }
+    tbs = next;
+    for _ in 0..3 {
         let Some((_, _, next)) = read_der_tlv(tbs) else {
             return false;
         };
@@ -4121,6 +4195,13 @@ fn is_der_cert_cnsa2_compliant(der: &[u8]) -> bool {
     // rsaEncryption: 1.2.840.113549.1.1.1 = 2A 86 48 86 F7 0D 01 01 01
     const OID_RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
 
+    if key_oid == OID_ML_DSA_65
+        || key_oid == OID_ML_DSA_87
+        || key_oid == OID_SLH_DSA_SHA2_256F
+        || key_oid == OID_SLH_DSA_SHAKE_256F
+    {
+        return true;
+    }
     if key_oid == OID_EC_PUBLIC_KEY {
         let Some((0x06, curve_oid, _)) = read_der_tlv(alg_params) else {
             return false;
@@ -4174,10 +4255,10 @@ fn rotate_legacy_local_sunshine_certs(
             continue;
         }
         assert_not_reparse_point(&cert_path)?;
-        let Ok(pem) = fs::read_to_string(&cert_path) else {
-            continue;
-        };
-        if is_pem_cert_cnsa2_compliant(&pem) {
+        let raw = fs::read(&cert_path)
+            .map_err(|e| format!("read legacy {}: {e}", cert_path.display()))?;
+        let compliant = std::str::from_utf8(&raw).is_ok_and(is_pem_cert_cnsa2_compliant);
+        if compliant {
             continue;
         }
         let cert_bak = cert_path.with_extension(format!("pem.legacy.bak.{ts}"));
@@ -4188,6 +4269,12 @@ fn rotate_legacy_local_sunshine_certs(
             assert_not_reparse_point(&key_path)?;
             let key_bak = key_path.with_extension(format!("pem.legacy.bak.{ts}"));
             assert_not_reparse_point(&key_bak)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("restrict legacy {}: {e}", key_path.display()))?;
+            }
             fs::rename(&key_path, &key_bak)
                 .map_err(|e| format!("rotate legacy {}: {e}", key_path.display()))?;
             #[cfg(unix)]
@@ -6128,5 +6215,42 @@ mod tests {
         install_local_generated_file(conf_file, home, false, &emit).unwrap();
         assert!(cacert.exists());
         assert!(cakey.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bak_conf = fs::read_dir(&conf_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .find(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("sunshine.conf.bak.")
+                })
+                .unwrap()
+                .path();
+            assert_eq!(
+                fs::metadata(bak_conf).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Corrupt/non-UTF-8 cacert.pem must also rotate cleanly rather than being skipped.
+        fs::write(&cacert, [0xFFu8, 0x00, 0xFE, 0x30]).unwrap();
+        fs::write(&cakey, kp_p256.serialize_pem()).unwrap();
+        install_local_generated_file(conf_file, home, false, &emit).unwrap();
+        assert!(!cacert.exists());
+        assert!(!cakey.exists());
+
+        // Remote shell script check: 512-bit/1024-bit RSA certs & SHA-256 sigs must fail check and rotate;
+        // unknown signature OIDs must fail DER check.
+        assert!(!is_der_cert_cnsa2_compliant(&[
+            0x30, 0x03, 0x02, 0x01, 0x00
+        ]));
+        let remote_cmd =
+            build_remote_user_unit_install_cmd(&bundle, DesktopPrivilegeMode::AllowSudo);
+        assert!(remote_cmd.contains("307[2-9]|30[89][0-9]|3[1-9][0-9]{2}"));
+        assert!(remote_cmd.contains("grep -Eiq 'Signature Algorithm: .*(md5|sha1|sha224|sha256)'"));
+        assert!(remote_cmd.contains("[ ! -L \"$crt.legacy.bak.$ts\" ]"));
     }
 }

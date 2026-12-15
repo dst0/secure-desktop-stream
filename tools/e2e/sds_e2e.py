@@ -12,6 +12,7 @@ import ctypes
 import ctypes.util
 import getpass
 import hashlib
+import inspect
 import hmac
 import json
 import os
@@ -446,10 +447,12 @@ def _tls13_get_pair_v2(
     cert_path: Path,
     key_path: Path,
     openssl_bin: str,
+    cancel_event=None,
+    proc_sink: list | None = None,
 ) -> tuple[bytes, str]:
     """Execute a strict TLS 1.3 + ML-KEM GET request with client cert and capture peer leaf cert DER + body."""
     req = f"GET {target_path} HTTP/1.1\r\nHost: {address}:{port}\r\nConnection: close\r\n\r\n"
-    p = subprocess.run(
+    proc = subprocess.Popen(
         [
             openssl_bin,
             "s_client",
@@ -465,23 +468,39 @@ def _tls13_get_pair_v2(
             "-showcerts",
             "-ign_eof",
         ],
-        input=req,
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=30,
     )
-    combined_meta = p.stderr + "\n" + p.stdout
+    if proc_sink is not None:
+        proc_sink.append(proc)
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            proc.terminate()
+            raise RuntimeError(f"/pair-v2 request cancelled for {target_path}")
+        stdout, stderr = proc.communicate(input=req, timeout=30)
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        raise
+    combined_meta = stderr + "\n" + stdout
     if "Protocol  : TLSv1.3" not in combined_meta and "Protocol version: TLSv1.3" not in combined_meta:
-        raise RuntimeError(f"/pair-v2 connection did not negotiate TLS 1.3: {p.stderr[-300:]}")
-    m = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", p.stdout, re.S)
+        raise RuntimeError(f"/pair-v2 connection did not negotiate TLS 1.3: {stderr[-300:]}")
+    m = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", stdout, re.S)
     if not m:
         raise RuntimeError(f"missing peer certificate in s_client output for {target_path}")
     peer_der, _ = _cert_der_and_sha384(m.group(0), openssl_bin)
-    xml_start = p.stdout.find("<root")
-    xml_end = p.stdout.rfind("</root>")
+    xml_start = stdout.find("<root")
+    xml_end = stdout.rfind("</root>")
     if xml_start < 0 or xml_end < 0:
-        raise RuntimeError(f"missing XML root in response for {target_path}: {p.stdout[-300:]}")
-    return peer_der, p.stdout[xml_start:xml_end + len("</root>")]
+        raise RuntimeError(f"missing XML root in response for {target_path}: {stdout[-300:]}")
+    return peer_der, stdout[xml_start:xml_end + len("</root>")]
 
 
 def _pick_free_local_port() -> int:
@@ -545,7 +564,9 @@ def _pinned_admin_request(
     auth_header: str,
     csrf_token: str | None = None,
     json_body: dict | None = None,
+    origin_port: int | None = None,
 ) -> tuple[int, str]:
+    effective_origin_port = origin_port if origin_port is not None else local_port
     with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=True) as tf:
         tf.write(pinned_cert_pem)
         tf.flush()
@@ -558,8 +579,8 @@ def _pinned_admin_request(
         body = json.dumps(json_body) if json_body is not None else ""
         headers = [
             f"{method} {path} HTTP/1.1",
-            f"Host: 127.0.0.1:{local_port}",
-            f"Origin: https://127.0.0.1:{local_port}",
+            f"Host: 127.0.0.1:{effective_origin_port}",
+            f"Origin: https://127.0.0.1:{effective_origin_port}",
             f"Authorization: {auth_header}",
             "Connection: close",
         ]
@@ -622,16 +643,22 @@ def _approve_pin_and_copy_permissions(
     pin: str,
     device_label: str,
     fallback_perms: list[str] | None = None,
+    web_port: int | None = None,
+    abort_check=None,
 ) -> None:
-    st, csrf_raw = _pinned_admin_request(local_port, server_cert_pem, "GET", "/api/csrf", auth_header)
+    st, csrf_raw = _pinned_admin_request(
+        local_port, server_cert_pem, "GET", "/api/csrf-token", auth_header, origin_port=web_port
+    )
     if st != 200:
-        raise RuntimeError(f"GET /api/csrf failed with HTTP {st}")
+        raise RuntimeError(f"GET /api/csrf-token failed with HTTP {st}")
     csrf_json = json.loads(csrf_raw)
-    csrf_token = csrf_json.get("csrf") or csrf_json.get("csrf_token")
+    csrf_token = csrf_json.get("csrf_token") or csrf_json.get("csrf")
     if not csrf_token:
-        raise RuntimeError("Missing CSRF token from Sunshine /api/csrf")
+        raise RuntimeError("Missing CSRF token from Sunshine /api/csrf-token")
 
-    st_c, clients_raw = _pinned_admin_request(local_port, server_cert_pem, "GET", "/api/clients/list", auth_header)
+    st_c, clients_raw = _pinned_admin_request(
+        local_port, server_cert_pem, "GET", "/api/clients/list", auth_header, origin_port=web_port
+    )
     existing_uuids: set[str] = set()
     owner_perms: list[str] = list(fallback_perms or [])
     if st_c == 200:
@@ -645,7 +672,13 @@ def _approve_pin_and_copy_permissions(
     pairing_id = None
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
-        st_p, pending_raw = _pinned_admin_request(local_port, server_cert_pem, "GET", "/api/pin", auth_header)
+        if abort_check is not None:
+            abort_reason = abort_check()
+            if abort_reason:
+                raise RuntimeError(f"Aborted waiting for pending /pair-v2 session for {device_label}: {abort_reason}")
+        st_p, pending_raw = _pinned_admin_request(
+            local_port, server_cert_pem, "GET", "/api/pin", auth_header, origin_port=web_port
+        )
         if st_p == 200:
             pairings = json.loads(pending_raw).get("pairings", [])
             if pairings:
@@ -663,12 +696,15 @@ def _approve_pin_and_copy_permissions(
         auth_header,
         csrf_token=csrf_token,
         json_body={"pairing_id": pairing_id, "pin": pin, "name": device_label},
+        origin_port=web_port,
     )
     if st_sub != 200 or not json.loads(pin_raw).get("status"):
         raise RuntimeError(f"POST /api/pin rejected approval (HTTP {st_sub}): {pin_raw}")
 
     if owner_perms:
-        st_l, list_raw = _pinned_admin_request(local_port, server_cert_pem, "GET", "/api/clients/list", auth_header)
+        st_l, list_raw = _pinned_admin_request(
+            local_port, server_cert_pem, "GET", "/api/clients/list", auth_header, origin_port=web_port
+        )
         if st_l == 200:
             named = json.loads(list_raw).get("named_certs", [])
             target = next(
@@ -684,6 +720,7 @@ def _approve_pin_and_copy_permissions(
                     auth_header,
                     csrf_token=csrf_token,
                     json_body={"uuid": target["uuid"], "permissions": owner_perms},
+                    origin_port=web_port,
                 )
                 if st_perm != 200:
                     raise RuntimeError(f"POST /api/clients/permissions failed (HTTP {st_perm}): {perm_raw}")
@@ -717,22 +754,56 @@ def pair_v2_identity(
     })
 
     result_box: dict = {}
+    cancel_ev = threading.Event()
+    proc_sink: list[subprocess.Popen] = []
 
     def _run_init():
         try:
             result_box["res"] = _tls13_get_pair_v2(
-                address, https_port, f"/pair-v2?{init_query}", cert_path, key_path, openssl_bin
+                address,
+                https_port,
+                f"/pair-v2?{init_query}",
+                cert_path,
+                key_path,
+                openssl_bin,
+                cancel_event=cancel_ev,
+                proc_sink=proc_sink,
             )
         except BaseException as exc:  # noqa: BLE001
             result_box["err"] = exc
 
+    def _init_abort_check() -> str | None:
+        if "err" in result_box:
+            return str(result_box["err"])
+        return None
+
     t = threading.Thread(target=_run_init, daemon=True)
     t.start()
-    approve_fn(pin, device_label)
+    try:
+        params = inspect.signature(approve_fn).parameters
+        if len(params) >= 3 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()):
+            approve_fn(pin, device_label, _init_abort_check)
+        else:
+            approve_fn(pin, device_label)
+    except BaseException:
+        cancel_ev.set()
+        for p in proc_sink:
+            if p.poll() is None:
+                p.terminate()
+        t.join(timeout=5)
+        for p in proc_sink:
+            if p.poll() is None:
+                p.kill()
+        raise
     t.join(timeout=30)
     if "err" in result_box:
         raise result_box["err"]
     if "res" not in result_box:
+        cancel_ev.set()
+        for p in proc_sink:
+            if p.poll() is None:
+                p.terminate()
+        t.join(timeout=5)
         raise RuntimeError(f"/pair-v2 init timed out for {device_label}")
 
     peer_der, init_xml = result_box["res"]
@@ -805,9 +876,23 @@ def cmd_pair(host: Host, client: Client, openssl: str) -> None:
         # 1. Pair Moonlight test client natively over TLS 1.3 /pair-v2 (persists srvcert in Moonlight.ini)
         client_pin = f"{secrets.randbelow(10000):04d}"
         proc = client.start("pair", address, "--pin", client_pin)
+
+        def _client_early_exit() -> str | None:
+            rc = proc.poll()
+            if rc is not None:
+                return f"Moonlight CLI pair exited early with code {rc}"
+            return None
+
         try:
             _approve_pin_and_copy_permissions(
-                local_port, server_cert_pem, auth_header, client_pin, name, fallback_perms
+                local_port,
+                server_cert_pem,
+                auth_header,
+                client_pin,
+                name,
+                fallback_perms,
+                web_port=web_port,
+                abort_check=_client_early_exit,
             )
             rc = proc.wait(timeout=60)
             if rc != 0:
@@ -827,8 +912,15 @@ def cmd_pair(host: Host, client: Client, openssl: str) -> None:
             api_name,
             uuid.uuid4().hex[:16],
             openssl,
-            lambda p, lbl: _approve_pin_and_copy_permissions(
-                local_port, server_cert_pem, auth_header, p, lbl, fallback_perms
+            lambda p, lbl, abort_cb=None: _approve_pin_and_copy_permissions(
+                local_port,
+                server_cert_pem,
+                auth_header,
+                p,
+                lbl,
+                fallback_perms,
+                web_port=web_port,
+                abort_check=abort_cb,
             ),
         )
     print(f"paired test devices {name} and {api_name} with {host.name} via TLS 1.3 /pair-v2")
