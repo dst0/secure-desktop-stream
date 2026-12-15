@@ -3057,11 +3057,19 @@ pub fn install_local_generated_file_or_defer(
     }
     let allow_defer =
         current_os() == "windows" || allow_windows_script_direct || file.requires_root;
-    // Preserve existing sunshine_state/credentials; if sunshine.conf exists, back it up.
-    if dest.file_name().and_then(|n| n.to_str()) == Some("sunshine.conf") && dest.exists() {
+    let is_sunshine_conf = dest.file_name().and_then(|n| n.to_str()) == Some("sunshine.conf");
+    // Preserve existing sunshine_state/credentials; if sunshine.conf exists, safely back it up.
+    if is_sunshine_conf && dest.exists() {
         let bak = dest.with_extension(format!("conf.bak.{}", now_unix()));
+        assert_not_reparse_point(&bak)?;
         match fs::copy(&dest, &bak) {
-            Ok(_) => {}
+            Ok(_) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&bak, fs::Permissions::from_mode(0o600));
+                }
+            }
             Err(e) if allow_defer && e.kind() == std::io::ErrorKind::PermissionDenied => {
                 emit.emit(
                     "install-host",
@@ -3078,6 +3086,26 @@ pub fn install_local_generated_file_or_defer(
                 }));
             }
             Err(e) => return Err(format!("backup sunshine.conf: {e}")),
+        }
+    }
+    if is_sunshine_conf
+        && file
+            .content
+            .lines()
+            .any(|l| l.trim() == "require_cnsa2 = enabled")
+    {
+        if let Some(conf_dir) = dest.parent() {
+            if let Err(e) = rotate_legacy_local_sunshine_certs(conf_dir, emit) {
+                if allow_defer && e.contains("Permission denied") {
+                    emit.emit(
+                        "install-host",
+                        "warn",
+                        format!("Deferring legacy cert rotation until UAC elevation: {e}"),
+                    );
+                } else {
+                    return Err(e);
+                }
+            }
         }
     }
     let exec = file.mode == "0755";
@@ -3946,7 +3974,7 @@ fn build_remote_user_unit_install_cmd(
             }
             if file.rel_path == "sunshine.conf" {
                 install_user_cmd.push(format!(
-                    "([ ! -f \"$HOME/{rel_home}\" ] || cp -p \"$HOME/{rel_home}\" \"$HOME/{rel_home}.bak.$(date +%s)\")"
+                    "if [ -f \"$HOME/{rel_home}\" ] && [ ! -L \"$HOME/{rel_home}\" ]; then (umask 077 && cp -p \"$HOME/{rel_home}\" \"$HOME/{rel_home}.bak.$(date +%s)\"); fi"
                 ));
             }
             install_user_cmd.push(format!(
@@ -3969,8 +3997,215 @@ fn build_remote_user_unit_install_cmd(
             bundle.instance_name
         ));
     }
+    if bundle.files.get("sunshine.conf").is_some_and(|f| {
+        f.content
+            .lines()
+            .any(|l| l.trim() == "require_cnsa2 = enabled")
+    }) {
+        install_user_cmd.push(format!(
+            "{{ ts=$(date +%s); for pair in \"$HOME/.config/{inst}-sunshine/config/sunshine/credentials/cacert.pem:$HOME/.config/{inst}-sunshine/config/sunshine/credentials/cakey.pem\" \"$HOME/.config/{inst}-sunshine/credentials/cacert.pem:$HOME/.config/{inst}-sunshine/credentials/cakey.pem\"; do crt=${{pair%%:*}}; key=${{pair#*:}}; if [ -f \"$crt\" ] && [ ! -L \"$crt\" ] && command -v openssl >/dev/null 2>&1; then txt=$(openssl x509 -in \"$crt\" -noout -text 2>/dev/null || true); ok=0; if printf '%s' \"$txt\" | grep -Eq 'ASN1 OID: (secp384r1|secp521r1)|Public-Key: \\(([3-9][0-9]{{3}}|[4-9][0-9]{{2}}) bit\\)'; then if ! printf '%s' \"$txt\" | grep -Eq 'Signature Algorithm: .*(sha1|sha256|SHA256)'; then ok=1; fi; fi; if [ \"$ok\" -eq 0 ]; then mv -f \"$crt\" \"$crt.legacy.bak.$ts\"; if [ -f \"$key\" ] && [ ! -L \"$key\" ]; then (umask 077 && mv -f \"$key\" \"$key.legacy.bak.$ts\"); fi; fi; fi; done; }}",
+            inst = bundle.instance_name
+        ));
+    }
     install_user_cmd.push("(systemctl --user daemon-reload || true)".into());
     install_user_cmd.join(" && ")
+}
+
+/// Checks whether a PEM-encoded X.509 certificate uses CNSA 2.0 compliant keys and SHA-384+ signatures.
+fn is_pem_cert_cnsa2_compliant(pem: &str) -> bool {
+    let mut b64 = String::new();
+    let mut in_cert = false;
+    for line in pem.lines() {
+        let t = line.trim();
+        if t == "-----BEGIN CERTIFICATE-----" {
+            in_cert = true;
+            continue;
+        }
+        if t == "-----END CERTIFICATE-----" {
+            break;
+        }
+        if in_cert {
+            b64.push_str(t);
+        }
+    }
+    if b64.is_empty() {
+        return false;
+    }
+    let Ok(der) = base64::engine::general_purpose::STANDARD.decode(&b64) else {
+        return false;
+    };
+    is_der_cert_cnsa2_compliant(&der)
+}
+
+fn read_der_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = data.first()?;
+    let &len_b = data.get(1)?;
+    let (hdr_len, content_len) = if len_b < 0x80 {
+        (2usize, len_b as usize)
+    } else {
+        let num_bytes = (len_b & 0x7F) as usize;
+        if num_bytes == 0 || num_bytes > 4 || data.len() < 2 + num_bytes {
+            return None;
+        }
+        let mut l = 0usize;
+        for &b in &data[2..2 + num_bytes] {
+            l = (l << 8) | (b as usize);
+        }
+        (2 + num_bytes, l)
+    };
+    let end = hdr_len.checked_add(content_len)?;
+    if end > data.len() {
+        return None;
+    }
+    Some((tag, &data[hdr_len..end], &data[end..]))
+}
+
+fn is_der_cert_cnsa2_compliant(der: &[u8]) -> bool {
+    // Certificate ::= SEQUENCE { tbsCertificate SEQUENCE, signatureAlgorithm SEQUENCE, ... }
+    let Some((0x30, cert_inner, rest)) = read_der_tlv(der) else {
+        return false;
+    };
+    if !rest.is_empty() {
+        return false;
+    }
+    let Some((0x30, mut tbs, cert_after_tbs)) = read_der_tlv(cert_inner) else {
+        return false;
+    };
+    let Some((0x30, sig_alg_outer, _)) = read_der_tlv(cert_after_tbs) else {
+        return false;
+    };
+    let Some((0x06, outer_sig_oid, _)) = read_der_tlv(sig_alg_outer) else {
+        return false;
+    };
+
+    // Reject SHA-1 / SHA-256 signature OIDs:
+    // sha1WithRSAEncryption (1.2.840.113549.1.1.5): 2A 86 48 86 F7 0D 01 01 05
+    // sha256WithRSAEncryption (1.2.840.113549.1.1.11): 2A 86 48 86 F7 0D 01 01 0B
+    // ecdsa-with-SHA1 (1.2.840.10045.4.1): 2A 86 48 CE 3D 04 01
+    // ecdsa-with-SHA256 (1.2.840.10045.4.3.2): 2A 86 48 CE 3D 04 03 02
+    const WEAK_SIG_OIDS: &[&[u8]] = &[
+        &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05],
+        &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B],
+        &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01],
+        &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02],
+    ];
+    if WEAK_SIG_OIDS.contains(&outer_sig_oid) {
+        return false;
+    }
+
+    // Parse tbsCertificate fields up to subjectPublicKeyInfo (index 5 without [0], 6 with [0]).
+    if let Some((0xA0, _, next)) = read_der_tlv(tbs) {
+        tbs = next;
+    }
+    for _ in 0..5 {
+        let Some((_, _, next)) = read_der_tlv(tbs) else {
+            return false;
+        };
+        tbs = next;
+    }
+    let Some((0x30, spki_inner, _)) = read_der_tlv(tbs) else {
+        return false;
+    };
+    let Some((0x30, alg_inner, spki_after_alg)) = read_der_tlv(spki_inner) else {
+        return false;
+    };
+    let Some((0x06, key_oid, alg_params)) = read_der_tlv(alg_inner) else {
+        return false;
+    };
+
+    // id-ecPublicKey: 1.2.840.10045.2.1 = 2A 86 48 CE 3D 02 01
+    const OID_EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+    // secp384r1: 1.3.132.0.34 = 2B 81 04 00 22; secp521r1: 1.3.132.0.35 = 2B 81 04 00 23
+    const OID_SECP384R1: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
+    const OID_SECP521R1: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x23];
+    // rsaEncryption: 1.2.840.113549.1.1.1 = 2A 86 48 86 F7 0D 01 01 01
+    const OID_RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+
+    if key_oid == OID_EC_PUBLIC_KEY {
+        let Some((0x06, curve_oid, _)) = read_der_tlv(alg_params) else {
+            return false;
+        };
+        return curve_oid == OID_SECP384R1 || curve_oid == OID_SECP521R1;
+    }
+    if key_oid == OID_RSA_ENCRYPTION {
+        let Some((0x03, bit_str, _)) = read_der_tlv(spki_after_alg) else {
+            return false;
+        };
+        if bit_str.is_empty() || bit_str[0] != 0 {
+            return false;
+        }
+        let Some((0x30, rsa_pub, _)) = read_der_tlv(&bit_str[1..]) else {
+            return false;
+        };
+        let Some((0x02, mut modulus, _)) = read_der_tlv(rsa_pub) else {
+            return false;
+        };
+        while modulus.first() == Some(&0) {
+            modulus = &modulus[1..];
+        }
+        if modulus.is_empty() {
+            return false;
+        }
+        let bit_len = (modulus.len() - 1) * 8 + (8 - modulus[0].leading_zeros() as usize);
+        return bit_len >= 3072;
+    }
+    false
+}
+
+/// Backs up non-CNSA-2.0 TLS certificate/key pairs in local Sunshine config dirs when upgrading with `require_cnsa2 = enabled`.
+fn rotate_legacy_local_sunshine_certs(
+    conf_dir: &Path,
+    emit: &ProgressEmitter,
+) -> Result<(), String> {
+    let candidates = [
+        (
+            conf_dir.join("config/sunshine/credentials/cacert.pem"),
+            conf_dir.join("config/sunshine/credentials/cakey.pem"),
+        ),
+        (
+            conf_dir.join("credentials/cacert.pem"),
+            conf_dir.join("credentials/cakey.pem"),
+        ),
+        (conf_dir.join("server.pem"), conf_dir.join("server-key.pem")),
+    ];
+    let ts = now_unix();
+    for (cert_path, key_path) in candidates {
+        if fs::symlink_metadata(&cert_path).is_err() {
+            continue;
+        }
+        assert_not_reparse_point(&cert_path)?;
+        let Ok(pem) = fs::read_to_string(&cert_path) else {
+            continue;
+        };
+        if is_pem_cert_cnsa2_compliant(&pem) {
+            continue;
+        }
+        let cert_bak = cert_path.with_extension(format!("pem.legacy.bak.{ts}"));
+        assert_not_reparse_point(&cert_bak)?;
+        fs::rename(&cert_path, &cert_bak)
+            .map_err(|e| format!("rotate legacy {}: {e}", cert_path.display()))?;
+        if fs::symlink_metadata(&key_path).is_ok() {
+            assert_not_reparse_point(&key_path)?;
+            let key_bak = key_path.with_extension(format!("pem.legacy.bak.{ts}"));
+            assert_not_reparse_point(&key_bak)?;
+            fs::rename(&key_path, &key_bak)
+                .map_err(|e| format!("rotate legacy {}: {e}", key_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&key_bak, fs::Permissions::from_mode(0o600));
+            }
+        }
+        emit.emit(
+            "install-host",
+            "warn",
+            format!(
+                "Backed up legacy non-CNSA-2.0 server certificate {} for ECDSA P-384 rotation",
+                cert_path.display()
+            ),
+        );
+    }
+    Ok(())
 }
 
 /// Deploys generated host configuration and verified binaries to a remote host over PQ SSH,
@@ -5803,5 +6038,95 @@ mod tests {
         assert_eq!(res.client_uuid.as_deref(), Some("uuid-mac-1"));
         assert_eq!(res.applied_permissions, vec!["clipboard_read", "mic"]);
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn upgrade_sunshine_conf_backs_up_safely_and_rotates_non_cnsa2_certs() {
+        use crate::config_gen::{EncoderKind, FirewallBackend};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let conf_dir = home.join(".config/sds-host-sunshine");
+        let cred_dir = conf_dir.join("config/sunshine/credentials");
+        fs::create_dir_all(&cred_dir).unwrap();
+
+        let conf_path = conf_dir.join("sunshine.conf");
+        fs::write(&conf_path, "require_cnsa2 = disabled\n").unwrap();
+
+        // Generate a P-256 non-CNSA-2.0 certificate using rcgen
+        let kp_p256 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let params_p256 = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let cert_p256 = params_p256.self_signed(&kp_p256).unwrap();
+        let legacy_pem = cert_p256.pem();
+        assert!(!is_pem_cert_cnsa2_compliant(&legacy_pem));
+
+        // P-384 certificate must pass compliance check and NOT be rotated
+        let kp_p384 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let params_p384 = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let cert_p384 = params_p384.self_signed(&kp_p384).unwrap();
+        assert!(is_pem_cert_cnsa2_compliant(&cert_p384.pem()));
+
+        let cacert = cred_dir.join("cacert.pem");
+        let cakey = cred_dir.join("cakey.pem");
+        fs::write(&cacert, &legacy_pem).unwrap();
+        fs::write(&cakey, kp_p256.serialize_pem()).unwrap();
+
+        let bundle = generate_host_bundle(&HostConfigParams {
+            tailnet_client_ips: Vec::new(),
+            instance_name: "sds-host".into(),
+            controller_ip: "192.168.10.20".into(),
+            profile: HostProfileKind::LinuxVirtualWayland,
+            display: ":97".into(),
+            resolution: "1920x1080".into(),
+            encoder: EncoderKind::Auto,
+            render_device: None,
+            enable_clipboard: true,
+            enable_file_transfer: true,
+            enable_native_file_clipboard: true,
+            enable_mic: true,
+            enable_dual_display: false,
+            desktop_privileges: DesktopPrivilegeMode::AllowSudo,
+            firewall_backend: FirewallBackend::Ufw,
+            require_cnsa2: true,
+            install_dir: None,
+        })
+        .unwrap();
+
+        let conf_file = bundle.files.get("sunshine.conf").unwrap();
+        let emit = ProgressEmitter::new(None);
+        install_local_generated_file(conf_file, home, false, &emit).unwrap();
+
+        let updated_conf = fs::read_to_string(&conf_path).unwrap();
+        assert!(updated_conf.contains("require_cnsa2 = enabled"));
+        assert!(fs::read_dir(&conf_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sunshine.conf.bak.")));
+        assert!(!cacert.exists());
+        assert!(!cakey.exists());
+        assert!(fs::read_dir(&cred_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("cacert.pem.legacy.bak.")));
+        assert!(fs::read_dir(&cred_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("cakey.pem.legacy.bak.")));
+
+        // Re-running with compliant P-384 credentials keeps them intact
+        fs::write(&cacert, cert_p384.pem()).unwrap();
+        fs::write(&cakey, kp_p384.serialize_pem()).unwrap();
+        install_local_generated_file(conf_file, home, false, &emit).unwrap();
+        assert!(cacert.exists());
+        assert!(cakey.exists());
     }
 }

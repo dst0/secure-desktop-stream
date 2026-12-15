@@ -12,10 +12,11 @@ The run never uses the owner's client identity, Keychain item or pairing. It cre
   its own test identity on first start: the certificate goes into that folder's `Moonlight.ini`,
   the private key into a Keychain item the client creates itself, so no Keychain prompt appears.
 - `pair` also creates the harness's own P-384 identity in `<folder>/api/` (key mode 0600) for the
-  `serverinfo` requests of F1 and F10, writes the host entry (host UUID, LAN address, pinned
-  server certificate) into `Moonlight.ini` with `tools/e2e/qsettings-ini`, and adds both
-  certificates as named devices `sds-e2e-<label>` and `sds-e2e-<label>-api` to the host's paired
-  clients (Sunshine stopped while its state file is edited, then restarted). No PIN, no web UI login.
+  `serverinfo` requests of F1 and F10, then executes real TLS 1.3 `/pair-v2` handshakes for both
+  `sds-e2e-<label>` (via `Moonlight pair --pin`, which pins the verified host certificate into
+  `Moonlight.ini`) and `sds-e2e-<label>-api` (via `/pair-v2`), approving each PIN over an
+  SSH-tunneled pinned TLS 1.3 connection to Sunshine Web Admin (`/api/pin`) and copying the owner's
+  permissions via `/api/clients/permissions`. No host state file edits or service restarts.
 - `unpair` removes both named devices again; delete the client folder afterwards to drop the
   test identities.
 
@@ -84,13 +85,17 @@ python3 tools/e2e/sds_e2e.py --config <hosts.json> unpair --host <name>
       "log_file": "~/.config/sds-example-sunshine/sunshine.log",
       "outbox_dir": "~/Outbox",
       "session_env": "/run/user/1000/sds-example-wayland/env.sh",
+      "admin_user": "admin",
+      "web_port": 47990,
       "display_backends": ["wayland", "x11"]
     }
   }
 }
 ```
 
-The run writes a report (per flow: PASS/FAIL and the evidence) to `--report`.
+Set `SDS_E2E_ADMIN_PASSWORD` (or omit it to be prompted interactively) when running `pair` so it
+can approve `/api/pin` requests over the pinned SSH tunnel. The run writes a report (per flow:
+PASS/FAIL and the evidence) to `--report`.
 
 `openssl` must be 3.5 or newer (ML-KEM); the macOS system LibreSSL cannot reach a hardened host.
 

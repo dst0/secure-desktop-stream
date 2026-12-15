@@ -212,6 +212,95 @@ class ToolPathTests(unittest.TestCase):
             self.assertEqual(str(sds_e2e.pbsnap_tool({"pbsnap": present})), present)
 
 
+class PairV2CryptoTests(unittest.TestCase):
+    def test_hkdf_and_transcript_and_aes256_gcm_roundtrip_and_tamper(self):
+        salt = b"\x01" * 32
+        cnonce = b"\x02" * 32
+        snonce = b"\x03" * 32
+        cfp = b"\x04" * 48
+        sfp = b"\x05" * 48
+        ht = sds_e2e.compute_pair_v2_transcript_hash(salt, cnonce, snonce, cfp, sfp, "0123456789ABCDEF")
+        self.assertEqual(len(ht), 48)
+        key = sds_e2e.hkdf_sha384(b"4829", ht, b"SDS-PAIR-V2-S2C\x00" + ht, 32)
+        self.assertEqual(len(key), 32)
+
+        iv = b"\x07" * 12
+        aad = b"SDS-PAIR-V2-S2C\x00" + ht
+        pt = b"verified-pair-v2-payload"
+        sealed = sds_e2e.aes_256_gcm_seal(key, iv, aad, pt)
+        self.assertEqual(len(sealed), 16 + len(pt))
+        self.assertEqual(sds_e2e.aes_256_gcm_open(key, iv, aad, sealed), pt)
+
+        with self.assertRaises(ValueError):
+            sds_e2e.aes_256_gcm_open(key, iv, aad + b"x", sealed)
+        tampered = bytes([sealed[0] ^ 1]) + sealed[1:]
+        with self.assertRaises(ValueError):
+            sds_e2e.aes_256_gcm_open(key, iv, aad, tampered)
+
+    def test_cmd_pair_uses_real_pair_v2_without_ssh_state_bypass(self):
+        class FakeHost:
+            name = "lab"
+            cfg = {"address": "127.0.0.1", "https_port": 47984, "web_port": 47990,
+                   "admin_user": "admin", "admin_password": "pw", "ssh": "u@h"}
+
+            def read(self, key):
+                assert key == "server_cert"
+                return "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n"
+
+            def write_state(self, _state):
+                raise AssertionError("cmd_pair must never bypass pairing by writing sunshine_state.json")
+
+        class FakeProc:
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        class FakeClient:
+            def __init__(self, folder):
+                self.folder = folder
+
+            def ensure_identity(self):
+                return "CERT"
+
+            def start(self, *args):
+                assert args[0] == "pair" and args[2] == "--pin"
+                return FakeProc()
+
+            def write(self, _vals):
+                raise AssertionError("cmd_pair must never bypass pinning by writing Moonlight.ini")
+
+        class FakeTunnel:
+            def __init__(self, *a):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                pass
+
+        approvals = []
+        api_calls = []
+        orig_tunnel = sds_e2e._AdminTunnel
+        orig_approve = sds_e2e._approve_pin_and_copy_permissions
+        orig_pair_v2 = sds_e2e.pair_v2_identity
+        try:
+            sds_e2e._AdminTunnel = FakeTunnel
+            sds_e2e._approve_pin_and_copy_permissions = lambda port, cert, auth, pin, lbl, perms=None: approvals.append((pin, lbl))
+            sds_e2e.pair_v2_identity = lambda addr, port, cpath, kpath, lbl, uid, ossl, fn: api_calls.append(lbl) or fn("1234", lbl)
+            with tempfile.TemporaryDirectory() as d:
+                sds_e2e.cmd_pair(FakeHost(), FakeClient(sds_e2e.Path(d)), "openssl")
+        finally:
+            sds_e2e._AdminTunnel = orig_tunnel
+            sds_e2e._approve_pin_and_copy_permissions = orig_approve
+            sds_e2e.pair_v2_identity = orig_pair_v2
+
+        self.assertEqual([lbl for _, lbl in approvals], ["sds-e2e-lab", "sds-e2e-lab-api"])
+        self.assertEqual(api_calls, ["sds-e2e-lab-api"])
+
+
 class ReportTests(unittest.TestCase):
     def test_report_fails_when_any_flow_fails(self):
         rep = sds_e2e.Report("h")
