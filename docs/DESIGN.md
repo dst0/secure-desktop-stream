@@ -683,6 +683,8 @@ Protocol, Client & Installer (`moonlight-common-c/`, `moonlight-qt/`, `installer
 | S22 | `SDCU` hardware cursor accepted only when `clientCursor` enabled, `1..256` px BGRA8 + inside hotspot, drawn `<= 128` pt only while strictly inside stream window, `<= 16 ms` cursor update cadence | `test_wayland_cursor.cpp`, `tst_losslesscursor` / `test_metal_lossless.mm` |
 | S23–S24 | Physical-LAN-bound Wake-on-LAN (`WakePlan`, no `255.255.255.255` or non-LAN/VPN interfaces) + `AI_NUMERICHOST` + Keychain non-sync item (`S23`); dual Wayland/X11 switching, confined `zwlr_virtual_pointer_v1`/`zwp_virtual_keyboard_v1`, Wayland `zwlr_data_control_v1` `120 s` lazy clipboard & `/drops` inbox fallback, Packed `YCoCg-R` A1, `SDTR` `cs_validate_tiles`, self-process `/sds/v1/metrics` & `sds::build_info`, `SudoSecret` zeroization, Ed25519 fleet signing, & allowlist uninstaller (`S24`) | `sds_hardening_test.c`, `tst_lanpolicy`, `tst_streamsessionmanager`, `test_session_overrides_and_modes.cpp`, `test_sds_config.cpp`, `test_packed444.*`, `test_tile_refiner.cpp`, `test_metal_refinement.mm`, `test_sds_metrics.cpp`, `test_sds_build_info.cpp`, `tst_nvhttp`, `tst_preferences`, `tst_updatemanager`, `installer` Rust + bootstrap + `audit-pii` suites |
 
+**Windows host acceptance:** Windows host builds and unit targets are **built in CI, not verified live**; see [windows-acceptance.md](windows-acceptance.md).
+
 ## 12a. Cryptography (CNSA 2.0)
 
 Specification of what the merged code does (host: `sunshine/src/{crypto,nvhttp,httpcommon,rtsp,stream}.cpp`,
