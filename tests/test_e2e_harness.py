@@ -212,6 +212,219 @@ class ToolPathTests(unittest.TestCase):
             self.assertEqual(str(sds_e2e.pbsnap_tool({"pbsnap": present})), present)
 
 
+class PairV2CryptoTests(unittest.TestCase):
+    def test_hkdf_and_transcript_and_aes256_gcm_roundtrip_and_tamper(self):
+        salt = b"\x01" * 32
+        cnonce = b"\x02" * 32
+        snonce = b"\x03" * 32
+        cfp = b"\x04" * 48
+        sfp = b"\x05" * 48
+        ht = sds_e2e.compute_pair_v2_transcript_hash(salt, cnonce, snonce, cfp, sfp, "0123456789ABCDEF")
+        self.assertEqual(len(ht), 48)
+        key = sds_e2e.hkdf_sha384(b"4829", ht, b"SDS-PAIR-V2-S2C\x00" + ht, 32)
+        self.assertEqual(len(key), 32)
+
+        iv = b"\x07" * 12
+        aad = b"SDS-PAIR-V2-S2C\x00" + ht
+        pt = b"verified-pair-v2-payload"
+        sealed = sds_e2e.aes_256_gcm_seal(key, iv, aad, pt)
+        self.assertEqual(len(sealed), 16 + len(pt))
+        self.assertEqual(sds_e2e.aes_256_gcm_open(key, iv, aad, sealed), pt)
+
+        with self.assertRaises(ValueError):
+            sds_e2e.aes_256_gcm_open(key, iv, aad + b"x", sealed)
+        tampered = bytes([sealed[0] ^ 1]) + sealed[1:]
+        with self.assertRaises(ValueError):
+            sds_e2e.aes_256_gcm_open(key, iv, aad, tampered)
+
+    def test_cmd_pair_uses_real_pair_v2_without_ssh_state_bypass(self):
+        class FakeHost:
+            name = "lab"
+            cfg = {"address": "127.0.0.1", "https_port": 47984, "web_port": 47990,
+                   "admin_user": "admin", "admin_password": "pw", "ssh": "u@h"}
+
+            def read(self, key):
+                assert key == "server_cert"
+                return "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n"
+
+            def write_state(self, _state):
+                raise AssertionError("cmd_pair must never bypass pairing by writing sunshine_state.json")
+
+        class FakeProc:
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        class FakeClient:
+            def __init__(self, folder):
+                self.folder = folder
+
+            def ensure_identity(self):
+                return "CERT"
+
+            def start(self, *args):
+                assert args[0] == "pair" and args[2] == "--pin"
+                return FakeProc()
+
+            def write(self, _vals):
+                raise AssertionError("cmd_pair must never bypass pinning by writing Moonlight.ini")
+
+        class FakeTunnel:
+            def __init__(self, *a):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                pass
+
+        approvals = []
+        api_calls = []
+        orig_tunnel = sds_e2e._AdminTunnel
+        orig_approve = sds_e2e._approve_pin_and_copy_permissions
+        orig_pair_v2 = sds_e2e.pair_v2_identity
+        try:
+            sds_e2e._AdminTunnel = FakeTunnel
+            sds_e2e._approve_pin_and_copy_permissions = lambda port, cert, auth, pin, lbl, perms=None, web_port=None, abort_check=None: approvals.append((pin, lbl, web_port, callable(abort_check)))
+            sds_e2e.pair_v2_identity = lambda addr, port, cpath, kpath, lbl, uid, ossl, fn: api_calls.append(lbl) or fn("1234", lbl)
+            with tempfile.TemporaryDirectory() as d:
+                sds_e2e.cmd_pair(FakeHost(), FakeClient(sds_e2e.Path(d)), "openssl")
+        finally:
+            sds_e2e._AdminTunnel = orig_tunnel
+            sds_e2e._approve_pin_and_copy_permissions = orig_approve
+            sds_e2e.pair_v2_identity = orig_pair_v2
+
+        self.assertEqual([(lbl, wp) for _, lbl, wp, _ in approvals], [("sds-e2e-lab", 47990), ("sds-e2e-lab-api", 47990)])
+        self.assertTrue(approvals[0][3])
+        self.assertEqual(api_calls, ["sds-e2e-lab-api"])
+
+    def test_approve_pin_uses_csrf_token_endpoint_origin_web_port_and_fails_fast(self):
+        calls = []
+
+        def fake_admin_req(local_port, cert_pem, method, path, auth, csrf_token=None, json_body=None, origin_port=None):
+            calls.append((local_port, method, path, origin_port))
+            if path == "/api/csrf":
+                raise AssertionError("Must call /api/csrf-token, not /api/csrf")
+            if path == "/api/csrf-token":
+                return 200, "{\"csrf_token\": \"tok123\"}"
+            if path == "/api/clients/list":
+                return 200, "{\"named_certs\": [{\"name\": \"owner\", \"uuid\": \"u1\", \"permissions\": [\"clipboard\"]}]}"
+            if path == "/api/pin" and method == "GET":
+                return 200, "{\"pairings\": []}"
+            if path == "/api/pin" and method == "POST":
+                return 200, "{\"status\": true}"
+            if path == "/api/clients/permissions":
+                return 200, "{\"status\": true}"
+            raise AssertionError(f"Unexpected admin path: {method} {path}")
+
+        orig_req = sds_e2e._pinned_admin_request
+        try:
+            sds_e2e._pinned_admin_request = fake_admin_req
+            with self.assertRaises(RuntimeError) as ctx:
+                sds_e2e._approve_pin_and_copy_permissions(
+                    51234,
+                    "CERT",
+                    "Basic YWRtaW46cHc=",
+                    "1234",
+                    "sds-e2e-lab",
+                    web_port=47990,
+                    abort_check=lambda: "Moonlight CLI pair exited early with code 2",
+                )
+            self.assertIn("exited early", str(ctx.exception))
+        finally:
+            sds_e2e._pinned_admin_request = orig_req
+
+        self.assertEqual(calls[0], (51234, "GET", "/api/csrf-token", 47990))
+        self.assertEqual(calls[1], (51234, "GET", "/api/clients/list", 47990))
+
+        # Verify _pinned_admin_request builds Host/Origin from origin_port while connecting to local_port
+        sent_wires = []
+
+        class FakeSock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def sendall(self, data):
+                sent_wires.append(data.decode("utf-8"))
+
+            def recv(self, _n):
+                if not hasattr(self, "_done"):
+                    self._done = True
+                    return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+                return b""
+
+        class FakeCtx:
+            def __init__(self, *a):
+                pass
+
+            def load_verify_locations(self, **kw):
+                pass
+
+            def wrap_socket(self, raw, server_hostname=None):
+                return FakeSock()
+
+        connected = []
+        orig_ssl_ctx = sds_e2e.ssl.SSLContext
+        orig_conn = sds_e2e.socket.create_connection
+        try:
+            sds_e2e.ssl.SSLContext = FakeCtx
+            sds_e2e.socket.create_connection = lambda addr, timeout=15: connected.append(addr) or FakeSock()
+            st, body = sds_e2e._pinned_admin_request(
+                54321, "CERT", "GET", "/api/csrf-token", "Basic YWRtaW46cHc=", origin_port=47990
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(body, "{}")
+        finally:
+            sds_e2e.ssl.SSLContext = orig_ssl_ctx
+            sds_e2e.socket.create_connection = orig_conn
+
+        self.assertEqual(connected, [("127.0.0.1", 54321)])
+        self.assertIn("Host: 127.0.0.1:47990\r\n", sent_wires[0])
+        self.assertIn("Origin: https://127.0.0.1:47990\r\n", sent_wires[0])
+
+    def test_pair_v2_identity_cancels_s_client_on_approve_error(self):
+        cancelled = []
+        orig_cert_der = sds_e2e._cert_der_and_sha384
+        orig_tls = sds_e2e._tls13_get_pair_v2
+        try:
+            sds_e2e._cert_der_and_sha384 = lambda pem, ossl: (b"DER", b"\x01" * 48)
+
+            def fake_tls(addr, port, path, cpath, kpath, ossl, cancel_event=None, proc_sink=None):
+                assert cancel_event is not None and proc_sink is not None
+                class DummyProc:
+                    def poll(self):
+                        return None if not cancelled else -15
+                    def terminate(self):
+                        cancelled.append("terminated")
+                    def kill(self):
+                        cancelled.append("killed")
+                proc_sink.append(DummyProc())
+                cancel_event.wait(timeout=5)
+                raise RuntimeError("cancelled")
+
+            sds_e2e._tls13_get_pair_v2 = fake_tls
+            with tempfile.TemporaryDirectory() as d:
+                dp = sds_e2e.Path(d)
+                (dp / "c.pem").write_text("CERT")
+                (dp / "k.pem").write_text("KEY")
+                with self.assertRaises(RuntimeError):
+                    sds_e2e.pair_v2_identity(
+                        "127.0.0.1", 47984, dp / "c.pem", dp / "k.pem", "lbl", "0123456789ABCDEF",
+                        "openssl", lambda pin, lbl, abort_cb=None: (_ for _ in ()).throw(RuntimeError("boom"))
+                    )
+        finally:
+            sds_e2e._cert_der_and_sha384 = orig_cert_der
+            sds_e2e._tls13_get_pair_v2 = orig_tls
+
+        self.assertIn("terminated", cancelled)
+
+
 class ReportTests(unittest.TestCase):
     def test_report_fails_when_any_flow_fails(self):
         rep = sds_e2e.Report("h")
