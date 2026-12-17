@@ -227,6 +227,42 @@ class Client:
     def logs(self) -> str:
         return "\n".join(p.read_text(errors="replace") for p in sorted(self.folder.glob("Moonlight-*.log")))
 
+    def cleanup_macos_keychain(self) -> int:
+        if sys.platform != "darwin":
+            return 0
+        service = macos_keychain_service_for_ini(self.ini)
+        removed = 0
+        for account in ("client-key", "client-key-legacy-backup"):
+            res = subprocess.run(
+                ["security", "delete-generic-password", "-s", service, "-a", account],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0:
+                removed += 1
+            elif res.returncode == 44:
+                continue
+            else:
+                detail = (res.stderr or res.stdout or "").strip()
+                raise RuntimeError(
+                    f"security delete-generic-password failed for {service} ({account}) "
+                    f"with exit code {res.returncode}: {detail}"
+                )
+        return removed
+
+
+def macos_keychain_service_for_ini(ini_path: Path | str) -> str:
+    """Return the macOS Keychain service name matching Keychain::identityServiceForProfile."""
+    raw = os.fspath(ini_path)
+    if not raw:
+        raise ValueError("ini_path must not be empty")
+    # Match QDir::cleanPath(QFileInfo(settingsPath).absoluteFilePath()): normalize without resolving symlinks.
+    clean_path = os.path.normpath(os.path.abspath(raw))
+    while clean_path.startswith("//"):
+        clean_path = clean_path[1:]
+    digest = hashlib.sha256(clean_path.encode("utf-8")).hexdigest()
+    return f"local.secure-desktop-stream.Moonlight.identity.{digest}"
+
 
 def device_name(label: str) -> str:
     return TEST_DEVICE_PREFIX + re.sub(r"[^a-z0-9-]", "-", label.lower())
@@ -935,7 +971,8 @@ def cmd_unpair(host: Host, client: Client) -> None:
             host.write_state(new)
         finally:
             host.unit("start")
-    print(f"removed {removed} test device(s) from {host.name}")
+    kc_removed = client.cleanup_macos_keychain()
+    print(f"removed {removed} test device(s) from {host.name}; removed {kc_removed} macOS Keychain item(s)")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1,11 +1,15 @@
 """Tests for the pure parts of tools/e2e (pairing state edits, client settings, log parsing)."""
 import base64
+import hashlib
+import io
 import os
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "e2e"))
 import sds_e2e  # noqa: E402
@@ -432,6 +436,93 @@ class ReportTests(unittest.TestCase):
         rep.add("F2", False, "bad")
         self.assertFalse(rep.ok)
         self.assertIn("F2: FAIL - bad", rep.text())
+
+
+class MacosKeychainCleanupTests(unittest.TestCase):
+    def test_service_hash_matches_cleaned_absolute_path(self):
+        raw = "/var/folders/test//sub/../secure-desktop-stream.local/Moonlight.ini"
+        expected_clean = "/var/folders/test/secure-desktop-stream.local/Moonlight.ini"
+        expected = (
+            "local.secure-desktop-stream.Moonlight.identity."
+            + hashlib.sha256(expected_clean.encode("utf-8")).hexdigest()
+        )
+        self.assertEqual(sds_e2e.macos_keychain_service_for_ini(sds_e2e.Path(raw)), expected)
+
+    def test_cleanup_removes_both_accounts_on_darwin(self):
+        client = sds_e2e.Client("/Applications/Moonlight.app", sds_e2e.Path("/tmp/sds-e2e-test"), sds_e2e.Path("qsi"))
+        service = sds_e2e.macos_keychain_service_for_ini(client.ini)
+        calls = []
+
+        def fake_run(cmd, capture_output=True, text=True):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(sds_e2e.sys, "platform", "darwin"), mock.patch.object(
+            sds_e2e.subprocess, "run", side_effect=fake_run
+        ):
+            removed = client.cleanup_macos_keychain()
+
+        self.assertEqual(removed, 2)
+        self.assertEqual(
+            calls,
+            [
+                ["security", "delete-generic-password", "-s", service, "-a", "client-key"],
+                ["security", "delete-generic-password", "-s", service, "-a", "client-key-legacy-backup"],
+            ],
+        )
+
+    def test_cleanup_ignores_exit_code_44(self):
+        client = sds_e2e.Client("/Applications/Moonlight.app", sds_e2e.Path("/tmp/sds-e2e-test"), sds_e2e.Path("qsi"))
+        codes = iter([0, 44])
+
+        def fake_run(cmd, capture_output=True, text=True):
+            return subprocess.CompletedProcess(cmd, next(codes), stdout="", stderr="SecKeychainSearchCopyNext: item not found")
+
+        with mock.patch.object(sds_e2e.sys, "platform", "darwin"), mock.patch.object(
+            sds_e2e.subprocess, "run", side_effect=fake_run
+        ):
+            removed = client.cleanup_macos_keychain()
+
+        self.assertEqual(removed, 1)
+
+    def test_cleanup_raises_on_unexpected_exit_code(self):
+        client = sds_e2e.Client("/Applications/Moonlight.app", sds_e2e.Path("/tmp/sds-e2e-test"), sds_e2e.Path("qsi"))
+
+        def fake_run(cmd, capture_output=True, text=True):
+            return subprocess.CompletedProcess(cmd, 36, stdout="", stderr="user canceled")
+
+        with mock.patch.object(sds_e2e.sys, "platform", "darwin"), mock.patch.object(
+            sds_e2e.subprocess, "run", side_effect=fake_run
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                client.cleanup_macos_keychain()
+        self.assertIn("exit code 36", str(ctx.exception))
+        self.assertIn("user canceled", str(ctx.exception))
+
+    def test_cleanup_is_noop_on_non_darwin(self):
+        client = sds_e2e.Client("/Applications/Moonlight.app", sds_e2e.Path("/tmp/sds-e2e-test"), sds_e2e.Path("qsi"))
+        with mock.patch.object(sds_e2e.sys, "platform", "linux"), mock.patch.object(
+            sds_e2e.subprocess, "run", side_effect=AssertionError("security must not run on non-darwin")
+        ):
+            self.assertEqual(client.cleanup_macos_keychain(), 0)
+
+    def test_cmd_unpair_cleans_macos_keychain_and_prints_count(self):
+        class FakeHost:
+            name = "lab"
+
+            def read(self, key):
+                assert key == "state_file"
+                return '{"root": {"named_devices": [{"name": "owner"}]}}'
+
+        class FakeClient:
+            def cleanup_macos_keychain(self):
+                return 2
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            sds_e2e.cmd_unpair(FakeHost(), FakeClient())
+        self.assertIn("removed 0 test device(s) from lab", buf.getvalue())
+        self.assertIn("removed 2 macOS Keychain item(s)", buf.getvalue())
 
 
 if __name__ == "__main__":
