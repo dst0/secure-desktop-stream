@@ -2740,6 +2740,7 @@ async fn fleet_update_refuses_unreviewed_and_supports_offline_dry_run() {
         service_name: Some("sds-hosta-sunshine.service".into()),
         current_commit_hint: Some("1111111111111111".into()),
         current_version_hint: Some("2026.1201.0".into()),
+        host_os: None,
     };
 
     // Unreviewed working-tree builds must be refused hard
@@ -2960,6 +2961,7 @@ async fn fleet_update_security_rejections_work() {
             service_name: None,
             current_commit_hint: None,
             current_version_hint: None,
+            host_os: None,
         }],
         include_hosts: true,
         include_client: false,

@@ -113,6 +113,8 @@ pub struct FleetHostSpec {
     pub current_commit_hint: Option<String>,
     #[serde(default)]
     pub current_version_hint: Option<String>,
+    #[serde(default)]
+    pub host_os: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +125,8 @@ pub struct FleetHostStatus {
     pub ssh_target: Option<String>,
     #[serde(default)]
     pub https_port: Option<u16>,
+    #[serde(default)]
+    pub host_os: Option<String>,
     pub install_dir: Option<String>,
     pub service_name: Option<String>,
     #[serde(default)]
@@ -449,7 +453,25 @@ fn validate_fleet_host_spec(spec: &FleetHostSpec) -> Result<(), String> {
             let _ = validate_systemd_unit_name(svc).map_err(|e| e.to_string())?;
         }
     }
+    if let Some(ref os) = spec.host_os {
+        let trimmed = os.trim();
+        if !trimmed.is_empty()
+            && (trimmed.len() > 32
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        {
+            return Err(format!("Invalid host_os '{trimmed}'"));
+        }
+    }
     Ok(())
+}
+
+fn is_non_linux_host_os(host_os: Option<&str>) -> bool {
+    match host_os.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(os) => !os.eq_ignore_ascii_case("linux"),
+        None => false,
+    }
 }
 
 pub(crate) fn ssh_binary() -> &'static str {
@@ -1036,7 +1058,8 @@ pub fn resolve_ssh_target_from_config(host_ip: &str, entries: &[SshConfigHost]) 
             candidates.push((score, alias.clone()));
         }
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    // Stable sort preserves top-down ~/.ssh/config declaration order on equal scores.
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
     candidates.into_iter().next().map(|(_, s)| s)
 }
 
@@ -1284,6 +1307,7 @@ fn resolve_default_fleet_hosts(
                             service_name: None,
                             current_commit_hint: None,
                             current_version_hint: None,
+                            host_os: None,
                         });
                     }
                 } else if validate_ip_or_host(raw).is_ok() {
@@ -1298,6 +1322,7 @@ fn resolve_default_fleet_hosts(
                         service_name: None,
                         current_commit_hint: None,
                         current_version_hint: None,
+                        host_os: None,
                     });
                 }
             }
@@ -1325,6 +1350,7 @@ fn resolve_default_fleet_hosts(
                         service_name: ov.service_name.clone(),
                         current_commit_hint: None,
                         current_version_hint: None,
+                        host_os: None,
                     });
                 }
             }
@@ -1346,6 +1372,7 @@ fn resolve_default_fleet_hosts(
                         service_name: ov.service_name.clone(),
                         current_commit_hint: None,
                         current_version_hint: None,
+                        host_os: None,
                     });
                 }
             }
@@ -1410,6 +1437,7 @@ fn resolve_build_host_ssh(
     }
     Ok(hosts
         .iter()
+        .filter(|h| !is_non_linux_host_os(h.host_os.as_deref()))
         .find_map(|h| h.ssh_target.as_deref())
         .and_then(|s| validate_ssh_target(s).ok()))
 }
@@ -1634,6 +1662,42 @@ fn validate_version_token(raw: &str) -> Option<String> {
     Some(valid)
 }
 
+fn normalize_version_str(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed).trim();
+    (!stripped.is_empty()).then_some(stripped)
+}
+
+/// Compares two version strings after trimming whitespace and stripping any optional leading `v`.
+fn versions_match(target_ver: Option<&str>, cur_ver: Option<&str>) -> bool {
+    match (
+        target_ver.and_then(normalize_version_str),
+        cur_ver.and_then(normalize_version_str),
+    ) {
+        (Some(t), Some(c)) => t == c,
+        _ => false,
+    }
+}
+
+/// Returns true only when both the commit matches and (if `target_ver` is non-empty) the version matches.
+fn version_and_commit_match(
+    target_ver: Option<&str>,
+    cur_ver: Option<&str>,
+    target_commit: Option<&str>,
+    cur_commit: Option<&str>,
+) -> bool {
+    let commit_ok = match (target_commit, cur_commit) {
+        (Some(tc), Some(cc)) => commits_match(tc, cc),
+        _ => false,
+    };
+    let version_ok = if target_ver.and_then(normalize_version_str).is_some() {
+        versions_match(target_ver, cur_ver)
+    } else {
+        true
+    };
+    commit_ok && version_ok
+}
+
 fn atomic_advance_pct(pct: &AtomicU8, candidate: u8) -> bool {
     let mut cur = pct.load(Ordering::Relaxed);
     while candidate > cur {
@@ -1712,9 +1776,12 @@ fn classify_mac_client_progress_pct(line: &str) -> Option<(u8, &'static str)> {
 }
 
 fn host_results_allow_client_swap(results: &[FleetHostUpdateResult]) -> bool {
-    results
-        .iter()
-        .all(|r| matches!(r.status.as_str(), "updated" | "up_to_date" | "cancelled"))
+    results.iter().all(|r| {
+        matches!(
+            r.status.as_str(),
+            "updated" | "up_to_date" | "cancelled" | "skipped"
+        )
+    })
 }
 
 enum HostBuildOutcome {
@@ -1748,6 +1815,34 @@ async fn run_git_capture(repo_dir: &Path, args: &[&str]) -> Result<String, Strin
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Resolves Sunshine's target version from `origin/main:VERSION.txt`, falling back to
+/// the `%cd` commit-date build version when `VERSION.txt` is absent on older refs.
+async fn resolve_sunshine_target_version(sunshine_dir: &Path) -> Result<String, String> {
+    match run_git_capture(sunshine_dir, &["show", "origin/main:VERSION.txt"]).await {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            let stripped = normalize_version_str(trimmed).unwrap_or(trimmed);
+            validate_version_token(stripped).ok_or_else(|| {
+                format!("Invalid sunshine origin/main:VERSION.txt token '{trimmed}'")
+            })
+        }
+        Err(_) => Ok(validate_build_version(
+            &run_git_capture(
+                sunshine_dir,
+                &[
+                    "show",
+                    "-s",
+                    "--format=%cd",
+                    "--date=format:%Y.%m%d.%H%M%S",
+                    "origin/main",
+                ],
+            )
+            .await?,
+        )
+        .unwrap_or_else(|_| dynamic_numeric_build_version(None, now_unix()))),
+    }
 }
 
 async fn resolve_git_targets(
@@ -1792,20 +1887,7 @@ async fn resolve_git_targets(
             )
             .map_err(|e| format!("sunshine origin/main: {e}"))?;
             let short = commit[..8.min(commit.len())].to_string();
-            let version = validate_build_version(
-                &run_git_capture(
-                    &sunshine_dir,
-                    &[
-                        "show",
-                        "-s",
-                        "--format=%cd",
-                        "--date=format:%Y.%m%d.%H%M%S",
-                        "origin/main",
-                    ],
-                )
-                .await?,
-            )
-            .unwrap_or_else(|_| dynamic_numeric_build_version(None, now_unix()));
+            let version = resolve_sunshine_target_version(&sunshine_dir).await?;
             let subject =
                 run_git_capture(&sunshine_dir, &["log", "-1", "--format=%s", "origin/main"])
                     .await
@@ -2077,7 +2159,9 @@ pub fn read_installed_client_status(
     target_client_version: Option<&str>,
     target_protocol_commit: Option<&str>,
 ) -> FleetClientStatus {
-    let clean_target_version = target_client_version.and_then(validate_version_token);
+    let clean_target_version = target_client_version
+        .and_then(normalize_version_str)
+        .and_then(validate_version_token);
     let app = find_installed_macos_client_app(scope, explicit);
     let Some(app_path) = app else {
         return FleetClientStatus {
@@ -2102,7 +2186,7 @@ pub fn read_installed_client_status(
             Ok(parsed) => (
                 validate_git_commit_hex(&parsed.client_commit).ok(),
                 validate_git_commit_hex(&parsed.protocol_commit).ok(),
-                validate_version_token(&parsed.client_version),
+                normalize_version_str(&parsed.client_version).and_then(validate_version_token),
                 parsed.client_dirty,
                 None,
             ),
@@ -2128,7 +2212,12 @@ pub fn read_installed_client_status(
     let update_available = match target_client_commit {
         Some(tc) => {
             dirty
-                || cur_commit.as_deref() != Some(tc)
+                || !version_and_commit_match(
+                    clean_target_version.as_deref(),
+                    cur_version.as_deref(),
+                    Some(tc),
+                    cur_commit.as_deref(),
+                )
                 || target_protocol_commit.is_some_and(|tp| cur_proto.as_deref() != Some(tp))
         }
         None => false,
@@ -2541,9 +2630,22 @@ fn evaluate_probe_for_inspect(
 async fn inspect_single_host(
     spec: FleetHostSpec,
     target_commit: Option<String>,
+    target_version: Option<String>,
     strict_ssh_host_key: bool,
 ) -> FleetHostStatus {
     let https_port = spec.https_port.unwrap_or(47984);
+    let hint_commit = spec
+        .current_commit_hint
+        .as_deref()
+        .and_then(|c| validate_git_commit_hex(c).ok());
+    let hint_version = spec.current_version_hint.clone();
+    let hint_matches = version_and_commit_match(
+        target_version.as_deref(),
+        hint_version.as_deref(),
+        target_commit.as_deref(),
+        hint_commit.as_deref(),
+    );
+
     if let Err(e) = verify_host_resolves_lan(&spec.host_ip, https_port).await {
         return FleetHostStatus {
             uuid: spec.uuid,
@@ -2551,6 +2653,7 @@ async fn inspect_single_host(
             host_ip: spec.host_ip,
             ssh_target: spec.ssh_target,
             https_port: spec.https_port,
+            host_os: spec.host_os,
             install_dir: spec.install_dir,
             service_name: spec.service_name,
             cert_path: None,
@@ -2558,8 +2661,8 @@ async fn inspect_single_host(
             service_active: false,
             pq_tls_ok: false,
             pinned_cert_sha256: spec.pinned_cert_sha256,
-            current_commit: spec.current_commit_hint,
-            current_version: spec.current_version_hint,
+            current_commit: hint_commit,
+            current_version: hint_version,
             current_binary_sha256: None,
             target_commit,
             update_available: false,
@@ -2567,13 +2670,15 @@ async fn inspect_single_host(
         };
     }
 
-    let Some(ref ssh_target) = spec.ssh_target else {
+    if is_non_linux_host_os(spec.host_os.as_deref()) {
+        let update_available = target_commit.is_some() && !hint_matches;
         return FleetHostStatus {
             uuid: spec.uuid,
             name: spec.name,
             host_ip: spec.host_ip,
-            ssh_target: None,
+            ssh_target: spec.ssh_target,
             https_port: spec.https_port,
+            host_os: spec.host_os,
             install_dir: spec.install_dir,
             service_name: spec.service_name,
             cert_path: None,
@@ -2581,11 +2686,36 @@ async fn inspect_single_host(
             service_active: false,
             pq_tls_ok: false,
             pinned_cert_sha256: spec.pinned_cert_sha256,
-            current_commit: spec.current_commit_hint,
-            current_version: spec.current_version_hint,
+            current_commit: hint_commit,
+            current_version: hint_version,
             current_binary_sha256: None,
             target_commit,
-            update_available: true,
+            update_available,
+            error: None,
+        };
+    }
+
+    let Some(ref ssh_target) = spec.ssh_target else {
+        let update_available = target_commit.is_some() && !hint_matches;
+        return FleetHostStatus {
+            uuid: spec.uuid,
+            name: spec.name,
+            host_ip: spec.host_ip,
+            ssh_target: None,
+            https_port: spec.https_port,
+            host_os: spec.host_os,
+            install_dir: spec.install_dir,
+            service_name: spec.service_name,
+            cert_path: None,
+            reachable: false,
+            service_active: false,
+            pq_tls_ok: false,
+            pinned_cert_sha256: spec.pinned_cert_sha256,
+            current_commit: hint_commit,
+            current_version: hint_version,
+            current_binary_sha256: None,
+            target_commit,
+            update_available,
             error: Some("No SSH target configured or matched in ~/.ssh/config".into()),
         };
     };
@@ -2649,23 +2779,15 @@ async fn inspect_single_host(
         (None, None) => None,
     };
 
-    let cur_commit = parsed.commit.or_else(|| {
-        spec.current_commit_hint
-            .as_deref()
-            .and_then(|c| validate_git_commit_hex(c).ok())
-    });
-    let cur_version = parsed.version.or(spec.current_version_hint);
-    let healthy_and_matching = reachable
-        && pq_tls_ok
-        && combined_err.is_none()
-        && match (&target_commit, &cur_commit) {
-            (Some(tc), Some(cc)) => commits_match(tc, cc),
-            _ => false,
-        };
-    let update_available = match &target_commit {
-        Some(_) => !healthy_and_matching,
-        None => false,
-    };
+    let cur_commit = parsed.commit.or(hint_commit);
+    let cur_version = parsed.version.or(hint_version);
+    let version_and_commit_matches = version_and_commit_match(
+        target_version.as_deref(),
+        cur_version.as_deref(),
+        target_commit.as_deref(),
+        cur_commit.as_deref(),
+    );
+    let update_available = target_commit.is_some() && !version_and_commit_matches;
 
     FleetHostStatus {
         uuid: spec.uuid,
@@ -2673,6 +2795,7 @@ async fn inspect_single_host(
         host_ip: spec.host_ip,
         ssh_target: Some(ssh_target.clone()),
         https_port: spec.https_port,
+        host_os: spec.host_os,
         install_dir: parsed.install_dir.or(spec.install_dir),
         service_name: parsed.service_name.or(spec.service_name),
         cert_path: parsed.cert_path,
@@ -2743,6 +2866,9 @@ pub async fn collect_fleet_status(
     };
 
     let target_sunshine_commit = git_targets.as_ref().map(|g| g.sunshine_commit.clone());
+    let target_sunshine_version = git_targets
+        .as_ref()
+        .and_then(|g| (!g.sunshine_version.is_empty()).then(|| g.sunshine_version.clone()));
     let target_client_commit = git_targets.as_ref().map(|g| g.client_commit.clone());
     let target_protocol_commit = git_targets
         .as_ref()
@@ -2751,10 +2877,11 @@ pub async fn collect_fleet_status(
     let mut join_set = JoinSet::new();
     for (idx, spec) in hosts_in.into_iter().enumerate() {
         let tc = target_sunshine_commit.clone();
+        let tv = target_sunshine_version.clone();
         join_set.spawn(async move {
             (
                 idx,
-                inspect_single_host(spec, tc, strict_ssh_host_key).await,
+                inspect_single_host(spec, tc, tv, strict_ssh_host_key).await,
             )
         });
     }
@@ -5479,10 +5606,12 @@ pub async fn run_fleet_update(
     let mut host_statuses = Vec::new();
     if req.include_hosts {
         let mut js = JoinSet::new();
+        let tv_base = (!git.sunshine_version.is_empty()).then(|| git.sunshine_version.clone());
         for (idx, spec) in hosts_in.into_iter().enumerate() {
             let tc = Some(git.sunshine_commit.clone());
+            let tv = tv_base.clone();
             let strict = req.strict_ssh_host_key;
-            js.spawn(async move { (idx, inspect_single_host(spec, tc, strict).await) });
+            js.spawn(async move { (idx, inspect_single_host(spec, tc, tv, strict).await) });
         }
         let mut indexed = Vec::new();
         while let Some(res) = js.join_next().await {
@@ -5498,7 +5627,44 @@ pub async fn run_fleet_update(
     let mut host_results = Vec::new();
     let mut hosts_needing_update: Vec<FleetHostStatus> = Vec::new();
     for h in host_statuses {
-        if should_skip_up_to_date_host(&h, req.force) {
+        if is_non_linux_host_os(h.host_os.as_deref()) {
+            let os_label = h.host_os.as_deref().unwrap_or("non-linux");
+            let r = FleetHostUpdateResult {
+                uuid: h.uuid.clone(),
+                name: h.name.clone(),
+                host_ip: h.host_ip.clone(),
+                ssh_target: h.ssh_target.clone().unwrap_or_default(),
+                install_dir: h.install_dir.clone().unwrap_or_default(),
+                service_name: h.service_name.clone().unwrap_or_default(),
+                status: if !h.update_available {
+                    "up_to_date".into()
+                } else {
+                    "skipped".into()
+                },
+                previous_commit: h.current_commit.clone(),
+                new_commit: h.current_commit.clone(),
+                new_version: h.current_version.clone(),
+                binary_sha256: None,
+                assets_manifest_sha256: None,
+                pq_tls_verified: h.pq_tls_ok,
+                rolled_back: false,
+                error: None,
+            };
+            let target_key = host_target_key(&h.uuid, &h.host_ip, &h.name);
+            emit_event(
+                &tx,
+                "deploy-host",
+                &target_key,
+                "ok",
+                100,
+                format!(
+                    "Skipping automated Linux SSH deployment for {os_label} host {}",
+                    h.name
+                ),
+                Some(r.clone()),
+            );
+            host_results.push(r);
+        } else if should_skip_up_to_date_host(&h, req.force) {
             let r = FleetHostUpdateResult {
                 uuid: h.uuid.clone(),
                 name: h.name.clone(),
@@ -7007,6 +7173,7 @@ mod tests {
                 service_name: None,
                 current_commit_hint: None,
                 current_version_hint: None,
+                host_os: None,
             }],
             &[],
             &loaded,
@@ -7546,6 +7713,7 @@ mod tests {
             host_ip: "192.168.10.50".into(),
             ssh_target: Some("linux-host".into()),
             https_port: Some(47984),
+            host_os: None,
             install_dir: Some("/opt/secure-desktop-stream-host".into()),
             service_name: Some("sds-host-sunshine.service".into()),
             cert_path: None,
@@ -7880,6 +8048,7 @@ mod tests {
                 service_name: None,
                 current_commit_hint: None,
                 current_version_hint: None,
+                host_os: None,
             }],
             &[],
             &loaded,
@@ -7979,5 +8148,278 @@ mod tests {
         let inspect_script = build_host_inspect_script(None, None);
         assert!(inspect_script.contains("$(basename \"$bin\")"));
         assert!(inspect_script.contains("c_base=$(basename \"$c\")"));
+    }
+
+    #[test]
+    fn version_and_commit_match_and_ssh_config_order() {
+        let c1 = "0123456789abcdef0123456789abcdef01234567";
+        let c2 = "fedcba9876543210fedcba9876543210fedcba98";
+
+        // Same commit + different version -> false
+        assert!(!version_and_commit_match(
+            Some("1.2.4"),
+            Some("1.2.3"),
+            Some(c1),
+            Some(c1),
+        ));
+        // Same version + different commit -> false
+        assert!(!version_and_commit_match(
+            Some("1.2.3"),
+            Some("1.2.3"),
+            Some(c1),
+            Some(c2),
+        ));
+        // Same version + same commit -> true (including optional leading `v` normalization)
+        assert!(version_and_commit_match(
+            Some("1.2.3"),
+            Some("1.2.3"),
+            Some(c1),
+            Some(c1),
+        ));
+        assert!(version_and_commit_match(
+            Some("v1.2.3"),
+            Some(" 1.2.3 "),
+            Some(c1),
+            Some(c1),
+        ));
+        // CalVer vs SemVer mismatch even with matching commit -> false
+        assert!(!version_and_commit_match(
+            Some("0.24.0"),
+            Some("2026.1208.010000"),
+            Some(c1),
+            Some(c1),
+        ));
+        // Empty target version matches solely by commit; missing cur version fails when target_ver is non-empty
+        assert!(version_and_commit_match(Some(""), None, Some(c1), Some(c1),));
+        assert!(!version_and_commit_match(
+            Some("0.24.0"),
+            None,
+            Some(c1),
+            Some(c1),
+        ));
+
+        // resolve_ssh_target_from_config picks earlier equal-score alias over lexicographically smaller later alias
+        let entries = parse_ssh_config_text(
+            "Host zeta-host\n  HostName 192.168.10.42\nHost alpha-host\n  HostName 192.168.10.42\n",
+        );
+        assert_eq!(
+            resolve_ssh_target_from_config("192.168.10.42", &entries).as_deref(),
+            Some("zeta-host")
+        );
+
+        // Local Mac client status also requires both version and commit to match.
+        let tmp = tempfile::tempdir().unwrap();
+        let app_dir = tmp.path().join("Moonlight Secure Desktop.app");
+        let resources = app_dir.join("Contents/Resources");
+        fs::create_dir_all(&resources).unwrap();
+        fs::write(
+            resources.join("sds-build.json"),
+            format!(
+                r#"{{"client_commit":"{c1}","protocol_commit":"{c2}","client_dirty":false,"client_version":"6.3.2"}}"#
+            ),
+        )
+        .unwrap();
+        let client_ver_mismatch = read_installed_client_status(
+            InstallScope::User,
+            Some(&app_dir),
+            Some(c1),
+            Some("6.3.3"),
+            Some(c2),
+        );
+        assert!(
+            client_ver_mismatch.update_available,
+            "same commit with differing version must require client update"
+        );
+        let client_ver_match = read_installed_client_status(
+            InstallScope::User,
+            Some(&app_dir),
+            Some(c1),
+            Some("v6.3.2"),
+            Some(c2),
+        );
+        assert!(!client_ver_match.update_available);
+    }
+
+    #[tokio::test]
+    async fn inspect_single_host_handles_ssh_error_and_non_linux_hosts() {
+        let target_commit = "0123456789abcdef0123456789abcdef01234567";
+        let other_commit = "abcdef0123456789abcdef0123456789abcdef01";
+
+        // 1. Linux host with matching version+commit and SSH error -> update_available == false, error.is_some()
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let linux_no_ssh = FleetHostSpec {
+            uuid: "u-linux-1".into(),
+            name: "linux-no-ssh".into(),
+            host_ip: "127.0.0.1".into(),
+            ssh_target: None,
+            https_port: Some(closed_port),
+            pinned_cert_sha256: None,
+            install_dir: None,
+            service_name: None,
+            current_commit_hint: Some(target_commit.into()),
+            current_version_hint: Some("0.24.0".into()),
+            host_os: None,
+        };
+        let status_no_ssh = inspect_single_host(
+            linux_no_ssh,
+            Some(target_commit.into()),
+            Some("0.24.0".into()),
+            false,
+        )
+        .await;
+        assert!(!status_no_ssh.update_available);
+        assert!(status_no_ssh.error.is_some());
+
+        let linux_ssh_err = FleetHostSpec {
+            uuid: "u-linux-2".into(),
+            name: "linux-ssh-err".into(),
+            host_ip: "127.0.0.1".into(),
+            ssh_target: Some("8.8.8.8".into()), // rejected by verify_ssh_target_is_lan before spawning ssh
+            https_port: Some(closed_port),
+            pinned_cert_sha256: None,
+            install_dir: None,
+            service_name: None,
+            current_commit_hint: Some(target_commit.into()),
+            current_version_hint: Some("0.24.0".into()),
+            host_os: Some("linux".into()),
+        };
+        let status_ssh_err = inspect_single_host(
+            linux_ssh_err,
+            Some(target_commit.into()),
+            Some("0.24.0".into()),
+            false,
+        )
+        .await;
+        assert!(!status_ssh_err.update_available);
+        assert!(status_ssh_err.error.is_some());
+
+        // 2. Windows host skips Linux SSH probe (even with ProxyJump-style target) and evaluates update_available by version + commit
+        let win_matching = FleetHostSpec {
+            uuid: "u-win-1".into(),
+            name: "windows-host".into(),
+            host_ip: "127.0.0.1".into(),
+            ssh_target: Some("win-via-proxyjump".into()),
+            https_port: Some(closed_port),
+            pinned_cert_sha256: None,
+            install_dir: None,
+            service_name: None,
+            current_commit_hint: Some(target_commit.into()),
+            current_version_hint: Some("v0.24.0".into()),
+            host_os: Some("windows".into()),
+        };
+        let win_status_ok = inspect_single_host(
+            win_matching.clone(),
+            Some(target_commit.into()),
+            Some("0.24.0".into()),
+            false,
+        )
+        .await;
+        assert!(!win_status_ok.update_available);
+        assert_eq!(win_status_ok.error, None);
+        assert_eq!(win_status_ok.host_os.as_deref(), Some("windows"));
+
+        // Version mismatch -> update_available == true, error == None
+        let win_status_ver_mismatch = inspect_single_host(
+            win_matching,
+            Some(target_commit.into()),
+            Some("0.25.0".into()),
+            false,
+        )
+        .await;
+        assert!(win_status_ver_mismatch.update_available);
+        assert_eq!(win_status_ver_mismatch.error, None);
+
+        // Commit mismatch -> update_available == true, error == None
+        let win_commit_mismatch = FleetHostSpec {
+            current_commit_hint: Some(other_commit.into()),
+            current_version_hint: Some("0.24.0".into()),
+            ssh_target: None,
+            ..FleetHostSpec {
+                uuid: "u-win-2".into(),
+                name: "windows-host-2".into(),
+                host_ip: "127.0.0.1".into(),
+                ssh_target: None,
+                https_port: Some(closed_port),
+                pinned_cert_sha256: None,
+                install_dir: None,
+                service_name: None,
+                current_commit_hint: None,
+                current_version_hint: None,
+                host_os: Some("windows".into()),
+            }
+        };
+        let win_status_commit_mismatch = inspect_single_host(
+            win_commit_mismatch,
+            Some(target_commit.into()),
+            Some("0.24.0".into()),
+            false,
+        )
+        .await;
+        assert!(win_status_commit_mismatch.update_available);
+        assert_eq!(win_status_commit_mismatch.error, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_sunshine_target_version_reads_version_txt_and_falls_back_to_commit_date() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("sunshine");
+        let git_ok = |args: &[&str], extra_env: &[(&str, &str)]| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(&repo).args(args);
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let init_out = std::process::Command::new("git")
+            .args(["init", "--initial-branch=main", repo.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(init_out.status.success());
+        git_ok(&["config", "user.name", "Test"], &[]);
+        git_ok(&["config", "user.email", "test@localhost.invalid"], &[]);
+
+        // 1. Older ref without VERSION.txt falls back to %cd commit date (even if legacy VERSION exists).
+        fs::write(repo.join("README.md"), "sunshine\n").unwrap();
+        git_ok(&["add", "README.md"], &[]);
+        git_ok(
+            &["commit", "-m", "old ref without VERSION.txt"],
+            &[
+                ("GIT_AUTHOR_DATE", "2026-12-17T08:39:00+0000"),
+                ("GIT_COMMITTER_DATE", "2026-12-17T08:39:00+0000"),
+            ],
+        );
+        git_ok(&["update-ref", "refs/remotes/origin/main", "HEAD"], &[]);
+        let fallback_ver = resolve_sunshine_target_version(&repo).await.unwrap();
+        assert_eq!(fallback_ver, "2026.1217.083900");
+
+        // 2. VERSION.txt present on origin/main (with optional leading `v` and CRLF) is used.
+        fs::write(repo.join("VERSION.txt"), "v0.24.0\r\n").unwrap();
+        git_ok(&["add", "VERSION.txt"], &[]);
+        git_ok(&["commit", "-m", "add VERSION.txt"], &[]);
+        git_ok(&["update-ref", "refs/remotes/origin/main", "HEAD"], &[]);
+        let semver = resolve_sunshine_target_version(&repo).await.unwrap();
+        assert_eq!(semver, "0.24.0");
+
+        // 3. Invalid VERSION.txt token returns a clear error naming origin/main:VERSION.txt.
+        fs::write(repo.join("VERSION.txt"), "invalid-token\n").unwrap();
+        git_ok(&["add", "VERSION.txt"], &[]);
+        git_ok(&["commit", "-m", "invalid VERSION.txt"], &[]);
+        git_ok(&["update-ref", "refs/remotes/origin/main", "HEAD"], &[]);
+        let err = resolve_sunshine_target_version(&repo).await.unwrap_err();
+        assert!(
+            err.contains("origin/main:VERSION.txt"),
+            "unexpected error: {err}"
+        );
     }
 }
