@@ -28,7 +28,21 @@ AUTO_DEPS=${SDS_AUTO_INSTALL_DEPS:-1}
 VERSION=${BUILD_VERSION:-2026.1120.205658}
 BRANCH=${BRANCH:-main}
 SDS_COMMIT=${SDS_BUILD_COMMIT:-$(git -C "$WT" rev-parse HEAD 2>/dev/null || true)}
-SDS_VER=${SDS_BUILD_VERSION:-$(git -C "$WT" show -s --format=%cd --date=format:%Y.%m%d.%H%M%S HEAD 2>/dev/null || printf '%s' "$VERSION")}
+if [[ -n "${SDS_BUILD_VERSION:-}" ]]; then
+  SDS_VER=$SDS_BUILD_VERSION
+elif [[ -f "$WT/VERSION.txt" ]]; then
+  raw_wt_ver=$(tr -d '\r' < "$WT/VERSION.txt")
+  raw_wt_ver=${raw_wt_ver#"${raw_wt_ver%%[![:space:]]*}"}
+  raw_wt_ver=${raw_wt_ver%"${raw_wt_ver##*[![:space:]]}"}
+  if [[ $raw_wt_ver =~ ^v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?)$ ]]; then
+    SDS_VER=${BASH_REMATCH[1]}
+  else
+    echo "invalid SemVer in $WT/VERSION.txt: $raw_wt_ver" >&2
+    exit 2
+  fi
+else
+  SDS_VER=$(git -C "$WT" show -s --format=%cd --date=format:%Y.%m%d.%H%M%S HEAD 2>/dev/null || printf '%s' "$VERSION")
+fi
 for a in "$@"; do
   case $a in
     --tests) TESTS="*" ;;
