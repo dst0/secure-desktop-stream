@@ -230,24 +230,27 @@ class Client:
     def cleanup_macos_keychain(self) -> int:
         if sys.platform != "darwin":
             return 0
-        service = macos_keychain_service_for_ini(self.ini)
+        physical_ini = Path(os.path.realpath(self.folder)) / "secure-desktop-stream.local" / "Moonlight.ini"
+        service = macos_keychain_service_for_ini(physical_ini)
         removed = 0
         for account in ("client-key", "client-key-legacy-backup"):
-            res = subprocess.run(
-                ["security", "delete-generic-password", "-s", service, "-a", account],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode == 0:
-                removed += 1
-            elif res.returncode == 44:
-                continue
-            else:
-                detail = (res.stderr or res.stdout or "").strip()
-                raise RuntimeError(
-                    f"security delete-generic-password failed for {service} ({account}) "
-                    f"with exit code {res.returncode}: {detail}"
+            for _ in range(10):
+                res = subprocess.run(
+                    ["security", "delete-generic-password", "-s", service, "-a", account],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
                 )
+                if res.returncode == 0:
+                    removed += 1
+                elif res.returncode == 44:
+                    break
+                else:
+                    detail = (res.stderr or res.stdout or "").strip()
+                    raise RuntimeError(
+                        f"security delete-generic-password failed for {service} ({account}) "
+                        f"with exit code {res.returncode}: {detail}"
+                    )
         return removed
 
 
@@ -972,7 +975,10 @@ def cmd_unpair(host: Host, client: Client) -> None:
         finally:
             host.unit("start")
     kc_removed = client.cleanup_macos_keychain()
-    print(f"removed {removed} test device(s) from {host.name}; removed {kc_removed} macOS Keychain item(s)")
+    msg = f"removed {removed} test device(s) from {host.name}"
+    if sys.platform == "darwin":
+        msg += f"; removed {kc_removed} macOS Keychain item(s)"
+    print(msg)
 
 
 def main(argv: list[str] | None = None) -> int:
