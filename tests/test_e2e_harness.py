@@ -428,6 +428,88 @@ class PairV2CryptoTests(unittest.TestCase):
 
         self.assertIn("terminated", cancelled)
 
+    def test_pair_v2_identity_runs_confirm_while_approve_waits(self):
+        import threading
+        import urllib.parse
+
+        confirm_seen = threading.Event()
+        approve_released = threading.Event()
+        captured_pin = {}
+        peer_der = b"MOCK-SERVER-DER"
+        srv_fp = hashlib.sha384(peer_der).digest()
+        srv_nonce = b"\x02" * 32
+        cli_fp = b"\x01" * 48
+        unique_id = "0123456789ABCDEF"
+        h_t_box = {}
+        orig_cert_der = sds_e2e._cert_der_and_sha384
+        orig_tls = sds_e2e._tls13_get_pair_v2
+        orig_open = sds_e2e.aes_256_gcm_open
+        orig_seal = sds_e2e.aes_256_gcm_seal
+        orig_verify = sds_e2e._verify_sha384_der_cert
+        orig_sign = sds_e2e._sign_sha384
+        try:
+            sds_e2e._cert_der_and_sha384 = lambda pem, ossl: (b"DER", cli_fp)
+            sds_e2e._verify_sha384_der_cert = lambda der, data, sig, ossl: True
+            sds_e2e._sign_sha384 = lambda kpath, data, ossl: b"CSIG"
+            sds_e2e.aes_256_gcm_seal = lambda k, iv, aad, pt, ossl: b"PROOF"
+
+            def fake_open(key, iv, aad, ct, ossl):
+                if ct == b"S2C":
+                    return srv_fp + len(peer_der).to_bytes(2, "big") + peer_der + (4).to_bytes(2, "big") + b"SSIG"
+                return b"SDS-PAIRED-V2\x00" + h_t_box["ht"]
+
+            sds_e2e.aes_256_gcm_open = fake_open
+
+            def fake_tls(addr, port, path, cpath, kpath, ossl, cancel_event=None, proc_sink=None):
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                phrase = qs["phrase"][0]
+                if phrase == "init":
+                    salt = bytes.fromhex(qs["salt"][0])
+                    cli_nonce = bytes.fromhex(qs["clientnonce"][0])
+                    h_t_box["ht"] = sds_e2e.compute_pair_v2_transcript_hash(
+                        salt, cli_nonce, srv_nonce, cli_fp, srv_fp, unique_id
+                    )
+                    xml = (
+                        f"<root><paired>1</paired>"
+                        f"<servernonce>{srv_nonce.hex()}</servernonce>"
+                        f"<serverfp>{srv_fp.hex()}</serverfp>"
+                        f"<iv>{(bytes([3]) * 12).hex()}</iv>"
+                        f"<payload>{b'S2C'.hex()}</payload></root>"
+                    )
+                    return peer_der, xml
+                self.assertEqual(phrase, "confirm")
+                confirm_seen.set()
+                xml = f"<root><paired>1</paired><iv>{(bytes([4]) * 12).hex()}</iv><receipt>{b'RCPT'.hex()}</receipt></root>"
+                return peer_der, xml
+
+            sds_e2e._tls13_get_pair_v2 = fake_tls
+
+            def blocking_approve(pin, lbl, abort_cb=None):
+                captured_pin["pin"] = pin
+                if not confirm_seen.wait(timeout=5):
+                    raise RuntimeError("deadlock: approve_fn blocked before phrase=confirm")
+                approve_released.set()
+
+            with tempfile.TemporaryDirectory() as d:
+                dp = sds_e2e.Path(d)
+                (dp / "c.pem").write_text("CERT")
+                (dp / "k.pem").write_text("KEY")
+                got = sds_e2e.pair_v2_identity(
+                    "127.0.0.1", 47984, dp / "c.pem", dp / "k.pem", "lbl", unique_id, "openssl", blocking_approve
+                )
+        finally:
+            sds_e2e._cert_der_and_sha384 = orig_cert_der
+            sds_e2e._tls13_get_pair_v2 = orig_tls
+            sds_e2e.aes_256_gcm_open = orig_open
+            sds_e2e.aes_256_gcm_seal = orig_seal
+            sds_e2e._verify_sha384_der_cert = orig_verify
+            sds_e2e._sign_sha384 = orig_sign
+
+        self.assertEqual(got, peer_der)
+        self.assertTrue(confirm_seen.is_set())
+        self.assertTrue(approve_released.is_set())
+        self.assertEqual(len(captured_pin["pin"]), 4)
+
 
 class ReportTests(unittest.TestCase):
     def test_report_fails_when_any_flow_fails(self):

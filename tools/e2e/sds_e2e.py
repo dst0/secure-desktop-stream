@@ -793,7 +793,9 @@ def pair_v2_identity(
     })
 
     result_box: dict = {}
+    approve_box: dict = {}
     cancel_ev = threading.Event()
+    stage1_signal = threading.Event()
     proc_sink: list[subprocess.Popen] = []
 
     def _run_init():
@@ -810,90 +812,116 @@ def pair_v2_identity(
             )
         except BaseException as exc:  # noqa: BLE001
             result_box["err"] = exc
+        finally:
+            stage1_signal.set()
 
     def _init_abort_check() -> str | None:
         if "err" in result_box:
             return str(result_box["err"])
         return None
 
-    t = threading.Thread(target=_run_init, daemon=True)
-    t.start()
-    try:
-        params = inspect.signature(approve_fn).parameters
-        if len(params) >= 3 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()):
-            approve_fn(pin, device_label, _init_abort_check)
-        else:
-            approve_fn(pin, device_label)
-    except BaseException:
+    def _run_approve():
+        try:
+            params = inspect.signature(approve_fn).parameters
+            if len(params) >= 3 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()):
+                approve_fn(pin, device_label, _init_abort_check)
+            else:
+                approve_fn(pin, device_label)
+        except BaseException as exc:  # noqa: BLE001
+            approve_box["err"] = exc
+            stage1_signal.set()
+
+    t_init = threading.Thread(target=_run_init, daemon=True)
+    t_approve = threading.Thread(target=_run_approve, daemon=True)
+    t_init.start()
+    t_approve.start()
+
+    def _cancel_init() -> None:
         cancel_ev.set()
-        for p in proc_sink:
+        for p in list(proc_sink):
             if p.poll() is None:
                 p.terminate()
-        t.join(timeout=5)
-        for p in proc_sink:
+        t_init.join(timeout=5)
+        for p in list(proc_sink):
             if p.poll() is None:
                 p.kill()
-        raise
-    t.join(timeout=30)
+
+    stage1_signal.wait(timeout=30)
+    if "err" in approve_box:
+        _cancel_init()
+        t_approve.join(timeout=5)
+        raise approve_box["err"]
+    if t_init.is_alive():
+        _cancel_init()
+        t_approve.join(timeout=5)
+        raise RuntimeError(f"/pair-v2 init timed out for {device_label}")
     if "err" in result_box:
+        t_approve.join(timeout=5)
         raise result_box["err"]
     if "res" not in result_box:
-        cancel_ev.set()
-        for p in proc_sink:
-            if p.poll() is None:
-                p.terminate()
-        t.join(timeout=5)
+        _cancel_init()
+        t_approve.join(timeout=5)
         raise RuntimeError(f"/pair-v2 init timed out for {device_label}")
 
-    peer_der, init_xml = result_box["res"]
-    root = ET.fromstring(init_xml)
-    if root.findtext("paired") != "1":
-        raise RuntimeError(f"/pair-v2 Stage 1 failed: {init_xml}")
-    server_nonce = bytes.fromhex(root.findtext("servernonce", ""))
-    server_fp_xml = bytes.fromhex(root.findtext("serverfp", ""))
-    iv_s2c = bytes.fromhex(root.findtext("iv", ""))
-    sealed_s2c = bytes.fromhex(root.findtext("payload", ""))
-    tls_server_fp = hashlib.sha384(peer_der).digest()
-    if server_fp_xml != tls_server_fp:
-        raise RuntimeError("/pair-v2 TLS server fingerprint mismatch")
+    try:
+        peer_der, init_xml = result_box["res"]
+        root = ET.fromstring(init_xml)
+        if root.findtext("paired") != "1":
+            raise RuntimeError(f"/pair-v2 Stage 1 failed: {init_xml}")
+        server_nonce = bytes.fromhex(root.findtext("servernonce", ""))
+        server_fp_xml = bytes.fromhex(root.findtext("serverfp", ""))
+        iv_s2c = bytes.fromhex(root.findtext("iv", ""))
+        sealed_s2c = bytes.fromhex(root.findtext("payload", ""))
+        tls_server_fp = hashlib.sha384(peer_der).digest()
+        if server_fp_xml != tls_server_fp:
+            raise RuntimeError("/pair-v2 TLS server fingerprint mismatch")
 
-    h_t = compute_pair_v2_transcript_hash(salt, client_nonce, server_nonce, client_fp, tls_server_fp, unique_id)
-    k_s2c = hkdf_sha384(pin.encode("utf-8"), h_t, b"SDS-PAIR-V2-S2C\x00" + h_t, 32)
-    k_c2s = hkdf_sha384(pin.encode("utf-8"), h_t, b"SDS-PAIR-V2-C2S\x00" + h_t, 32)
-    k_receipt = hkdf_sha384(pin.encode("utf-8"), h_t, b"SDS-PAIR-V2-RECEIPT\x00" + h_t, 32)
+        h_t = compute_pair_v2_transcript_hash(salt, client_nonce, server_nonce, client_fp, tls_server_fp, unique_id)
+        k_s2c = hkdf_sha384(pin.encode("utf-8"), h_t, b"SDS-PAIR-V2-S2C\x00" + h_t, 32)
+        k_c2s = hkdf_sha384(pin.encode("utf-8"), h_t, b"SDS-PAIR-V2-C2S\x00" + h_t, 32)
+        k_receipt = hkdf_sha384(pin.encode("utf-8"), h_t, b"SDS-PAIR-V2-RECEIPT\x00" + h_t, 32)
 
-    plain_s2c = aes_256_gcm_open(k_s2c, iv_s2c, b"SDS-PAIR-V2-S2C\x00" + h_t, sealed_s2c, openssl_bin)
-    emb_fp = plain_s2c[:48]
-    der_len = int.from_bytes(plain_s2c[48:50], "big")
-    emb_der = plain_s2c[50:50 + der_len]
-    sig_len = int.from_bytes(plain_s2c[50 + der_len:52 + der_len], "big")
-    srv_sig = plain_s2c[52 + der_len:52 + der_len + sig_len]
-    if emb_fp != tls_server_fp or emb_der != peer_der:
-        raise RuntimeError("/pair-v2 embedded server cert mismatch")
-    if not _verify_sha384_der_cert(peer_der, b"SDS-PAIR-V2-SERVER-SIG\x00" + h_t, srv_sig, openssl_bin):
-        raise RuntimeError("/pair-v2 server ECDSA P-384 transcript signature invalid")
+        plain_s2c = aes_256_gcm_open(k_s2c, iv_s2c, b"SDS-PAIR-V2-S2C\x00" + h_t, sealed_s2c, openssl_bin)
+        emb_fp = plain_s2c[:48]
+        der_len = int.from_bytes(plain_s2c[48:50], "big")
+        emb_der = plain_s2c[50:50 + der_len]
+        sig_len = int.from_bytes(plain_s2c[50 + der_len:52 + der_len], "big")
+        srv_sig = plain_s2c[52 + der_len:52 + der_len + sig_len]
+        if emb_fp != tls_server_fp or emb_der != peer_der:
+            raise RuntimeError("/pair-v2 embedded server cert mismatch")
+        if not _verify_sha384_der_cert(peer_der, b"SDS-PAIR-V2-SERVER-SIG\x00" + h_t, srv_sig, openssl_bin):
+            raise RuntimeError("/pair-v2 server ECDSA P-384 transcript signature invalid")
 
-    cli_sig = _sign_sha384(key_path, b"SDS-PAIR-V2-CLIENT-SIG\x00" + h_t, openssl_bin)
-    pt_c2s = client_fp + len(cli_sig).to_bytes(2, "big") + cli_sig
-    iv_c2s = os.urandom(12)
-    proof = aes_256_gcm_seal(k_c2s, iv_c2s, b"SDS-PAIR-V2-C2S\x00" + h_t, pt_c2s, openssl_bin)
-    confirm_query = urllib.parse.urlencode({
-        "phrase": "confirm",
-        "uniqueid": unique_id,
-        "iv": iv_c2s.hex(),
-        "proof": proof.hex(),
-    })
-    _, confirm_xml = _tls13_get_pair_v2(
-        address, https_port, f"/pair-v2?{confirm_query}", cert_path, key_path, openssl_bin
-    )
-    c_root = ET.fromstring(confirm_xml)
-    if c_root.findtext("paired") != "1":
-        raise RuntimeError(f"/pair-v2 Stage 2 failed: {confirm_xml}")
-    iv_r = bytes.fromhex(c_root.findtext("iv", ""))
-    receipt = bytes.fromhex(c_root.findtext("receipt", ""))
-    plain_r = aes_256_gcm_open(k_receipt, iv_r, b"SDS-PAIR-V2-RECEIPT\x00" + h_t, receipt, openssl_bin)
-    if plain_r != b"SDS-PAIRED-V2\x00" + h_t:
-        raise RuntimeError("/pair-v2 server receipt verification failed")
+        cli_sig = _sign_sha384(key_path, b"SDS-PAIR-V2-CLIENT-SIG\x00" + h_t, openssl_bin)
+        pt_c2s = client_fp + len(cli_sig).to_bytes(2, "big") + cli_sig
+        iv_c2s = os.urandom(12)
+        proof = aes_256_gcm_seal(k_c2s, iv_c2s, b"SDS-PAIR-V2-C2S\x00" + h_t, pt_c2s, openssl_bin)
+        confirm_query = urllib.parse.urlencode({
+            "phrase": "confirm",
+            "uniqueid": unique_id,
+            "iv": iv_c2s.hex(),
+            "proof": proof.hex(),
+        })
+        _, confirm_xml = _tls13_get_pair_v2(
+            address, https_port, f"/pair-v2?{confirm_query}", cert_path, key_path, openssl_bin
+        )
+        c_root = ET.fromstring(confirm_xml)
+        if c_root.findtext("paired") != "1":
+            raise RuntimeError(f"/pair-v2 Stage 2 failed: {confirm_xml}")
+        iv_r = bytes.fromhex(c_root.findtext("iv", ""))
+        receipt = bytes.fromhex(c_root.findtext("receipt", ""))
+        plain_r = aes_256_gcm_open(k_receipt, iv_r, b"SDS-PAIR-V2-RECEIPT\x00" + h_t, receipt, openssl_bin)
+        if plain_r != b"SDS-PAIRED-V2\x00" + h_t:
+            raise RuntimeError("/pair-v2 server receipt verification failed")
+    except BaseException:
+        t_approve.join(timeout=5)
+        raise
+
+    t_approve.join(timeout=30)
+    if t_approve.is_alive():
+        raise RuntimeError(f"POST /api/pin approval timed out for {device_label}")
+    if "err" in approve_box:
+        raise approve_box["err"]
     return peer_der
 
 
