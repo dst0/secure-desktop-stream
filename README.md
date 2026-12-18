@@ -10,19 +10,19 @@ Post-quantum hardened remote desktop streaming umbrella monorepo combining a sec
 |  Moonlight Secure Desktop (Qt6)   |  Control, Capabilities, Clipboard, File Xfer     |     Managed Host (Server)         |
 |  - Strict TLS cert pinning        |                                                  |     Hardened Sunshine             |
 |  - Keychain / OS secret storage   |  48010/tcp (rtspenc://) + 47998-48002/udp        |     - Linux Virtual Wayland       |
-|  - Hardware Metal / YCoCg-R 4:4:4 | <==============================================> |     - Linux Virtual/Physical X11  |
+|  - Hardware Metal / YCoCg-R 4:4:4 | <==============================================> |     - Linux Virtual / Physical    |
 |  - Mic passthrough (48002/udp)    |  AES-256-GCM Video, Audio, Input, Mic            |     - Windows Host                |
 +-----------------------------------+                                                  +-----------------------------------+
                   |                                                                                      ^
                   +------ PQ SSH Tunnel (127.0.0.1:ephemeral -> 127.0.0.1:47990) ------------------------+
-                          Web Admin UI stays loopback-only; 47989/tcp closed after pairing
+                          Web Admin UI stays loopback-only; 47989/tcp closed under default /pair-v2
 ```
 
 ## Key Capabilities & Hardening
 
 - **Post-Quantum Transport & Fail-Closed Security:**
   - Enforces **TLS 1.3 with `MLKEM1024` or `X25519MLKEM768`** and the single cipher suite `TLS_AES_256_GCM_SHA384` for paired HTTPS (`47984/tcp`), rejecting TLS 1.2, classical-only key exchange, AES-128-GCM and ChaCha20-Poly1305.
-  - Fail-closed **`rtspenc://`** control negotiation and mandatory encrypted streams (`ENCFLG_ALL`, `lan_encryption_mode = 2`, `wan_encryption_mode = 2`) with **AES-256-GCM** and 32-byte session keys (CNSA 2.0). New host and client certificates are **ECDSA P-384 / SHA-384**; optional `require_cnsa2 = enabled` (default: disabled) makes the host refuse weaker certificates, 16-byte keys and plaintext RTSP. The host also implements an optional hybrid **ML-KEM-1024 + X25519** session KEM and an **ML-DSA-87 + Ed25519** / **SLH-DSA-SHA2-256f** signed `serverinfo` manifest (OpenSSL 3.5+, fail-closed otherwise). See [SECURITY.md](SECURITY.md#cryptography-cnsa-20); an existing RSA-2048 host certificate needs the P-384 migration described there.
+  - Fail-closed **`rtspenc://`** control negotiation and mandatory encrypted streams (`ENCFLG_ALL`, `lan_encryption_mode = 2`, `wan_encryption_mode = 2`) with **AES-256-GCM**, 32-byte session keys, 22-byte GCM AAD (`sdsGcmAad=1`), and per-channel HKDF-SHA384 keys (`sdsChannelKdf=1`) across RTSP, control, video, audio, and 32-byte microphone streams (CNSA 2.0). Strict CNSA 2.0 mode (`require_cnsa2 = enabled`) is **on by default**: pairing runs over TLS 1.3 `/pair-v2`, legacy RSA/SHA-256 certs rotate automatically to ECDSA P-384 / SHA-384, and clients/hosts running OpenSSL 3.5+ additionally authenticate `/serverinfo?sdsPqcManifest=1` (**ML-DSA-87 + Ed25519** and **SLH-DSA-SHA2-256f** signed manifest) and encapsulate a per-session hybrid **ML-KEM-1024 + X25519** KEM (`sdsKemCt` / `<sdsKem>1</sdsKem>`). See [SECURITY.md](SECURITY.md#cryptography-cnsa-20).
   - Removes STUN/NAT64 probes (`ipv4only.arpa`), disables UPnP and mDNS advertisement, binds the Sunshine Web UI strictly to `127.0.0.1:47990` with CSRF enforcement, and closes `47989/tcp` after pairing.
   - Strict client certificate pinning without plaintext HTTP fallback, UUID/SHA-256 path containment, `0700` staging, and non-synchronizable Keychain secrets on macOS.
 - **Memory-Safe Rust HTTP/TLS Layer (`sds-http-rs`) & Rust Installer (`sds-installer`):**
@@ -36,6 +36,7 @@ Post-quantum hardened remote desktop streaming umbrella monorepo combining a sec
   - **Linux Virtual Wayland (Default Virtual Linux):** Headless `labwc` + `wlr-randr` + LXQt (`GVFS_DISABLE_FUSE=1`) + zero-copy `wlr` DMA-BUF capture (`SDLL`/`SDCU`) + private `zwlr_virtual_pointer_v1`/`zwp_virtual_keyboard_v1` input (no `/dev/uinput`) + private PipeWire/WirePlumber graph, with optional dual Wayland+X11 switching (`--dual-display`) and configurable `--desktop-privileges`.
   - **Linux Virtual X11:** Rootless `Xorg + dummy` + Openbox + LXQt (`QuickExec=true`) + private PipeWire/WirePlumber graph. Keeps `NoNewPrivileges=true` on Sunshine & PipeWire services while omitting it on the display service by default so interactive `sudo` works inside the streamed desktop.
   - **Linux Physical X11:** Captures the active X11 display with `/dev/uinput` udev rules and `picom` configured on `backend = "xrender"` (avoiding `glx` compositor freezes under `x11grab`).
+  - **Linux Physical GNOME Wayland:** Captures the active unlocked GNOME Wayland session (physical monitor via `portal` or virtual display via `portal-virtual`) with `xdg-desktop-portal-gnome`, persisted `restore_token`, `/dev/uinput` `uaccess` udev rule, and session PipeWire audio.
   - **Windows Host** *(built in CI, not verified live — see [docs/windows-acceptance.md](docs/windows-acceptance.md))*: Protected SDDL DACLs on staging/config directories and `RemoteAddress`-scoped Windows Defender Firewall rules (with `-TargetUserSid`/`-TargetUserProfile`, `-OpenPairing`/`-ClosePairing`, and `-Uninstall`).
 
 ## Repository Layout
@@ -46,7 +47,7 @@ Post-quantum hardened remote desktop streaming umbrella monorepo combining a sec
 | `moonlight-qt/` | Public Moonlight desktop client submodule (`dst0/moonlight-qt`) |
 | `moonlight-common-c/` | Public protocol library submodule (`dst0/moonlight-common-c`) |
 | `installer/` | Cross-platform pure-CPU native Rust GUI (`iced 0.13` + `tiny-skia` + `softbuffer`) + `ratatui` TUI + CLI installer, dependency checker/auto-installer (`deps`), PQ probe, SSH fleet deployer & signed `1 -> N` updater (`fleet-*`), and manifest-backed uninstaller (`uninstall`) |
-| `profiles/` | Generic, parameterized configuration & systemd/PowerShell templates for all 4 host profiles (`linux-virtual-wayland`, `linux-virtual-x11`, `linux-physical-x11`, `windows-host`) |
+| `profiles/` | Generic, parameterized configuration & systemd/PowerShell templates for all 5 host profiles (`linux-virtual-wayland`, `linux-virtual-x11`, `linux-physical-x11`, `linux-physical-gnome`, `windows-host`) |
 | `tools/` | Single-pass `batch-verify.sh`, hardened macOS/Linux client builders (`bundle-sdl-runtime.py` + tests), Docker Linux/Windows Sunshine builders (`remote_source_prune.py` + tests), PII auditor (`audit-pii.py`), fork sync helper (`sync-forks.sh`), and acceptance fixtures |
 | `docs/` | System architecture ([ARCHITECTURE.md](docs/ARCHITECTURE.md)), protocol contract ([DESIGN.md](docs/DESIGN.md)), acceptance status ([E2E-ACCEPTANCE.md](docs/E2E-ACCEPTANCE.md), [windows-acceptance.md](docs/windows-acceptance.md)), file clipboard spec, transport budget, and branch sync instructions |
 | `tests/` | Automated PII audit regression tests and UDP relay tests |

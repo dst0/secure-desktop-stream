@@ -20,11 +20,13 @@ EXPORTER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(EXPORTER)
 # This explicit Windows COPYONLY contract is reviewed with tests/CMakeLists.txt.
 # A changed generator must be reviewed instead of silently changing bundle scope.
-REVIEWED_TEST_CMAKE_SHA256 = '6b8b9a1fdc0865581cc227970545e202a38617a3accf8f947265eaaa16d2f976'
+REVIEWED_TEST_CMAKE_SHA256 = '6dac1f72050b49e054c7792b9512975e71d54df8fe650d7b11387ae49c48e4fa'
 COPYONLY_PATHS = {
+    'VERSION.txt',
     'cmake/compile_definitions/macos.cmake',
     'cmake/dependencies/Boost_Sunshine.cmake',
     'cmake/macros/common.cmake',
+    'cmake/prep/generate_sds_build_info.cmake',
     'cmake/prep/options.cmake',
     'package-lock.cmake',
     'packaging/linux/Arch/PKGBUILD',

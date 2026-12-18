@@ -52,6 +52,7 @@ pub enum ProfileArg {
     LinuxVirtualWayland,
     LinuxVirtualX11,
     LinuxPhysicalX11,
+    LinuxPhysicalGnome,
     WindowsHost,
 }
 
@@ -61,6 +62,7 @@ impl From<ProfileArg> for HostProfileKind {
             ProfileArg::LinuxVirtualWayland => Self::LinuxVirtualWayland,
             ProfileArg::LinuxVirtualX11 => Self::LinuxVirtualX11,
             ProfileArg::LinuxPhysicalX11 => Self::LinuxPhysicalX11,
+            ProfileArg::LinuxPhysicalGnome => Self::LinuxPhysicalGnome,
             ProfileArg::WindowsHost => Self::WindowsHost,
         }
     }
@@ -168,6 +170,7 @@ pub enum DepRoleArg {
     HostVirtualWayland,
     HostVirtual,
     HostPhysical,
+    HostPhysicalGnome,
     HostWindows,
     HostBuild,
     InstallerBuild,
@@ -182,6 +185,7 @@ impl From<DepRoleArg> for DependencyRole {
             DepRoleArg::HostVirtualWayland => Self::HostVirtualWayland,
             DepRoleArg::HostVirtual => Self::HostVirtual,
             DepRoleArg::HostPhysical => Self::HostPhysical,
+            DepRoleArg::HostPhysicalGnome => Self::HostPhysicalGnome,
             DepRoleArg::HostWindows => Self::HostWindows,
             DepRoleArg::HostBuild => Self::HostBuild,
             DepRoleArg::InstallerBuild => Self::InstallerBuild,

@@ -67,7 +67,7 @@ if [ -n "$version_arg" ]; then
   version=$version_arg
 else
   version=$("$bin" --version | awk '{print $2; exit}')
-  version=${version:-0.1.1}
+  version=${version:-0.1.2}
 fi
 revision=$(git -C "$installer_root/.." rev-parse HEAD 2>/dev/null || printf '%040d' 0)
 
