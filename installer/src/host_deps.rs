@@ -259,6 +259,30 @@ pub fn required_host_packages_with_dual(
             (HostProfileKind::LinuxPhysicalX11, LinuxDistroFamily::Arch) => {
                 &["xorg-xrandr", "pipewire", "wireplumber", "pipewire-pulse"]
             }
+            (
+                HostProfileKind::LinuxPhysicalGnome,
+                LinuxDistroFamily::Debian | LinuxDistroFamily::Unknown,
+            ) => &[
+                "xdg-desktop-portal",
+                "xdg-desktop-portal-gnome",
+                "pipewire",
+                "wireplumber",
+                "pipewire-pulse",
+            ],
+            (HostProfileKind::LinuxPhysicalGnome, LinuxDistroFamily::Fedora) => &[
+                "xdg-desktop-portal",
+                "xdg-desktop-portal-gnome",
+                "pipewire",
+                "wireplumber",
+                "pipewire-pulseaudio",
+            ],
+            (HostProfileKind::LinuxPhysicalGnome, LinuxDistroFamily::Arch) => &[
+                "xdg-desktop-portal",
+                "xdg-desktop-portal-gnome",
+                "pipewire",
+                "wireplumber",
+                "pipewire-pulse",
+            ],
             (HostProfileKind::WindowsHost, _) => &[],
         }
     };
@@ -313,10 +337,20 @@ const UFW_PROBES: &[&str] = &["/usr/sbin/ufw", "ufw"];
 const NFT_PROBES: &[&str] = &["/usr/sbin/nft", "nft"];
 const SMARTCTL_PROBES: &[&str] = &["/usr/sbin/smartctl", "smartctl"];
 const NVME_PROBES: &[&str] = &["/usr/sbin/nvme", "nvme"];
+const XDG_PORTAL_PROBES: &[&str] = &[
+    "/usr/libexec/xdg-desktop-portal",
+    "/usr/lib/xdg-desktop-portal",
+];
+const XDG_PORTAL_GNOME_PROBES: &[&str] = &[
+    "/usr/libexec/xdg-desktop-portal-gnome",
+    "/usr/lib/xdg-desktop-portal-gnome",
+];
 
 /// Maps package names to executable/file probes used as fallback when no package DB matches.
 pub fn package_binary_probes(pkg: &str) -> &'static [&'static str] {
     match pkg {
+        "xdg-desktop-portal" => XDG_PORTAL_PROBES,
+        "xdg-desktop-portal-gnome" => XDG_PORTAL_GNOME_PROBES,
         "xserver-xorg-core" | "xorg-x11-server-Xorg" | "xorg-server" => XORG_PROBES,
         "xserver-xorg-video-dummy" | "xorg-x11-drv-dummy" | "xf86-video-dummy" => DUMMY_DRV_PROBES,
         "xauth" | "xorg-xauth" => &["xauth"],
@@ -355,6 +389,8 @@ pub fn package_binary_probes(pkg: &str) -> &'static [&'static str] {
 /// for a single artifact (satisfied when any alternative exists).
 pub fn package_probe_groups(pkg: &str) -> &'static [&'static [&'static str]] {
     match pkg {
+        "xdg-desktop-portal" => &[XDG_PORTAL_PROBES],
+        "xdg-desktop-portal-gnome" => &[XDG_PORTAL_GNOME_PROBES],
         "xserver-xorg-core" | "xorg-x11-server-Xorg" | "xorg-server" => &[XORG_PROBES],
         "xserver-xorg-video-dummy" | "xorg-x11-drv-dummy" | "xf86-video-dummy" => {
             &[DUMMY_DRV_PROBES]

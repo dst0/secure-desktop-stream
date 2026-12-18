@@ -907,8 +907,8 @@ pub fn collect_preflight(explicit_repo_root: Option<&Path>) -> PreflightReport {
                 severity: "info".into(),
                 title_ru: "Обнаружена сессия Wayland".into(),
                 title_en: "Wayland session detected".into(),
-                detail_ru: "Для автономного удалённого стола без блокировки экрана используйте профиль «Linux Virtual Wayland» (headless labwc с опциональным X11 dual-display).".into(),
-                detail_en: "For unattended headless streaming, use the 'Linux Virtual Wayland' profile (headless labwc, with optional X11 dual-display).".into(),
+                detail_ru: "Для автономного удалённого стола без блокировки экрана используйте «linux-virtual-wayland» (headless labwc с опциональным X11 dual-display), а для захвата существующей разблокированной сессии GNOME Wayland — «linux-physical-gnome».".into(),
+                detail_en: "For unattended headless streaming without screen lock, use 'linux-virtual-wayland' (headless labwc, with optional X11 dual-display); to stream the existing unlocked GNOME Wayland session via XDG Desktop Portal, use 'linux-physical-gnome'.".into(),
             });
         }
         if l.firewall_backend == "none" {

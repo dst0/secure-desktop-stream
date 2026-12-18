@@ -37,7 +37,7 @@ if (-not $Version) {
         throw "Failed to run $bin --version"
     }
     $parts = ($verOut -split '\s+') | Where-Object { $_ }
-    $Version = if ($parts.Count -ge 2) { $parts[1] } else { '0.1.1' }
+    $Version = if ($parts.Count -ge 2) { $parts[1] } else { '0.1.2' }
 }
 
 $revision = '0' * 40

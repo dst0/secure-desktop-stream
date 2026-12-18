@@ -20,6 +20,7 @@ pub enum DependencyRole {
     HostVirtualWayland,
     HostVirtual,
     HostPhysical,
+    HostPhysicalGnome,
     HostWindows,
     HostBuild,
     InstallerBuild,
@@ -34,6 +35,7 @@ impl DependencyRole {
             Self::HostVirtualWayland => "host-virtual-wayland",
             Self::HostVirtual => "host-virtual",
             Self::HostPhysical => "host-physical",
+            Self::HostPhysicalGnome => "host-physical-gnome",
             Self::HostWindows => "host-windows",
             Self::HostBuild => "host-build",
             Self::InstallerBuild => "installer-build",
@@ -48,7 +50,8 @@ impl DependencyRole {
             Self::ClientBuild => Self::HostVirtualWayland,
             Self::HostVirtualWayland => Self::HostVirtual,
             Self::HostVirtual => Self::HostPhysical,
-            Self::HostPhysical => Self::HostBuild,
+            Self::HostPhysical => Self::HostPhysicalGnome,
+            Self::HostPhysicalGnome => Self::HostBuild,
             Self::HostBuild => Self::InstallerBuild,
             Self::InstallerBuild => Self::HostWindows,
             Self::HostWindows => Self::All,
@@ -187,6 +190,7 @@ const ALL_SPECS: &[DepSpec] = &[
             DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
+            DependencyRole::HostPhysicalGnome,
             DependencyRole::All,
         ],
         brew_pkg: Some("openssh"),
@@ -270,6 +274,7 @@ const ALL_SPECS: &[DepSpec] = &[
             DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
+            DependencyRole::HostPhysicalGnome,
             DependencyRole::InstallerBuild,
             DependencyRole::All,
         ],
@@ -293,6 +298,7 @@ const ALL_SPECS: &[DepSpec] = &[
             DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
+            DependencyRole::HostPhysicalGnome,
             DependencyRole::All,
         ],
         brew_pkg: None,
@@ -645,6 +651,7 @@ const ALL_SPECS: &[DepSpec] = &[
             DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
+            DependencyRole::HostPhysicalGnome,
             DependencyRole::All,
         ],
         brew_pkg: None,
@@ -666,6 +673,7 @@ const ALL_SPECS: &[DepSpec] = &[
             DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
+            DependencyRole::HostPhysicalGnome,
             DependencyRole::All,
         ],
         brew_pkg: None,
@@ -687,6 +695,7 @@ const ALL_SPECS: &[DepSpec] = &[
             DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
+            DependencyRole::HostPhysicalGnome,
             DependencyRole::All,
         ],
         brew_pkg: None,
@@ -708,6 +717,7 @@ const ALL_SPECS: &[DepSpec] = &[
             DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
+            DependencyRole::HostPhysicalGnome,
             DependencyRole::All,
         ],
         brew_pkg: None,
@@ -777,6 +787,7 @@ const ALL_SPECS: &[DepSpec] = &[
             DependencyRole::HostVirtualWayland,
             DependencyRole::HostVirtual,
             DependencyRole::HostPhysical,
+            DependencyRole::HostPhysicalGnome,
             DependencyRole::All,
         ],
         brew_pkg: None,
@@ -803,6 +814,38 @@ const ALL_SPECS: &[DepSpec] = &[
         winget_id: None,
         choco_pkg: None,
         manual_hint: "Optional: install picom and set backend = \"xrender\"",
+    },
+    DepSpec {
+        id: "xdg_desktop_portal",
+        name: "XDG Desktop Portal (Wayland ScreenCast / RemoteDesktop)",
+        category: "runtime",
+        required: true,
+        os_mask: "linux",
+        roles: &[DependencyRole::HostPhysicalGnome],
+        brew_pkg: None,
+        apt_pkg: Some("xdg-desktop-portal"),
+        dnf_pkg: Some("xdg-desktop-portal"),
+        pacman_pkg: Some("xdg-desktop-portal"),
+        zypper_pkg: Some("xdg-desktop-portal"),
+        winget_id: None,
+        choco_pkg: None,
+        manual_hint: "Install xdg-desktop-portal for GNOME Wayland capture",
+    },
+    DepSpec {
+        id: "xdg_desktop_portal_gnome",
+        name: "XDG Desktop Portal GNOME Backend",
+        category: "runtime",
+        required: true,
+        os_mask: "linux",
+        roles: &[DependencyRole::HostPhysicalGnome],
+        brew_pkg: None,
+        apt_pkg: Some("xdg-desktop-portal-gnome"),
+        dnf_pkg: Some("xdg-desktop-portal-gnome"),
+        pacman_pkg: Some("xdg-desktop-portal-gnome"),
+        zypper_pkg: Some("xdg-desktop-portal-gnome"),
+        winget_id: None,
+        choco_pkg: None,
+        manual_hint: "Install xdg-desktop-portal-gnome for GNOME Wayland capture",
     },
     // Linux Client & Host & Installer Build deps
     DepSpec {
@@ -1081,7 +1124,7 @@ fn spec_matches_os(spec: &DepSpec, os: &str) -> bool {
 }
 
 fn spec_matches_role(spec: &DepSpec, role: DependencyRole) -> bool {
-    role == DependencyRole::All || spec.roles.contains(&role)
+    spec.roles.contains(&role)
 }
 
 fn detect_local_package_manager(os: &str) -> PackageManagerKind {
@@ -1304,6 +1347,26 @@ fn check_local_spec(id: &str, os: &str) -> (bool, Option<String>) {
             }
         }
         "picom" => check_cmd_ver("picom", &["--version"]),
+        "xdg_desktop_portal" => {
+            let ok = [
+                "/usr/libexec/xdg-desktop-portal",
+                "/usr/lib/xdg-desktop-portal",
+            ]
+            .into_iter()
+            .any(|p| Path::new(p).exists())
+                || command_exists("xdg-desktop-portal").is_some();
+            (ok, ok.then(|| "xdg-desktop-portal".into()))
+        }
+        "xdg_desktop_portal_gnome" => {
+            let ok = [
+                "/usr/libexec/xdg-desktop-portal-gnome",
+                "/usr/lib/xdg-desktop-portal-gnome",
+            ]
+            .into_iter()
+            .any(|p| Path::new(p).exists())
+                || command_exists("xdg-desktop-portal-gnome").is_some();
+            (ok, ok.then(|| "xdg-desktop-portal-gnome".into()))
+        }
         "linux_client_build" => {
             let qm = command_exists("qmake6").is_some()
                 || command_exists("qmake-qt6").is_some()
@@ -1553,6 +1616,8 @@ done
 [ "$va_ok" = 1 ] && echo "OK:vaapi_runtime" || echo "MISS:vaapi_runtime"
 (command -v ufw >/dev/null 2>&1 || command -v firewall-cmd >/dev/null 2>&1 || command -v nft >/dev/null 2>&1) && echo "OK:firewall_linux" || echo "MISS:firewall_linux"
 has picom picom
+([ -x /usr/libexec/xdg-desktop-portal ] || [ -x /usr/lib/xdg-desktop-portal ] || command -v xdg-desktop-portal >/dev/null 2>&1) && echo "OK:xdg_desktop_portal" || echo "MISS:xdg_desktop_portal"
+([ -x /usr/libexec/xdg-desktop-portal-gnome ] || [ -x /usr/lib/xdg-desktop-portal-gnome ] || command -v xdg-desktop-portal-gnome >/dev/null 2>&1) && echo "OK:xdg_desktop_portal_gnome" || echo "MISS:xdg_desktop_portal_gnome"
 has cmake linux_installer_gui_build
 has docker docker
 ((command -v qmake6 >/dev/null 2>&1 || command -v qmake-qt6 >/dev/null 2>&1 || [ -x /usr/lib/qt6/bin/qmake ] || [ -x /usr/lib64/qt6/bin/qmake ]) && command -v g++ >/dev/null 2>&1 && pkg-config --exists sdl2 SDL2_ttf libavcodec libavformat libavutil libswscale opus openssl >/dev/null 2>&1) && echo "OK:linux_client_build" || echo "MISS:linux_client_build"
@@ -2082,6 +2147,8 @@ mod tests {
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(stdout.contains("ARCH="));
             assert!(stdout.contains(":qt6_wayland"));
+            assert!(stdout.contains(":xdg_desktop_portal"));
+            assert!(stdout.contains(":xdg_desktop_portal_gnome"));
         }
 
         let wl_rep = build_report_from_checks(
@@ -2100,5 +2167,54 @@ mod tests {
             .items
             .iter()
             .any(|i| i.id == "dbus_session" && i.package_name.as_deref() == Some("dbus-daemon")));
+        assert!(!wl_rep.items.iter().any(|i| i.id == "xdg_desktop_portal"));
+
+        let phys_x11_rep = build_report_from_checks(
+            "linux",
+            "x86_64",
+            PackageManagerKind::Apt,
+            DependencyRole::HostPhysical,
+            "local",
+            |_| (false, None),
+        );
+        assert!(!phys_x11_rep
+            .items
+            .iter()
+            .any(|i| i.id == "xdg_desktop_portal" || i.id == "xdg_desktop_portal_gnome"));
+
+        let gnome_rep = build_report_from_checks(
+            "linux",
+            "x86_64",
+            PackageManagerKind::Apt,
+            DependencyRole::HostPhysicalGnome,
+            "local",
+            |_| (false, None),
+        );
+        assert!(!gnome_rep.all_satisfied);
+        assert!(gnome_rep.items.iter().any(|i| i.id == "xdg_desktop_portal"
+            && i.package_name.as_deref() == Some("xdg-desktop-portal")));
+        assert!(gnome_rep
+            .items
+            .iter()
+            .any(|i| i.id == "xdg_desktop_portal_gnome"
+                && i.package_name.as_deref() == Some("xdg-desktop-portal-gnome")));
+        assert!(gnome_rep
+            .install_commands
+            .iter()
+            .any(|c| c.contains("xdg-desktop-portal") && c.contains("xdg-desktop-portal-gnome")));
+        assert!(!gnome_rep.items.iter().any(|i| i.id == "x11_utils"));
+
+        let all_rep = build_report_from_checks(
+            "linux",
+            "x86_64",
+            PackageManagerKind::Apt,
+            DependencyRole::All,
+            "local",
+            |_| (false, None),
+        );
+        assert!(!all_rep
+            .items
+            .iter()
+            .any(|i| i.id == "xdg_desktop_portal" || i.id == "xdg_desktop_portal_gnome"));
     }
 }

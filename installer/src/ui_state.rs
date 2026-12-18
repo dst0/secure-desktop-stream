@@ -763,7 +763,8 @@ pub fn cycle_profile(p: HostProfileKind) -> HostProfileKind {
     match p {
         HostProfileKind::LinuxVirtualWayland => HostProfileKind::LinuxVirtualX11,
         HostProfileKind::LinuxVirtualX11 => HostProfileKind::LinuxPhysicalX11,
-        HostProfileKind::LinuxPhysicalX11 => HostProfileKind::WindowsHost,
+        HostProfileKind::LinuxPhysicalX11 => HostProfileKind::LinuxPhysicalGnome,
+        HostProfileKind::LinuxPhysicalGnome => HostProfileKind::WindowsHost,
         HostProfileKind::WindowsHost => HostProfileKind::LinuxVirtualWayland,
     }
 }

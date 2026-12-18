@@ -1912,6 +1912,7 @@ pub fn remove_stale_nnp_dropin(
 }
 
 const MANAGEABLE_SUNSHINE_DISPLAY_DROPINS: &[&str] = &[
+    "20-private-audio.conf",
     "30-private-x11-input.conf",
     "35-private-wayland-input.conf",
     "36-dual-display-default.conf",
@@ -3329,6 +3330,7 @@ pub async fn install_host_local_with_auth(
             HostProfileKind::LinuxVirtualWayland
             | HostProfileKind::LinuxVirtualX11
             | HostProfileKind::LinuxPhysicalX11
+            | HostProfileKind::LinuxPhysicalGnome
                 if host_os != "linux" =>
             {
                 return Err(format!(
@@ -3451,6 +3453,10 @@ pub async fn install_host_local_with_auth(
                 ));
             }
         }
+    }
+    if bundle.files.contains_key("60-sds-uinput.rules") {
+        elevated
+            .push("sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput".into());
     }
     if cfg.profile != HostProfileKind::WindowsHost {
         elevated.push("sudo loginctl enable-linger \"$USER\"".into());
@@ -4316,6 +4322,10 @@ fn build_ssh_deploy_elevated_commands(bundle: &GeneratedBundle, has_archive: boo
                 shell_single_quote(&file.target_hint)
             ));
         }
+    }
+    if bundle.files.contains_key("60-sds-uinput.rules") {
+        elevated
+            .push("sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput".into());
     }
     elevated.push("sudo loginctl enable-linger \"$USER\"".into());
     if has_archive {

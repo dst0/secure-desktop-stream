@@ -19,6 +19,14 @@ GNOME / Mutter enforces two security gates for portal streaming:
 1. **Session must be unlocked**: When the GNOME lock screen is active (`LockedHint=yes`), Mutter rejects `RemoteDesktop.CreateSession` with `Session creation inhibited`. Unlock the physical GNOME session before connecting (or disable screen locking if unattended headless GNOME streaming is intended).
 2. **One-time portal dialog**: On the first connection, `xdg-desktop-portal-gnome` shows a native **"Screen Sharing" / "Remote Desktop"** approval prompt on the GNOME screen. Approve it once; Sunshine requests `persist_mode = 2` (`PERSIST_UNTIL_REVOKED`) and saves the `restore_token` under `$XDG_CONFIG_HOME/sunshine/portal_token.<desktop>[.virtual]` so subsequent connections reuse the grant unattended while the session is unlocked.
 
+## Quick Generation with `sds-installer`
+
+```bash
+sds-installer gen-config --profile linux-physical-gnome --controller-ip 192.168.10.20 --out ./out-gnome
+```
+
+Or deploy locally / remotely with automatic `xdg-desktop-portal`, `xdg-desktop-portal-gnome`, PipeWire, and `udevadm` setup via `sds-installer install-host --profile linux-physical-gnome` or `sds-installer deploy-ssh --profile linux-physical-gnome`.
+
 ## Files
 
 - [`sunshine.conf.template`](sunshine.conf.template) — Hardened Sunshine configuration (`portal-virtual` + VAAPI + CNSA 2.0/TLS 1.3).

@@ -1,5 +1,5 @@
 //! Hardened configuration, systemd unit, desktop isolation, and firewall generator
-//! for Linux (Virtual Wayland / Virtual X11 / Physical X11) and Windows hosts.
+//! for Linux (Virtual Wayland / Virtual X11 / Physical X11 / Physical GNOME Wayland) and Windows hosts.
 
 use crate::validation::{
     validate_instance_name, validate_lan_controller_ip, validate_render_device,
@@ -15,6 +15,7 @@ pub enum HostProfileKind {
     LinuxVirtualWayland,
     LinuxVirtualX11,
     LinuxPhysicalX11,
+    LinuxPhysicalGnome,
     WindowsHost,
 }
 
@@ -24,6 +25,7 @@ impl HostProfileKind {
             Self::LinuxVirtualWayland => "linux-virtual-wayland",
             Self::LinuxVirtualX11 => "linux-virtual-x11",
             Self::LinuxPhysicalX11 => "linux-physical-x11",
+            Self::LinuxPhysicalGnome => "linux-physical-gnome",
             Self::WindowsHost => "windows-host",
         }
     }
@@ -54,7 +56,8 @@ impl EncoderKind {
             Self::Auto => match profile {
                 HostProfileKind::LinuxVirtualWayland
                 | HostProfileKind::LinuxVirtualX11
-                | HostProfileKind::LinuxPhysicalX11 => Some("vaapi"),
+                | HostProfileKind::LinuxPhysicalX11
+                | HostProfileKind::LinuxPhysicalGnome => Some("vaapi"),
                 HostProfileKind::WindowsHost => None,
             },
             Self::Vaapi => Some("vaapi"),
@@ -244,7 +247,8 @@ fn validate_safe_install_dir(raw: &str, profile: HostProfileKind) -> Result<Stri
         }
         HostProfileKind::LinuxVirtualWayland
         | HostProfileKind::LinuxVirtualX11
-        | HostProfileKind::LinuxPhysicalX11 => {
+        | HostProfileKind::LinuxPhysicalX11
+        | HostProfileKind::LinuxPhysicalGnome => {
             if !trimmed.starts_with('/') {
                 return Err(format!("Linux install_dir must be absolute: {trimmed}"));
             }
@@ -290,7 +294,8 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
             }
             HostProfileKind::LinuxVirtualWayland
             | HostProfileKind::LinuxVirtualX11
-            | HostProfileKind::LinuxPhysicalX11 => {
+            | HostProfileKind::LinuxPhysicalX11
+            | HostProfileKind::LinuxPhysicalGnome => {
                 format!("/opt/secure-desktop-stream-{instance}")
             }
         },
@@ -803,6 +808,67 @@ pub fn generate_host_bundle(params: &HostConfigParams) -> Result<GeneratedBundle
                 "If running picom on X11, keep backend = \"xrender\" (avoid backend = \"glx\", which can freeze X11 capture on fullscreen browser video).".into(),
             );
         }
+        HostProfileKind::LinuxPhysicalGnome => {
+            let sunshine_unit = format!("{instance}-sunshine.service");
+            files.insert(
+                format!("systemd/{sunshine_unit}"),
+                GeneratedFile {
+                    rel_path: format!("systemd/{sunshine_unit}"),
+                    target_hint: format!("~/.config/systemd/user/{sunshine_unit}"),
+                    mode: "0644".into(),
+                    requires_root: false,
+                    preserve_if_exists: false,
+                    content: render_physical_gnome_sunshine_unit(&instance, &install_dir),
+                },
+            );
+            files.insert(
+                "60-sds-uinput.rules".into(),
+                GeneratedFile {
+                    rel_path: "60-sds-uinput.rules".into(),
+                    target_hint: "/etc/udev/rules.d/60-sds-uinput.rules".into(),
+                    mode: "0644".into(),
+                    requires_root: true,
+                    preserve_if_exists: false,
+                    content:
+                        "SUBSYSTEM==\"misc\", KERNEL==\"uinput\", MODE=\"0660\", TAG+=\"uaccess\"\n"
+                            .into(),
+                },
+            );
+            files.insert(
+                "pipewire/client.conf.d/50-sds-microphone-priority.conf".into(),
+                GeneratedFile {
+                    rel_path: "pipewire/client.conf.d/50-sds-microphone-priority.conf".into(),
+                    target_hint: format!("~/.config/{instance}-sunshine/config/pipewire/client.conf.d/50-sds-microphone-priority.conf"),
+                    mode: "0600".into(),
+                    requires_root: false,
+                    preserve_if_exists: false,
+                    content: "stream.rules = [ { matches = [ { node.name = \"sunshine-mic\" media.class = \"Audio/Source\" } ] actions = { update-props = { priority.session = 3000 } } } ]\n".into(),
+                },
+            );
+            if params.enable_native_file_clipboard {
+                files.insert(
+                    "systemd/drop-ins/40-native-file-clipboard.conf".into(),
+                    GeneratedFile {
+                        rel_path: "systemd/drop-ins/40-native-file-clipboard.conf".into(),
+                        target_hint: format!(
+                            "~/.config/systemd/user/{sunshine_unit}.d/40-native-file-clipboard.conf"
+                        ),
+                        mode: "0644".into(),
+                        requires_root: false,
+                        preserve_if_exists: false,
+                        content: "[Service]\nEnvironment=SDS_FILE_CLIPBOARD=1\n".into(),
+                    },
+                );
+            }
+            commands_preview.push(
+                "sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput".into(),
+            );
+            commands_preview.push("systemctl --user daemon-reload".into());
+            commands_preview.push(format!("systemctl --user enable --now {sunshine_unit}"));
+            security_notes.push(
+                "GNOME Wayland portal capture requires an unlocked active GNOME session (LockedHint=no) and a one-time local GNOME Remote Desktop portal consent approval (PersistMode=2).".into(),
+            );
+        }
         HostProfileKind::WindowsHost => {
             files.insert(
                 "configure-windows-host.ps1".into(),
@@ -1051,6 +1117,8 @@ fn render_sunshine_conf(
                 out.push_str("capture = x11\n");
             }
         }
+    } else if profile == HostProfileKind::LinuxPhysicalGnome {
+        out.push_str("capture = portal-virtual\n");
     }
     out.push_str(&format!("clipboard = {}\n", b(enable_clipboard)));
     out.push_str(&format!("file_transfer = {}\n", b(enable_file_transfer)));
@@ -1326,6 +1394,12 @@ fn render_audio_dropin(instance: &str, audio_unit: &str, output_sink: &str) -> S
 fn render_physical_sunshine_unit(instance: &str, install_dir: &str) -> String {
     format!(
         "[Unit]\nDescription=Secure Desktop Stream Sunshine ({instance})\nAfter=pipewire.service pipewire-pulse.service\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=exec\nWorkingDirectory={install_dir}\nEnvironment=XDG_CONFIG_HOME=%h/.config/{instance}-sunshine/config\nEnvironment=XDG_CACHE_HOME=%h/.cache/{instance}-sunshine\nEnvironment=SUNSHINE_ASSETS_DIR={install_dir}/assets\nUnsetEnvironment=WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS SSH_AUTH_SOCK GNOME_KEYRING_CONTROL GPG_AGENT_INFO\nEnvironmentFile=%t/{instance}-sunshine.env\nExecStart={install_dir}/sunshine %h/.config/{instance}-sunshine/sunshine.conf\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=12s\nUMask=0077\nNoNewPrivileges=true\nLockPersonality=true\nRestrictSUIDSGID=true\nSystemCallArchitectures=native\nInaccessiblePaths=-/run/docker.sock\n"
+    )
+}
+
+fn render_physical_gnome_sunshine_unit(instance: &str, install_dir: &str) -> String {
+    format!(
+        "[Unit]\nDescription=Secure Desktop Stream Sunshine ({instance} Physical GNOME Wayland)\nAfter=xdg-desktop-portal.service xdg-desktop-portal-gnome.service pipewire.service pipewire-pulse.service\nStartLimitIntervalSec=60\nStartLimitBurst=5\n\n[Service]\nType=exec\nWorkingDirectory={install_dir}\nEnvironment=XDG_RUNTIME_DIR=%t\nEnvironment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus\nEnvironment=XDG_SESSION_TYPE=wayland\nEnvironment=XDG_CURRENT_DESKTOP=GNOME\nEnvironment=WAYLAND_DISPLAY=wayland-0\nEnvironment=PIPEWIRE_RUNTIME_DIR=%t\nEnvironment=PIPEWIRE_REMOTE=pipewire-0\nEnvironment=PULSE_SERVER=unix:%t/pulse/native\nEnvironment=XDG_CONFIG_HOME=%h/.config/{instance}-sunshine/config\nEnvironment=XDG_DATA_HOME=%h/.local/share/{instance}-sunshine\nEnvironment=XDG_CACHE_HOME=%h/.cache/{instance}-sunshine\nEnvironment=XDG_STATE_HOME=%h/.local/state/{instance}-sunshine\nEnvironment=SUNSHINE_ASSETS_DIR={install_dir}/assets\nUnsetEnvironment=WAYLAND_SOCKET DISPLAY XAUTHORITY SSH_AUTH_SOCK GNOME_KEYRING_CONTROL GPG_AGENT_INFO\nExecStart={install_dir}/sunshine %h/.config/{instance}-sunshine/sunshine.conf\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=12s\nUMask=0077\nNoNewPrivileges=true\nLockPersonality=true\nRestrictSUIDSGID=true\nSystemCallArchitectures=native\nInaccessiblePaths=-/run/docker.sock\n\n[Install]\nWantedBy=default.target\n"
     )
 }
 

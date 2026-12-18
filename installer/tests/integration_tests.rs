@@ -552,6 +552,7 @@ fn config_generator_enforces_hardening_and_systemd_privileges_split() {
         HostProfileKind::LinuxVirtualWayland,
         HostProfileKind::LinuxVirtualX11,
         HostProfileKind::LinuxPhysicalX11,
+        HostProfileKind::LinuxPhysicalGnome,
         HostProfileKind::WindowsHost,
     ] {
         let bundle = generate_host_bundle(&HostConfigParams {
@@ -604,6 +605,28 @@ fn config_generator_enforces_hardening_and_systemd_privileges_split() {
         if profile == HostProfileKind::LinuxPhysicalX11 {
             let sess = &bundle.files["sds-host-session.sh"].content;
             assert!(sess.contains("if [[ -n \"$output\" ]]; then"));
+        }
+        if profile == HostProfileKind::LinuxPhysicalGnome {
+            assert!(conf.contains("capture = portal-virtual"));
+            assert!(!conf.contains("audio_sink ="));
+            let sun_unit = &bundle.files["systemd/sds-host-sunshine.service"].content;
+            assert!(sun_unit.contains("Environment=XDG_CURRENT_DESKTOP=GNOME"));
+            assert!(sun_unit.contains("NoNewPrivileges=true"));
+            assert!(sun_unit.contains("UMask=0077"));
+            assert!(!sun_unit.contains("SUNSHINE_PRIVATE_"));
+            let udev = &bundle.files["60-sds-uinput.rules"].content;
+            assert_eq!(
+                udev,
+                "SUBSYSTEM==\"misc\", KERNEL==\"uinput\", MODE=\"0660\", TAG+=\"uaccess\"\n"
+            );
+            assert!(bundle
+                .commands_preview
+                .iter()
+                .any(|c| c.contains("udevadm trigger /dev/uinput")));
+            assert!(bundle
+                .commands_preview
+                .iter()
+                .any(|c| c.contains("systemctl --user enable --now sds-host-sunshine.service")));
         }
         if profile == HostProfileKind::LinuxVirtualWayland {
             let wl_unit = &bundle.files["systemd/sds-host-wayland.service"].content;
@@ -832,6 +855,14 @@ fn ui_state_validates_forms_and_clears_secrets() {
     assert_eq!(
         cycle_profile(HostProfileKind::LinuxVirtualX11),
         HostProfileKind::LinuxPhysicalX11
+    );
+    assert_eq!(
+        cycle_profile(HostProfileKind::LinuxPhysicalX11),
+        HostProfileKind::LinuxPhysicalGnome
+    );
+    assert_eq!(
+        cycle_profile(HostProfileKind::LinuxPhysicalGnome),
+        HostProfileKind::WindowsHost
     );
     assert_eq!(cycle_encoder(EncoderKind::Auto), EncoderKind::Vaapi);
     assert_eq!(cycle_firewall(FirewallBackend::Auto), FirewallBackend::Ufw);
@@ -1142,6 +1173,8 @@ fn native_gui_state_machine_enforces_busy_validation_and_secret_wiping() {
     assert!(!app.host.enable_dual_display);
     let _ = app.update(GuiMsg::HostCycleProfile); // -> LinuxPhysicalX11
     assert_eq!(app.host.profile, HostProfileKind::LinuxPhysicalX11);
+    let _ = app.update(GuiMsg::HostCycleProfile); // -> LinuxPhysicalGnome
+    assert_eq!(app.host.profile, HostProfileKind::LinuxPhysicalGnome);
     let _ = app.update(GuiMsg::HostCycleProfile); // -> WindowsHost
     assert_eq!(app.host.profile, HostProfileKind::WindowsHost);
     assert_eq!(app.host.firewall_backend, FirewallBackend::Windows);
@@ -1952,6 +1985,32 @@ fn host_deps_detects_distros_parses_dpkg_and_filters_unallowlisted_packages() {
         true
     )
     .is_empty());
+
+    let deb_gnome = required_host_packages(
+        HostProfileKind::LinuxPhysicalGnome,
+        FirewallBackend::Auto,
+        LinuxDistroFamily::Debian,
+        false,
+    );
+    assert!(deb_gnome.contains(&"xdg-desktop-portal"));
+    assert!(deb_gnome.contains(&"xdg-desktop-portal-gnome"));
+    assert!(deb_gnome.contains(&"pipewire-pulse"));
+    let fed_gnome = required_host_packages(
+        HostProfileKind::LinuxPhysicalGnome,
+        FirewallBackend::Firewalld,
+        LinuxDistroFamily::Fedora,
+        false,
+    );
+    assert!(fed_gnome.contains(&"xdg-desktop-portal"));
+    assert!(fed_gnome.contains(&"xdg-desktop-portal-gnome"));
+    assert!(fed_gnome.contains(&"pipewire-pulseaudio"));
+    let arch_gnome = required_host_packages(
+        HostProfileKind::LinuxPhysicalGnome,
+        FirewallBackend::Ufw,
+        LinuxDistroFamily::Arch,
+        false,
+    );
+    assert!(arch_gnome.contains(&"xdg-desktop-portal-gnome"));
 
     let dpkg_out = "\
 xserver-xorg-core\tinstall ok installed
@@ -3047,6 +3106,7 @@ fn dual_display_session_type_display_validation_and_wayland_readiness_work() {
     // 3. X11 display validation only runs when virtual X11 display generation is active
     assert!(generate_host_bundle(&base(HostProfileKind::LinuxVirtualWayland, false, ":0")).is_ok());
     assert!(generate_host_bundle(&base(HostProfileKind::LinuxPhysicalX11, false, ":0")).is_ok());
+    assert!(generate_host_bundle(&base(HostProfileKind::LinuxPhysicalGnome, false, ":0")).is_ok());
     assert!(generate_host_bundle(&base(HostProfileKind::WindowsHost, false, "")).is_ok());
     assert!(generate_host_bundle(&base(HostProfileKind::LinuxVirtualX11, false, ":0")).is_err());
     assert!(generate_host_bundle(&base(HostProfileKind::LinuxVirtualWayland, true, ":0")).is_err());
@@ -3127,6 +3187,17 @@ fn host_deps_binary_probes_distinguish_alternative_paths_from_multi_tool_package
     assert!(package_probes_satisfied("xserver-xorg-core", |p| p == "Xorg"));
     assert!(package_probes_satisfied("ufw", |p| p == "ufw"));
     assert!(package_probes_satisfied("nftables", |p| p == "nft"));
+    assert!(package_probes_satisfied("xdg-desktop-portal", |p| {
+        p == "/usr/libexec/xdg-desktop-portal"
+    }));
+    assert!(!package_probes_satisfied("xdg-desktop-portal", |_| false));
+    assert!(package_probes_satisfied("xdg-desktop-portal-gnome", |p| {
+        p == "/usr/lib/xdg-desktop-portal-gnome"
+    }));
+    assert!(!package_probes_satisfied(
+        "xdg-desktop-portal-gnome",
+        |_| false
+    ));
 
     // Multi-tool packages still require every distinct tool to exist.
     assert!(!package_probes_satisfied("x11-utils", |p| {
@@ -3210,6 +3281,19 @@ async fn obsolete_sunshine_and_wayland_dropins_cleaned_on_profile_switches() {
     assert_eq!(
         stale_sunshine_display_dropins(&phys_x11),
         vec![
+            "20-private-audio.conf",
+            "30-private-x11-input.conf",
+            "35-private-wayland-input.conf",
+            "36-dual-display-default.conf",
+            "36-dual-display-wayland-default.conf",
+        ]
+    );
+
+    let phys_gnome = make_bundle(HostProfileKind::LinuxPhysicalGnome, false);
+    assert_eq!(
+        stale_sunshine_display_dropins(&phys_gnome),
+        vec![
+            "20-private-audio.conf",
             "30-private-x11-input.conf",
             "35-private-wayland-input.conf",
             "36-dual-display-default.conf",
@@ -6501,4 +6585,201 @@ fn gen_config_cli_require_cnsa2_defaults_enabled_and_allows_override() {
         default_out.to_str().unwrap(),
     ])
     .is_err());
+}
+
+#[tokio::test]
+async fn linux_physical_gnome_profile_parity_cli_deploy_and_deps_work() {
+    use clap::Parser;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let profile_dir = repo_root.join("profiles/linux-physical-gnome");
+
+    // 1. Generated default sds-host bundle matches profiles/linux-physical-gnome templates verbatim where applicable
+    let params = HostConfigParams {
+        tailnet_client_ips: Vec::new(),
+        instance_name: "sds-host".into(),
+        controller_ip: "192.168.10.20".into(),
+        profile: HostProfileKind::LinuxPhysicalGnome,
+        display: ":97".into(),
+        resolution: "1920x1080".into(),
+        encoder: EncoderKind::Auto,
+        render_device: None,
+        enable_clipboard: true,
+        enable_file_transfer: true,
+        enable_native_file_clipboard: true,
+        enable_mic: true,
+        enable_dual_display: false,
+        desktop_privileges: DesktopPrivilegeMode::AllowSudo,
+        firewall_backend: FirewallBackend::Auto,
+        require_cnsa2: true,
+        install_dir: None,
+    };
+    let bundle = generate_host_bundle(&params).unwrap();
+    assert_eq!(bundle.install_dir, "/opt/secure-desktop-stream-sds-host");
+
+    let expected_unit =
+        std::fs::read_to_string(profile_dir.join("systemd/sds-host-sunshine.service"))
+            .unwrap()
+            .replace("\r\n", "\n");
+    assert_eq!(
+        bundle.files["systemd/sds-host-sunshine.service"]
+            .content
+            .replace("\r\n", "\n"),
+        expected_unit
+    );
+
+    let expected_udev = std::fs::read_to_string(profile_dir.join("60-sds-uinput.rules"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert_eq!(
+        bundle.files["60-sds-uinput.rules"].content.trim_end(),
+        expected_udev.trim_end()
+    );
+
+    let template_conf =
+        std::fs::read_to_string(profile_dir.join("sunshine.conf.template")).unwrap();
+    for required_line in template_conf
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        assert!(
+            bundle.files["sunshine.conf"]
+                .content
+                .lines()
+                .any(|l| l.trim() == required_line),
+            "Missing template config line '{required_line}' in generated sunshine.conf:\n{}",
+            bundle.files["sunshine.conf"].content
+        );
+    }
+
+    // 2. CLI gen-config supports --profile linux-physical-gnome
+    let gen_dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        run_cli_status(
+            Cli::try_parse_from([
+                "sds-installer",
+                "gen-config",
+                "--profile",
+                "linux-physical-gnome",
+                "--controller-ip",
+                "192.168.10.20",
+                "--out",
+                gen_dir.path().to_str().unwrap(),
+            ])
+            .unwrap()
+        ),
+        0
+    );
+    assert!(gen_dir
+        .path()
+        .join("systemd/sds-host-sunshine.service")
+        .is_file());
+    assert!(gen_dir.path().join("60-sds-uinput.rules").is_file());
+
+    // 3. Dry-run install-host & deploy-ssh include udevadm reload/trigger in elevated commands
+    let emit = ProgressEmitter::new(None);
+    let local_dry = install_host_local(
+        &LocalHostInstallRequest {
+            config: params.clone(),
+            archive_path: Some("/tmp/sunshine.tar.gz".into()),
+            archive_sha256: Some("a".repeat(64)),
+            from_source: false,
+            repo_root: None,
+            include_storage_tools: false,
+            execute_sudo: false,
+            auto_deps: false,
+            dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
+        },
+        &emit,
+    )
+    .await
+    .unwrap();
+    assert!(local_dry
+        .elevated_commands
+        .iter()
+        .any(|c| c.contains("udevadm trigger /dev/uinput")));
+
+    let ssh_dry = deploy_host_ssh(
+        &SshDeployRequest {
+            ssh_target: "user@linux-host".into(),
+            host_ip: "192.168.10.50".into(),
+            require_pq_ssh: true,
+            strict_ssh_host_key: false,
+            config: params.clone(),
+            archive_path: Some("/tmp/sunshine-linux.tar.gz".into()),
+            archive_sha256: Some("b".repeat(64)),
+            include_storage_tools: false,
+            execute_sudo: false,
+            auto_deps: false,
+            dry_run: true,
+            pqc_manifest_path: None,
+            pqc_sig_bundle_path: None,
+            pqc_trust_policy_path: None,
+            require_pqc_manifest: false,
+        },
+        &emit,
+    )
+    .await
+    .unwrap();
+    assert!(ssh_dry
+        .elevated_commands
+        .iter()
+        .any(|c| c.contains("udevadm trigger /dev/uinput")));
+
+    // 4. Cross-OS non-dry-run guard rejects linux-physical-gnome on non-Linux hosts
+    #[cfg(not(target_os = "linux"))]
+    {
+        let err_cross = install_host_local(
+            &LocalHostInstallRequest {
+                config: params,
+                archive_path: None,
+                archive_sha256: None,
+                from_source: false,
+                repo_root: None,
+                include_storage_tools: false,
+                execute_sudo: false,
+                auto_deps: false,
+                dry_run: false,
+                pqc_manifest_path: None,
+                pqc_sig_bundle_path: None,
+                pqc_trust_policy_path: None,
+                require_pqc_manifest: false,
+            },
+            &emit,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_cross.contains("linux-physical-gnome"));
+    }
+
+    // 5. CLI deps check --role host-physical-gnome parses cleanly and maps to HostPhysicalGnome
+    use sds_installer::deps::{check_dependencies, DependencyCheckRequest, DependencyRole};
+    let parsed_deps = Cli::try_parse_from([
+        "sds-installer",
+        "deps",
+        "check",
+        "--role",
+        "host-physical-gnome",
+    ])
+    .unwrap();
+    let parsed_role = match parsed_deps.command {
+        Some(sds_installer::cli::Commands::Deps {
+            action: sds_installer::cli::DepsAction::Check { role, .. },
+        }) => DependencyRole::from(role),
+        other => panic!("Unexpected parsed CLI command: {other:?}"),
+    };
+    assert_eq!(parsed_role, DependencyRole::HostPhysicalGnome);
+    let _ = check_dependencies(&DependencyCheckRequest {
+        role: parsed_role,
+        ssh_target: None,
+        require_pq_ssh: true,
+        strict_ssh_host_key: false,
+    })
+    .await
+    .unwrap();
 }
