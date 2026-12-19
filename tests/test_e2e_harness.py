@@ -225,6 +225,10 @@ class PairV2CryptoTests(unittest.TestCase):
         sfp = b"\x05" * 48
         ht = sds_e2e.compute_pair_v2_transcript_hash(salt, cnonce, snonce, cfp, sfp, "0123456789ABCDEF")
         self.assertEqual(len(ht), 48)
+        expected_ht = hashlib.sha384(
+            b"SDS-PAIR-V2\x00" + salt + cnonce + snonce + cfp + sfp + (16).to_bytes(4, "big") + b"0123456789ABCDEF"
+        ).digest()
+        self.assertEqual(ht, expected_ht)
         key = sds_e2e.hkdf_sha384(b"4829", ht, b"SDS-PAIR-V2-S2C\x00" + ht, 32)
         self.assertEqual(len(key), 32)
 
@@ -454,7 +458,7 @@ class PairV2CryptoTests(unittest.TestCase):
             sds_e2e.aes_256_gcm_seal = lambda k, iv, aad, pt, ossl: b"PROOF"
 
             def fake_open(key, iv, aad, ct, ossl):
-                if ct == b"S2C":
+                if ct == b"\x00" * 16 + b"S2C":
                     return srv_fp + len(peer_der).to_bytes(2, "big") + peer_der + (4).to_bytes(2, "big") + b"SSIG"
                 return b"SDS-PAIRED-V2\x00" + h_t_box["ht"]
 
@@ -474,12 +478,12 @@ class PairV2CryptoTests(unittest.TestCase):
                         f"<servernonce>{srv_nonce.hex()}</servernonce>"
                         f"<serverfp>{srv_fp.hex()}</serverfp>"
                         f"<iv>{(bytes([3]) * 12).hex()}</iv>"
-                        f"<payload>{b'S2C'.hex()}</payload></root>"
+                        f"<payload>{(bytes(16) + b'S2C').hex()}</payload></root>"
                     )
                     return peer_der, xml
                 self.assertEqual(phrase, "confirm")
                 confirm_seen.set()
-                xml = f"<root><paired>1</paired><iv>{(bytes([4]) * 12).hex()}</iv><receipt>{b'RCPT'.hex()}</receipt></root>"
+                xml = f"<root><paired>1</paired><iv>{(bytes([4]) * 12).hex()}</iv><receipt>{(bytes(16) + b'RCPT').hex()}</receipt></root>"
                 return peer_der, xml
 
             sds_e2e._tls13_get_pair_v2 = fake_tls
@@ -509,6 +513,89 @@ class PairV2CryptoTests(unittest.TestCase):
         self.assertTrue(confirm_seen.is_set())
         self.assertTrue(approve_released.is_set())
         self.assertEqual(len(captured_pin["pin"]), 4)
+
+    def test_pair_v2_identity_rejects_peer_cert_change_and_malformed_s2c_payload(self):
+        import urllib.parse
+
+        peer_der = b"MOCK-SERVER-DER"
+        other_der = b"OTHER-SERVER-DER"
+        srv_fp = hashlib.sha384(peer_der).digest()
+        srv_nonce = b"\x02" * 32
+        cli_fp = b"\x01" * 48
+        unique_id = "0123456789ABCDEF"
+        h_t_box = {}
+        orig_cert_der = sds_e2e._cert_der_and_sha384
+        orig_tls = sds_e2e._tls13_get_pair_v2
+        orig_open = sds_e2e.aes_256_gcm_open
+        orig_seal = sds_e2e.aes_256_gcm_seal
+        orig_verify = sds_e2e._verify_sha384_der_cert
+        orig_sign = sds_e2e._sign_sha384
+        try:
+            sds_e2e._cert_der_and_sha384 = lambda pem, ossl: (b"DER", cli_fp)
+            sds_e2e._verify_sha384_der_cert = lambda der, data, sig, ossl: True
+            sds_e2e._sign_sha384 = lambda kpath, data, ossl: b"CSIG"
+            sds_e2e.aes_256_gcm_seal = lambda k, iv, aad, pt, ossl: b"\x00" * 16 + b"PROOF"
+
+            def run_case(plain_s2c, confirm_der, sealed_s2c=b"\x00" * 16 + b"S2C"):
+                def fake_open(key, iv, aad, ct, ossl):
+                    if ct == sealed_s2c:
+                        return plain_s2c
+                    return b"SDS-PAIRED-V2\x00" + h_t_box["ht"]
+
+                def fake_tls(addr, port, path, cpath, kpath, ossl, cancel_event=None, proc_sink=None):
+                    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                    if qs["phrase"][0] == "init":
+                        salt = bytes.fromhex(qs["salt"][0])
+                        cli_nonce = bytes.fromhex(qs["clientnonce"][0])
+                        h_t_box["ht"] = sds_e2e.compute_pair_v2_transcript_hash(
+                            salt, cli_nonce, srv_nonce, cli_fp, srv_fp, unique_id
+                        )
+                        xml = (
+                            f"<root><paired>1</paired>"
+                            f"<servernonce>{srv_nonce.hex()}</servernonce>"
+                            f"<serverfp>{srv_fp.hex()}</serverfp>"
+                            f"<iv>{(bytes([3]) * 12).hex()}</iv>"
+                            f"<payload>{sealed_s2c.hex()}</payload></root>"
+                        )
+                        return peer_der, xml
+                    xml = (
+                        f"<root><paired>1</paired><iv>{(bytes([4]) * 12).hex()}</iv>"
+                        f"<receipt>{(bytes(16) + b'RCPT').hex()}</receipt></root>"
+                    )
+                    return confirm_der, xml
+
+                sds_e2e.aes_256_gcm_open = fake_open
+                sds_e2e._tls13_get_pair_v2 = fake_tls
+                with tempfile.TemporaryDirectory() as d:
+                    dp = sds_e2e.Path(d)
+                    (dp / "c.pem").write_text("CERT")
+                    (dp / "k.pem").write_text("KEY")
+                    sds_e2e.pair_v2_identity(
+                        "127.0.0.1", 47984, dp / "c.pem", dp / "k.pem", "lbl", unique_id, "openssl",
+                        lambda pin, lbl: None,
+                    )
+
+            valid_s2c = srv_fp + len(peer_der).to_bytes(2, "big") + peer_der + (4).to_bytes(2, "big") + b"SSIG"
+            with self.assertRaisesRegex(RuntimeError, "certificate changed before confirm"):
+                run_case(valid_s2c, other_der)
+            with self.assertRaisesRegex(RuntimeError, "payload length mismatch"):
+                run_case(valid_s2c + b"X", peer_der)
+            with self.assertRaisesRegex(RuntimeError, "payload length mismatch"):
+                run_case(srv_fp + len(peer_der).to_bytes(2, "big") + peer_der + (0).to_bytes(2, "big"), peer_der)
+            with self.assertRaisesRegex(RuntimeError, "malformed Stage 1 payload"):
+                run_case(valid_s2c, peer_der, sealed_s2c=b"short")
+        finally:
+            sds_e2e._cert_der_and_sha384 = orig_cert_der
+            sds_e2e._tls13_get_pair_v2 = orig_tls
+            sds_e2e.aes_256_gcm_open = orig_open
+            sds_e2e.aes_256_gcm_seal = orig_seal
+            sds_e2e._verify_sha384_der_cert = orig_verify
+            sds_e2e._sign_sha384 = orig_sign
+
+        with self.assertRaises(ValueError):
+            sds_e2e.aes_256_gcm_seal(b"\x00" * 16, b"\x00" * 12, b"aad", b"pt")
+        with self.assertRaises(ValueError):
+            sds_e2e.aes_256_gcm_open(b"\x00" * 32, b"\x00" * 16, b"aad", b"\x00" * 16)
 
     def test_tls13_get_pair_v2_accepts_openssl3_and_openssl4_headers_and_rejects_tls12(self):
         cert_pem = "-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----"
