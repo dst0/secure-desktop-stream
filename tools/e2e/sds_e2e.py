@@ -323,7 +323,7 @@ def compute_pair_v2_transcript_hash(
     """Transcript hash H_t matching Sunshine & Moonlight /pair-v2."""
     uid_bytes = unique_id.encode("utf-8")
     buf = (
-        b"SDS-PAIR-V2-H\x00"
+        b"SDS-PAIR-V2\x00"
         + salt32
         + client_nonce32
         + server_nonce32
@@ -378,6 +378,8 @@ _EVP_CTRL_AEAD_SET_TAG = 0x11
 
 def aes_256_gcm_seal(key32: bytes, iv12: bytes, aad: bytes, plaintext: bytes, openssl_bin: str = "openssl") -> bytes:
     """Encrypt with AES-256-GCM returning [16-byte tag || ciphertext]."""
+    if len(key32) != 32 or len(iv12) != 12 or not aad:
+        raise ValueError("AES-256-GCM requires a 32-byte key, 12-byte IV, and non-empty AAD")
     lib = _load_libcrypto(openssl_bin)
     ctx = lib.EVP_CIPHER_CTX_new()
     if not ctx:
@@ -409,6 +411,8 @@ def aes_256_gcm_seal(key32: bytes, iv12: bytes, aad: bytes, plaintext: bytes, op
 
 def aes_256_gcm_open(key32: bytes, iv12: bytes, aad: bytes, tagged_cipher: bytes, openssl_bin: str = "openssl") -> bytes:
     """Decrypt [16-byte tag || ciphertext] with AES-256-GCM."""
+    if len(key32) != 32 or len(iv12) != 12 or not aad:
+        raise ValueError("AES-256-GCM requires a 32-byte key, 12-byte IV, and non-empty AAD")
     if len(tagged_cipher) < 16:
         raise ValueError("AES-GCM payload shorter than 16-byte tag")
     tag, ct = tagged_cipher[:16], tagged_cipher[16:]
@@ -874,6 +878,8 @@ def pair_v2_identity(
         server_fp_xml = bytes.fromhex(root.findtext("serverfp", ""))
         iv_s2c = bytes.fromhex(root.findtext("iv", ""))
         sealed_s2c = bytes.fromhex(root.findtext("payload", ""))
+        if len(server_nonce) != 32 or len(server_fp_xml) != 48 or len(iv_s2c) != 12 or len(sealed_s2c) < 16:
+            raise RuntimeError("/pair-v2 malformed Stage 1 payload")
         tls_server_fp = hashlib.sha384(peer_der).digest()
         if server_fp_xml != tls_server_fp:
             raise RuntimeError("/pair-v2 TLS server fingerprint mismatch")
@@ -884,10 +890,16 @@ def pair_v2_identity(
         k_receipt = hkdf_sha384(pin.encode("utf-8"), h_t, b"SDS-PAIR-V2-RECEIPT\x00" + h_t, 32)
 
         plain_s2c = aes_256_gcm_open(k_s2c, iv_s2c, b"SDS-PAIR-V2-S2C\x00" + h_t, sealed_s2c, openssl_bin)
+        if len(plain_s2c) < 52:
+            raise RuntimeError("/pair-v2 Stage 1 plaintext truncated")
         emb_fp = plain_s2c[:48]
         der_len = int.from_bytes(plain_s2c[48:50], "big")
+        if len(plain_s2c) < 52 + der_len:
+            raise RuntimeError("/pair-v2 Stage 1 embedded cert truncated")
         emb_der = plain_s2c[50:50 + der_len]
         sig_len = int.from_bytes(plain_s2c[50 + der_len:52 + der_len], "big")
+        if sig_len == 0 or len(plain_s2c) != 52 + der_len + sig_len:
+            raise RuntimeError("/pair-v2 Stage 1 payload length mismatch")
         srv_sig = plain_s2c[52 + der_len:52 + der_len + sig_len]
         if emb_fp != tls_server_fp or emb_der != peer_der:
             raise RuntimeError("/pair-v2 embedded server cert mismatch")
@@ -904,14 +916,18 @@ def pair_v2_identity(
             "iv": iv_c2s.hex(),
             "proof": proof.hex(),
         })
-        _, confirm_xml = _tls13_get_pair_v2(
+        confirm_peer_der, confirm_xml = _tls13_get_pair_v2(
             address, https_port, f"/pair-v2?{confirm_query}", cert_path, key_path, openssl_bin
         )
+        if confirm_peer_der != peer_der:
+            raise RuntimeError("/pair-v2 TLS server certificate changed before confirm")
         c_root = ET.fromstring(confirm_xml)
         if c_root.findtext("paired") != "1":
             raise RuntimeError(f"/pair-v2 Stage 2 failed: {confirm_xml}")
         iv_r = bytes.fromhex(c_root.findtext("iv", ""))
         receipt = bytes.fromhex(c_root.findtext("receipt", ""))
+        if len(iv_r) != 12 or len(receipt) < 16:
+            raise RuntimeError("/pair-v2 malformed Stage 2 receipt")
         plain_r = aes_256_gcm_open(k_receipt, iv_r, b"SDS-PAIR-V2-RECEIPT\x00" + h_t, receipt, openssl_bin)
         if plain_r != b"SDS-PAIRED-V2\x00" + h_t:
             raise RuntimeError("/pair-v2 server receipt verification failed")
