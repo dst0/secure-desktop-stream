@@ -510,6 +510,44 @@ class PairV2CryptoTests(unittest.TestCase):
         self.assertTrue(approve_released.is_set())
         self.assertEqual(len(captured_pin["pin"]), 4)
 
+    def test_tls13_get_pair_v2_accepts_openssl3_and_openssl4_headers_and_rejects_tls12(self):
+        cert_pem = "-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----"
+        body = f"{cert_pem}\n<root><paired>1</paired></root>"
+        orig_cert_der = sds_e2e._cert_der_and_sha384
+        try:
+            sds_e2e._cert_der_and_sha384 = lambda pem, ossl: (b"DER", b"\x01" * 48)
+            for label, header, should_pass in [
+                ("openssl4", "Protocol: TLSv1.3\n", True),
+                ("openssl3", "Protocol  : TLSv1.3\n", True),
+                ("brief", "Protocol version: TLSv1.3\n", True),
+                ("tls12", "Protocol: TLSv1.2\n", False),
+            ]:
+                with self.subTest(label=label):
+                    class FakeProc:
+                        def communicate(self, input=None, timeout=None):
+                            return (body, header)
+
+                        def poll(self):
+                            return 0
+
+                    with tempfile.TemporaryDirectory() as d, mock.patch.object(
+                        sds_e2e.subprocess, "Popen", return_value=FakeProc()
+                    ):
+                        dp = sds_e2e.Path(d)
+                        if should_pass:
+                            der, xml = sds_e2e._tls13_get_pair_v2(
+                                "127.0.0.1", 47984, "/pair-v2?phrase=init", dp / "c.pem", dp / "k.pem", "openssl"
+                            )
+                            self.assertEqual(der, b"DER")
+                            self.assertEqual(xml, "<root><paired>1</paired></root>")
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "did not negotiate TLS 1.3"):
+                                sds_e2e._tls13_get_pair_v2(
+                                    "127.0.0.1", 47984, "/pair-v2?phrase=init", dp / "c.pem", dp / "k.pem", "openssl"
+                                )
+        finally:
+            sds_e2e._cert_der_and_sha384 = orig_cert_der
+
 
 class ReportTests(unittest.TestCase):
     def test_report_fails_when_any_flow_fails(self):
@@ -698,6 +736,28 @@ class MacosKeychainCleanupTests(unittest.TestCase):
             sds_e2e.cmd_unpair(FakeHost(), FakeClient())
         self.assertIn("removed 0 test device(s) from lab", buf.getvalue())
         self.assertIn("; removed 2 macOS Keychain item(s)", buf.getvalue())
+
+    def test_cleanup_removes_ini_only_when_keychain_items_deleted(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = sds_e2e.Path(td)
+            client = sds_e2e.Client("/Applications/Moonlight.app", folder, sds_e2e.Path("qsi"))
+            client.ini.parent.mkdir(parents=True, exist_ok=True)
+            client.ini.write_text("certificate=stale\n")
+
+            with mock.patch.object(sds_e2e.sys, "platform", "darwin"), mock.patch.object(
+                sds_e2e.subprocess, "run", return_value=subprocess.CompletedProcess([], 44, "", "")
+            ):
+                removed = client.cleanup_macos_keychain()
+            self.assertEqual(removed, 0)
+            self.assertTrue(client.ini.exists())
+
+            codes = iter([0, 44, 44])
+            with mock.patch.object(sds_e2e.sys, "platform", "darwin"), mock.patch.object(
+                sds_e2e.subprocess, "run", side_effect=lambda *a, **kw: subprocess.CompletedProcess([], next(codes), "", "")
+            ):
+                removed = client.cleanup_macos_keychain()
+            self.assertEqual(removed, 1)
+            self.assertFalse(client.ini.exists())
 
     def test_cmd_unpair_omits_keychain_count_on_non_darwin(self):
         class FakeHost:
