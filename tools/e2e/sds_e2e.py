@@ -251,6 +251,8 @@ class Client:
                         f"security delete-generic-password failed for {service} ({account}) "
                         f"with exit code {res.returncode}: {detail}"
                     )
+        if removed > 0:
+            self.ini.unlink(missing_ok=True)
         return removed
 
 
@@ -529,7 +531,7 @@ def _tls13_get_pair_v2(
                 proc.wait(timeout=3)
         raise
     combined_meta = stderr + "\n" + stdout
-    if "Protocol  : TLSv1.3" not in combined_meta and "Protocol version: TLSv1.3" not in combined_meta:
+    if not re.search(r"(?m)^Protocol(?:\s+version)?\s*:\s*TLSv1\.3\b", combined_meta):
         raise RuntimeError(f"/pair-v2 connection did not negotiate TLS 1.3: {stderr[-300:]}")
     m = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", stdout, re.S)
     if not m:
@@ -967,7 +969,11 @@ def cmd_pair(host: Host, client: Client, openssl: str) -> None:
         except BaseException:
             if proc.poll() is None:
                 proc.terminate()
-                proc.wait(timeout=10)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
             raise
 
         # 2. Pair the harness API identity via full cryptographic TLS 1.3 /pair-v2
