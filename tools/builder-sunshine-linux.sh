@@ -51,6 +51,17 @@ else
   echo "Container-visible Rust toolchain (cargo/rustc) is missing and SDS_AUTO_INSTALL_DEPS=0" >&2
   exit 1
 fi
+CPM_CACHE_DIR=${CPM_CACHE_DIR:-$HOME/build/sds/cache/cpm}
+mkdir -p -- "$CPM_CACHE_DIR"
+CPM_DOCKER_ARGS=(-e CPM_SOURCE_CACHE=/cache/cpm -v "$CPM_CACHE_DIR:/cache/cpm")
+if [[ -n "${SDS_CPM_MOONLIGHT_COMMON_C_SOURCE:-}" ]]; then
+  CPM_MCC_SRC=$(cd -- "$SDS_CPM_MOONLIGHT_COMMON_C_SOURCE" && pwd -P)
+  [[ -f "$CPM_MCC_SRC/src/Limelight.h" && -d "$CPM_MCC_SRC/enet" && -d "$CPM_MCC_SRC/nanors" ]] || {
+    echo "error: SDS_CPM_MOONLIGHT_COMMON_C_SOURCE ($CPM_MCC_SRC) must contain src/Limelight.h, enet/, and nanors/" >&2
+    exit 2
+  }
+  CPM_DOCKER_ARGS+=(-e CPM_moonlight-common-c_SOURCE=/cpm-overrides/moonlight-common-c -v "$CPM_MCC_SRC:/cpm-overrides/moonlight-common-c:ro")
+fi
 LOCK_FILE=${SDS_BUILD_LOCK:-$HOME/build/sds/.build.lock}
 mkdir -p -- "$(dirname -- "$LOCK_FILE")"
 touch -- "$LOCK_FILE"
@@ -69,7 +80,7 @@ docker run -d --name "$NAME" --user "$(id -u):$(id -g)" --cap-drop=ALL --securit
   -e HOME=/tmp -e BUILD_VERSION="$VERSION" -e BRANCH="$BRANCH" -e COMMIT="$COMMIT" \
   -e SDS_BUILD_COMMIT="$SDS_BUILD_COMMIT" -e SDS_BUILD_VERSION="$SDS_BUILD_VERSION" \
   -e DEBIAN_PACKAGE_RELEASE="1+sds+ubuntu26.04" -e SDS_CPUS="$CPUS" -e CARGO_BUILD_JOBS="$CPUS" \
-  "${RUST_DOCKER_ARGS[@]}" \
+  "${RUST_DOCKER_ARGS[@]}" "${CPM_DOCKER_ARGS[@]}" \
   -v "$LOCK_FILE:/tmp/.build.lock" \
   -v "$SRC":/src -w /src sds-sunshine-deps:26.04 flock /tmp/.build.lock bash -c '
     set -euo pipefail

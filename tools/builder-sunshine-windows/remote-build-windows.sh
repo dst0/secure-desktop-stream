@@ -27,6 +27,7 @@ if [[ -z "$HOST" ]]; then
 fi
 CPUS=${CPUS:-2}; MEM=${MEM:-5g}; TAG=""; FETCH=0; ARGS=()
 AUTO_DEPS=${SDS_AUTO_INSTALL_DEPS:-1}
+CPM_MCC_SRC=${SDS_CPM_MOONLIGHT_COMMON_C_SOURCE:-}
 for a in "$@"; do
   case $a in
     --package|--portable-package|--tests|--reconfigure) ARGS+=("$a") ;;
@@ -40,6 +41,8 @@ NAME=$(basename -- "$WT")
 REMOTE_BASE='build/sds/src'
 REMOTE="$REMOTE_BASE/$NAME"
 OUT_REMOTE="build/sds/out/windows/$NAME"
+REMOTE_CPM_CACHE="build/sds/cache/cpm"
+REMOTE_CPM_MCC_OVERRIDE="build/sds/cache/cpm-overrides/$NAME/moonlight-common-c"
 BRANCH=$(git -C "$WT" rev-parse --abbrev-ref HEAD)
 COMMIT=$(git -C "$WT" rev-parse HEAD)
 COMMIT=$(printf '%s' "$COMMIT" | tr '[:upper:]' '[:lower:]')
@@ -58,6 +61,13 @@ SDS_VER=${SDS_BUILD_VERSION:-$(git -C "$WT" show -s --format=%cd --date=format:%
 [[ -z $SDS_COMMIT || $SDS_COMMIT =~ ^[0-9a-f]{7,64}$ ]] || { echo "invalid sds build commit: $SDS_COMMIT" >&2; exit 2; }
 [[ -z $SDS_VER || $SDS_VER =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$ ]] || { echo "invalid sds build version: $SDS_VER" >&2; exit 2; }
 [[ $AUTO_DEPS == 0 || $AUTO_DEPS == 1 ]] || { echo "invalid SDS_AUTO_INSTALL_DEPS: $AUTO_DEPS" >&2; exit 2; }
+if [[ -n "$CPM_MCC_SRC" ]]; then
+  CPM_MCC_SRC=$(cd -- "$CPM_MCC_SRC" && pwd -P)
+  [[ -f "$CPM_MCC_SRC/src/Limelight.h" && -d "$CPM_MCC_SRC/enet" && -d "$CPM_MCC_SRC/nanors" ]] || {
+    echo "error: SDS_CPM_MOONLIGHT_COMMON_C_SOURCE ($CPM_MCC_SRC) must contain src/Limelight.h, enet/, and nanors/" >&2
+    exit 2
+  }
+fi
 
 SSH_OPTS=(
   -o BatchMode=yes
@@ -206,6 +216,10 @@ printf -v q_commit '%q' "$COMMIT"
 printf -v q_sds_commit '%q' "$SDS_COMMIT"
 printf -v q_sds_ver '%q' "$SDS_VER"
 printf -v q_tag '%q' "$TAG"
+printf -v q_cpm_cache '%q' "$REMOTE_CPM_CACHE"
+printf -v q_cpm_mcc '%q' "$REMOTE_CPM_MCC_OVERRIDE"
+USE_CPM_MCC=0
+[[ -n "$CPM_MCC_SRC" ]] && USE_CPM_MCC=1
 q_args=""
 if ((${#ARGS[@]})); then
   for arg in "${ARGS[@]}"; do
@@ -225,6 +239,11 @@ python3 -I "$ROOT/tools/remote_source_prune.py" manifest "$WT" | \
 if [[ -d "$WT/third-party/moonlight-common-c" ]]; then
   rsync -a --delete --exclude=.git -e "${RSH% }" -- "$WT/third-party/moonlight-common-c/" "$HOST:$REMOTE/third-party/moonlight-common-c/"
 fi
+ssh "${SSH_OPTS[@]}" -- "$HOST" "mkdir -p -- \"\$HOME/\"$q_cpm_cache"
+if [[ "$USE_CPM_MCC" == 1 ]]; then
+  ssh "${SSH_OPTS[@]}" -- "$HOST" "mkdir -p -- \"\$HOME/\"$q_cpm_mcc"
+  rsync -a --delete --exclude=.git -e "${RSH% }" -- "$CPM_MCC_SRC/" "$HOST:$REMOTE_CPM_MCC_OVERRIDE/"
+fi
 
 # 2. Build (serialized with the other SDS builds).
 ssh "${SSH_OPTS[@]}" -- "$HOST" "mkdir -p -- \"\$HOME/\"$q_out_remote ~/build/sds/win-cross/cache/npm && cd -- ~/build/sds && {
@@ -232,12 +251,17 @@ ssh "${SSH_OPTS[@]}" -- "$HOST" "mkdir -p -- \"\$HOME/\"$q_out_remote ~/build/sd
   if [ -d \"\$HOME/.rustup\" ] && [ -d \"\$HOME/.cargo\" ]; then
     RUST_ARGS+=(-e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -v \"\$HOME/.rustup:/rustup:ro\" -v \"\$HOME/.cargo:/cargo\")
   fi
+  CPM_ARGS=()
+  if [ '$USE_CPM_MCC' = 1 ]; then
+    CPM_ARGS+=(-e CPM_moonlight-common-c_SOURCE=/cpm-overrides/moonlight-common-c -v \"\$HOME/\"$q_cpm_mcc:/cpm-overrides/moonlight-common-c:ro)
+  fi
   flock .build.lock \
     docker run --rm --user \"\$(id -u):\$(id -g)\" --cap-drop=ALL --security-opt=no-new-privileges --cpus=$q_cpus --memory=$q_mem --pids-limit=512 --cpu-shares=256 \
       -e HOME=/tmp -e npm_config_cache=/cache/npm \
       -e BUILD_VERSION=$q_version -e BRANCH=$q_branch -e COMMIT=$q_commit \
       -e SDS_BUILD_COMMIT=$q_sds_commit -e SDS_BUILD_VERSION=$q_sds_ver -e CARGO_BUILD_JOBS=$q_cpus \
-      \"\${RUST_ARGS[@]}\" \
+      -e CPM_SOURCE_CACHE=/cache/cpm -v \"\$HOME/\"$q_cpm_cache:/cache/cpm \
+      \"\${RUST_ARGS[@]}\" \"\${CPM_ARGS[@]}\" \
       -v \"\$HOME/\"$q_remote:/src -v \"\$HOME/\"$q_out_remote:/out -v \"\$HOME/build/sds/win-cross/cache/npm:/cache/npm\" \
       sds-sunshine-windows-cross:$q_tag \
       /opt/sds/build-sunshine-windows.sh --jobs=$q_cpus --out=/out$q_args

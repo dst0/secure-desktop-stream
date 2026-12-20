@@ -1988,6 +1988,13 @@ async fn prepare_clean_detached_worktree(
     }
 
     for (sub_path, ref_dir) in submodules {
+        // Skip submodules that have migrated to CPM on the checked-out commit.
+        let stage = run_git_capture(wt_dir, &["ls-files", "--stage", "--", sub_path])
+            .await
+            .unwrap_or_default();
+        if !stage.lines().any(|line| line.starts_with("160000 ")) {
+            continue;
+        }
         let mut args = vec![
             "-c",
             "protocol.file.allow=always",
@@ -6627,7 +6634,7 @@ fn build_outer_build_cmd(
         "bash -c {}",
         shell_single_quote(&format!(
             r#"set -euo pipefail
-mkdir -p "$HOME/build/sds"
+mkdir -p "$HOME/build/sds" "$HOME/build/sds/cache/cpm"
 cd "$HOME/build/sds"
 exec 9>.build.lock
 flock 9
@@ -6646,6 +6653,7 @@ docker run --rm --name {cname_q} --user "$(id -u):$(id -g)" --cap-drop=ALL --sec
   -e HOME=/tmp -e BUILD_VERSION={bv_q} -e BRANCH=main \
   -e SDS_BUILD_COMMIT={c_q} -e SDS_BUILD_VERSION={v_q} \
   -e SDS_CPUS={cpus} -e CARGO_BUILD_JOBS={cpus} -e SDS_RUN_TESTS={run_tests} \
+  -e CPM_SOURCE_CACHE=/cache/cpm -v "$HOME/build/sds/cache/cpm:/cache/cpm" \
   "${{RUST_ARGS[@]}}" \
   -v "$HOME/build/sds/src/sunshine-main:/src" -w /src sds-sunshine-deps:26.04 bash -c {inner}
 rm -rf "$rel_tmp" "$arc_tmp"
