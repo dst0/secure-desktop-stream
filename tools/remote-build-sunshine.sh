@@ -25,6 +25,7 @@ if [[ -z "$HOST" ]]; then
 fi
 CPUS=${CPUS:-2}; MEM=${MEM:-6g}; TESTS=""; WEB_TESTS=0; PACKAGE=0; STAGE_REL=0; RECONF=0; REBUILD=0
 AUTO_DEPS=${SDS_AUTO_INSTALL_DEPS:-1}
+CPM_MCC_SRC=${SDS_CPM_MOONLIGHT_COMMON_C_SOURCE:-}
 VERSION=${BUILD_VERSION:-2026.1120.205658}
 BRANCH=${BRANCH:-main}
 SDS_COMMIT=${SDS_BUILD_COMMIT:-$(git -C "$WT" rev-parse HEAD 2>/dev/null || true)}
@@ -68,6 +69,13 @@ NAME=$(basename -- "$WT")
 [[ -z $SDS_VER || $SDS_VER =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$ ]] || { echo "invalid sds version: $SDS_VER" >&2; exit 2; }
 SDS_COMMIT=$(printf '%s' "$SDS_COMMIT" | tr '[:upper:]' '[:lower:]')
 [[ $AUTO_DEPS == 0 || $AUTO_DEPS == 1 ]] || { echo "invalid SDS_AUTO_INSTALL_DEPS: $AUTO_DEPS" >&2; exit 2; }
+if [[ -n "$CPM_MCC_SRC" ]]; then
+  CPM_MCC_SRC=$(cd -- "$CPM_MCC_SRC" && pwd -P)
+  [[ -f "$CPM_MCC_SRC/src/Limelight.h" && -d "$CPM_MCC_SRC/enet" && -d "$CPM_MCC_SRC/nanors" ]] || {
+    echo "error: SDS_CPM_MOONLIGHT_COMMON_C_SOURCE ($CPM_MCC_SRC) must contain src/Limelight.h, enet/, and nanors/" >&2
+    exit 2
+  }
+fi
 
 SSH_OPTS=(
   -o BatchMode=yes
@@ -80,6 +88,8 @@ printf -v RSH '%s ' ssh "${SSH_OPTS[@]}"
 
 REMOTE_BASE='build/sds/src'
 REMOTE="$REMOTE_BASE/$NAME"
+REMOTE_CPM_CACHE='build/sds/cache/cpm'
+REMOTE_CPM_MCC_OVERRIDE="build/sds/cache/cpm-overrides/$NAME/moonlight-common-c"
 printf -v q_base '%q' "$REMOTE_BASE"
 printf -v q_name '%q' "$NAME"
 printf -v q_remote '%q' "$REMOTE"
@@ -95,6 +105,10 @@ printf -v q_version '%q' "$VERSION"
 printf -v q_branch '%q' "$BRANCH"
 printf -v q_sds_commit '%q' "$SDS_COMMIT"
 printf -v q_sds_ver '%q' "$SDS_VER"
+printf -v q_cpm_cache '%q' "$REMOTE_CPM_CACHE"
+printf -v q_cpm_mcc '%q' "$REMOTE_CPM_MCC_OVERRIDE"
+USE_CPM_MCC=0
+[[ -n "$CPM_MCC_SRC" ]] && USE_CPM_MCC=1
 
 # 0. Ensure third-party/moonlight-common-c (and nested enet/nanors) is initialized in $WT.
 if [[ -f "$WT/third-party/moonlight-common-c/.git" ]] || git -C "$WT" ls-files --stage third-party/moonlight-common-c | grep -q '^160000 '; then
@@ -229,6 +243,11 @@ python3 -I "$ROOT/tools/remote_source_prune.py" manifest "$WT" | \
 if [[ -d "$WT/third-party/moonlight-common-c" ]]; then
   rsync -a --delete --exclude=.git -e "${RSH% }" -- "$WT/third-party/moonlight-common-c/" "$HOST:$REMOTE/third-party/moonlight-common-c/"
 fi
+ssh "${SSH_OPTS[@]}" -- "$HOST" "mkdir -p -- \"\$HOME/\"$q_cpm_cache"
+if [[ "$USE_CPM_MCC" == 1 ]]; then
+  ssh "${SSH_OPTS[@]}" -- "$HOST" "mkdir -p -- \"\$HOME/\"$q_cpm_mcc"
+  rsync -a --delete --exclude=.git -e "${RSH% }" -- "$CPM_MCC_SRC/" "$HOST:$REMOTE_CPM_MCC_OVERRIDE/"
+fi
 
 # 2b. Web tests need node_modules: copy sunshine-base's when the lockfile is identical (its files are
 #     root-owned, so hard links are refused by fs.protected_hardlinks).
@@ -312,11 +331,15 @@ ssh "${SSH_OPTS[@]}" -- "$HOST" "cd -- ~/build/sds && {
   if [ -d \"\$HOME/.rustup\" ] && [ -d \"\$HOME/.cargo\" ]; then
     RUST_ARGS+=(-e RUSTUP_HOME=/rustup -e CARGO_HOME=/cargo -v \"\$HOME/.rustup:/rustup:ro\" -v \"\$HOME/.cargo:/cargo\")
   fi
+  CPM_ARGS=(-e CPM_SOURCE_CACHE=/cache/cpm -v \"\$HOME/\"$q_cpm_cache:/cache/cpm)
+  if [ '$USE_CPM_MCC' = 1 ]; then
+    CPM_ARGS+=(-e CPM_moonlight-common-c_SOURCE=/cpm-overrides/moonlight-common-c -v \"\$HOME/\"$q_cpm_mcc:/cpm-overrides/moonlight-common-c:ro)
+  fi
   docker run --rm --user \"\$(id -u):\$(id -g)\" --cap-drop=ALL --security-opt=no-new-privileges --cpus=$q_cpus --memory=$q_mem --pids-limit=512 --cpu-shares=256 \
     -e HOME=/tmp -e BUILD_VERSION=$q_version -e BRANCH=$q_branch -e DEBIAN_PACKAGE_RELEASE=1+sds+ubuntu26.04 \
     -e SDS_BUILD_COMMIT=$q_sds_commit -e SDS_BUILD_VERSION=$q_sds_ver \
     -e SDS_CPUS=$q_cpus -e CARGO_BUILD_JOBS=$q_cpus -e SDS_RECONF=$q_reconf -e SDS_REBUILD=$q_rebuild -e SDS_TESTS=$q_tests -e SDS_WEB_TESTS=$q_web_tests -e SDS_PACKAGE=$q_package -e SDS_STAGE_REL=$q_stage_rel \
-    \"\${RUST_ARGS[@]}\" \
+    \"\${RUST_ARGS[@]}\" \"\${CPM_ARGS[@]}\" \
     -v \"\$HOME/\"$q_remote:/src -w /src sds-sunshine-deps:26.04 bash -c $q_inner
 }"
 if [ "$PACKAGE" = 1 ]; then

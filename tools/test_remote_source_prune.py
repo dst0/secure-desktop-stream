@@ -198,5 +198,37 @@ class RemoteSourcePruneTest(unittest.TestCase):
                             pass
 
 
+    def test_prunes_migrated_cpm_submodules_while_preserving_remaining_gitlinks_and_rust_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote"
+            (remote / "CMakeLists.txt").parent.mkdir(parents=True, exist_ok=True)
+            (remote / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.24)\n", encoding="utf-8")
+            (remote / "third-party/sds-http-rs/Cargo.toml").parent.mkdir(parents=True, exist_ok=True)
+            (remote / "third-party/sds-http-rs/Cargo.toml").write_text("[package]\nname = \"sds-http-rs\"\n", encoding="utf-8")
+            (remote / "third-party/sds-http-rs/target/release").mkdir(parents=True, exist_ok=True)
+            (remote / "third-party/sds-http-rs/target/release/libsds.a").write_text("bin\n", encoding="utf-8")
+            # Remaining uninitialized gitlink
+            (remote / "third-party/dockle").mkdir(parents=True, exist_ok=True)
+            (remote / "third-party/dockle/CMakeLists.txt").write_text("# keep\n", encoding="utf-8")
+            # Migrated submodule trees inherited from an older sunshine-base
+            for migrated in ("moonlight-common-c", "build-deps", "glad", "libvirtualhid"):
+                d = remote / "third-party" / migrated
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "README.md").write_text("stale submodule\n", encoding="utf-8")
+
+            manifest = (
+                b"F:CMakeLists.txt\0"
+                b"F:third-party/sds-http-rs/Cargo.toml\0"
+                b"G:third-party/dockle\0"
+            )
+            remote_source_prune.prune_local(remote, manifest)
+
+            for migrated in ("moonlight-common-c", "build-deps", "glad", "libvirtualhid"):
+                self.assertFalse((remote / "third-party" / migrated).exists(), migrated)
+            self.assertTrue((remote / "third-party/dockle/CMakeLists.txt").is_file())
+            self.assertTrue((remote / "third-party/sds-http-rs/target/release/libsds.a").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
