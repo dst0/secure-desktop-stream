@@ -111,7 +111,7 @@ USE_CPM_MCC=0
 [[ -n "$CPM_MCC_SRC" ]] && USE_CPM_MCC=1
 
 # 0. Ensure third-party/moonlight-common-c (and nested enet/nanors) is initialized in $WT.
-if [[ -f "$WT/third-party/moonlight-common-c/.git" ]] || git -C "$WT" ls-files --stage third-party/moonlight-common-c | grep -q '^160000 '; then
+if git -C "$WT" ls-files --stage third-party/moonlight-common-c | grep -q '^160000 '; then
   mcc_ready=1
   [[ -f "$WT/third-party/moonlight-common-c/src/Limelight.h" ]] || mcc_ready=0
   [[ -n "$(ls -A "$WT/third-party/moonlight-common-c/enet" 2>/dev/null || true)" ]] || mcc_ready=0
@@ -240,7 +240,7 @@ python3 -I "$ROOT/tools/remote_source_prune.py" manifest "$WT" | \
   ssh "${SSH_OPTS[@]}" -- "$HOST" "python3 -I -c 'import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))' '$PRUNE_B64' \"\$HOME/\"$q_remote"
 ( cd -- "$WT" && git ls-files --recurse-submodules -z ) | \
   rsync -a -e "${RSH% }" --from0 --files-from=- -- "$WT"/ "$HOST:$REMOTE/"
-if [[ -d "$WT/third-party/moonlight-common-c" ]]; then
+if [[ -d "$WT/third-party/moonlight-common-c" ]] && git -C "$WT" ls-files --stage third-party/moonlight-common-c | grep -q '^160000 '; then
   rsync -a --delete --exclude=.git -e "${RSH% }" -- "$WT/third-party/moonlight-common-c/" "$HOST:$REMOTE/third-party/moonlight-common-c/"
 fi
 ssh "${SSH_OPTS[@]}" -- "$HOST" "mkdir -p -- \"\$HOME/\"$q_cpm_cache"
