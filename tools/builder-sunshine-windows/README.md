@@ -143,9 +143,11 @@ python3 /reviewed-tools/export-native-tests.py \
 ```
 
 The collector checks all generated runtime fixtures against their exact
-reviewed source bytes. Only five tray icon COPYONLY renames have explicit
-origin mappings. The reviewed `tests/CMakeLists.txt` SHA pins the independent
-26-path Windows COPYONLY contract and optional COPR fixture; every locale and
+reviewed source bytes. Four in-tree tray icon COPYONLY renames have explicit
+origin mappings, while `logo-libvirtualhid.svg` is pinned to the reviewed
+`LIBVIRTUALHID_COMMIT` in `package-lock.cmake` and its SHA-256 (after the CPM
+migration). The reviewed `tests/CMakeLists.txt` SHA pins the independent
+28-path Windows COPYONLY contract and optional COPR fixture; every locale and
 DirectX shader in the sealed source inventory must be present. Generator drift
 requires explicit review of that contract. It rejects unknown generated files,
 and preserves the executable bytes already built. The exact compiler archive

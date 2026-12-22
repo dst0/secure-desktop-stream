@@ -220,6 +220,12 @@ class AuditPiiTests(unittest.TestCase):
             wt_alt = repo / ".git/worktrees/feat/modules/sub/objects/info/alternates"
             wt_alt.parent.mkdir(parents=True, exist_ok=True)
             wt_alt.write_text("/tmp/shared-objects\n", encoding="utf-8")
+            sub_wt_alt = (
+                repo
+                / ".git/modules/sunshine/worktrees/sds-release-sunshine/modules/third-party/moonlight-common-c/objects/info/alternates"
+            )
+            sub_wt_alt.parent.mkdir(parents=True, exist_ok=True)
+            sub_wt_alt.write_text("/tmp/shared-sub-objects\n", encoding="utf-8")
             ok = self._run_audit(repo, ["--strict"])
             self.assertEqual(ok.returncode, 0, ok.stderr)
 
@@ -229,6 +235,25 @@ class AuditPiiTests(unittest.TestCase):
             fail = self._run_audit(repo, ["--strict"])
             self.assertNotEqual(fail.returncode, 0)
             self.assertIn("git-internal:.git/objects/info/alternates", fail.stderr)
+            bad_alt.unlink()
+
+            bad_sub_alt = repo / ".git/modules/sunshine/objects/info/alternates"
+            bad_sub_alt.parent.mkdir(parents=True, exist_ok=True)
+            bad_sub_alt.write_text("/tmp/leaked-sub-objects\n", encoding="utf-8")
+            fail_sub = self._run_audit(repo, ["--strict"])
+            self.assertNotEqual(fail_sub.returncode, 0)
+            self.assertIn("git-internal:.git/modules/sunshine/objects/info/alternates", fail_sub.stderr)
+            bad_sub_alt.unlink()
+
+            bad_sub_wt_root_alt = repo / ".git/modules/sunshine/worktrees/sds-release-sunshine/objects/info/alternates"
+            bad_sub_wt_root_alt.parent.mkdir(parents=True, exist_ok=True)
+            bad_sub_wt_root_alt.write_text("/tmp/leaked-sub-wt-objects\n", encoding="utf-8")
+            fail_sub_wt_root = self._run_audit(repo, ["--strict"])
+            self.assertNotEqual(fail_sub_wt_root.returncode, 0)
+            self.assertIn(
+                "git-internal:.git/modules/sunshine/worktrees/sds-release-sunshine/objects/info/alternates",
+                fail_sub_wt_root.stderr,
+            )
 
 
 if __name__ == "__main__":
