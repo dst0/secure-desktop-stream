@@ -1,0 +1,124 @@
+# Builds the Sunshine that hosts run, on a GitHub-hosted machine that is thrown away afterwards.
+# A pull request only proves that the build works. On main the archive is signed with build
+# provenance (repository, commit, workflow, hosted runner) and kept for
+# `sds-installer fleet-install-release`. See docs/SUNSHINE-HOST-RELEASE.md.
+name: Sunshine host release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - sunshine
+      - tools/build-sunshine-host-release.sh
+      - tools/sunshine-container-build.sh
+      - .github/workflows/sunshine-host-release.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - sunshine
+      - tools/build-sunshine-host-release.sh
+      - tools/sunshine-container-build.sh
+      - .github/workflows/sunshine-host-release.yml
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full 40-character id of the current main commit
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: sunshine-host-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Build only (pull request)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Check out the pinned Sunshine
+        run: git submodule update --init --recursive sunshine
+
+      - name: Build
+        env:
+          COMMIT: ${{ github.event.pull_request.head.sha }}
+        run: tools/build-sunshine-host-release.sh "$COMMIT" "$RUNNER_TEMP/release"
+
+  release:
+    name: Build and sign (main)
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Require the exact commit for a manual run
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          REQUESTED_COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$REQUESTED_COMMIT" == "$GITHUB_SHA" ]] || {
+            echo "::error::this run builds $GITHUB_SHA, not the requested commit"
+            exit 1
+          }
+
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Check out the pinned Sunshine
+        run: git submodule update --init --recursive sunshine
+
+      - name: Build
+        id: build
+        run: tools/build-sunshine-host-release.sh "$GITHUB_SHA" "$RUNNER_TEMP/release"
+
+      # In the same job as the build: the certificate then says where the build itself ran.
+      - name: Sign the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release/sunshine-host-release.tar.gz
+
+      - name: Keep the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sunshine-host-${{ steps.build.outputs.sha256 }}
+          path: ${{ runner.temp }}/release/sunshine-host-release.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+
+      - name: Show how to install it
+        env:
+          SHA256: ${{ steps.build.outputs.sha256 }}
+          SUNSHINE_COMMIT: ${{ steps.build.outputs.sunshine_commit }}
+          VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          {
+            echo "### Sunshine $VERSION"
+            echo
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Sunshine commit: \`$SUNSHINE_COMMIT\`"
+            echo "- Archive SHA-256: \`$SHA256\`"
+            echo
+            echo "Take the commit from the reviewed pull request, not from this page, and compare."
+            echo
+            echo '```bash'
+            echo "sds-installer fleet-install-release --host <ssh-alias> --commit $GITHUB_SHA --sha256 $SHA256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

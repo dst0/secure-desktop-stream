@@ -4,6 +4,7 @@ use crate::archive::{
     extract_archive_auto, inspect_binary_header, verify_archive_file, write_atomic, BinaryFormat,
     ExtractionLimits, MAX_ARCHIVE_BYTES,
 };
+use crate::attested::{install_attested_release, AttestedInstallRequest, ReleaseId};
 use crate::config_gen::{
     generate_host_bundle, DesktopPrivilegeMode, EncoderKind, FirewallBackend, HostConfigParams,
     HostProfileKind,
@@ -574,6 +575,25 @@ pub enum Commands {
         dry_run: bool,
         #[arg(long)]
         force: bool,
+    },
+    /// Install a Sunshine release that GitHub Actions built and signed from a reviewed commit
+    FleetInstallRelease {
+        /// SSH alias of the host
+        #[arg(long)]
+        host: String,
+        /// Full 40-character commit id of secure-desktop-stream, from the reviewed pull request
+        #[arg(long)]
+        commit: String,
+        /// SHA-256 of the release archive; a file with another hash is refused
+        #[arg(long)]
+        sha256: String,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
+        #[arg(long)]
+        strict_ssh_host_key: bool,
+        /// Check the archive, its build provenance and the host, but install nothing
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Save an optional per-host SSH target override into fleet-hosts.json
     FleetSaveHost {
@@ -1716,6 +1736,58 @@ pub fn run_cli_status(cli: Cli) -> u8 {
                 }
             }
         }
+        Commands::FleetInstallRelease {
+            host,
+            commit,
+            sha256,
+            repo_root,
+            strict_ssh_host_key,
+            dry_run,
+        } => {
+            let release = match ReleaseId::parse(&commit, &sha256) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
+            let rt = match Runtime::new() {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Tokio runtime error: {e}");
+                    return 1;
+                }
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<FleetEvent>();
+            let printer = rt.spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    println!("[{}%] [{}] {}", ev.progress_pct, ev.phase, ev.message);
+                }
+            });
+            let req = AttestedInstallRequest {
+                repo_root,
+                release,
+                host,
+                strict_ssh_host_key,
+                dry_run,
+            };
+            let res = rt.block_on(install_attested_release(
+                std::path::Path::new("gh"),
+                &req,
+                Some(tx),
+            ));
+            let _ = rt.block_on(printer);
+            match res {
+                Ok(r) => {
+                    println!("{}", r.summary);
+                    u8::from(!r.ok)
+                }
+                Err(e) => {
+                    eprintln!("Release install failed: {e}");
+                    1
+                }
+            }
+        }
         Commands::FleetSaveHost {
             uuid,
             host_ip,
@@ -1778,6 +1850,39 @@ fn load_fleet_hosts_arg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_install_release_needs_host_commit_and_hash() {
+        let sha = "a".repeat(64);
+        let full = [
+            "sds-installer",
+            "fleet-install-release",
+            "--host",
+            "linux-host",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--sha256",
+            &sha,
+        ];
+        match Cli::try_parse_from(full).unwrap().command.unwrap() {
+            Commands::FleetInstallRelease {
+                host,
+                sha256,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(host, "linux-host");
+                assert_eq!(sha256, sha);
+                assert!(!dry_run);
+            }
+            _ => panic!("expected FleetInstallRelease"),
+        }
+        for missing in [2, 4, 6] {
+            let mut args = full.to_vec();
+            args.drain(missing..missing + 2);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
 
     #[test]
     fn cli_parses_fleet_update_force_flag() {
