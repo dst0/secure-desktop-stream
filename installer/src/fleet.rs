@@ -2176,7 +2176,7 @@ async fn prepare_clean_detached_worktree(
         .await?;
     } else {
         run_git_capture(wt_dir, &["checkout", "--detach", "--force", &clean_commit]).await?;
-        run_git_capture(wt_dir, &["clean", "-fdx", "-e", "node_modules"]).await?;
+        run_git_capture(wt_dir, &["clean", "-ffdx", "-e", "node_modules"]).await?;
     }
 
     for (sub_path, ref_dir) in submodules {
@@ -2225,6 +2225,13 @@ async fn prepare_clean_detached_worktree(
         "third-party/moonlight-common-c",
         "moonlight-common-c/moonlight-common-c",
     ] {
+        // Skip nested submodules that have migrated to CPM on the checked-out commit.
+        let stage = run_git_capture(wt_dir, &["ls-files", "--stage", "--", nested_rel])
+            .await
+            .unwrap_or_default();
+        if !stage.lines().any(|line| line.starts_with("160000 ")) {
+            continue;
+        }
         let nested_wt = wt_dir.join(nested_rel);
         if nested_wt.join(".git").exists() {
             let nested_base = main_repo.join(nested_rel);
@@ -2268,7 +2275,7 @@ async fn prepare_clean_detached_worktree(
                     .await?;
                 }
             }
-            let _ = run_git_capture(&nested_wt, &["clean", "-fdx"]).await;
+            let _ = run_git_capture(&nested_wt, &["clean", "-ffdx"]).await;
         }
     }
 
@@ -2278,7 +2285,7 @@ async fn prepare_clean_detached_worktree(
             "submodule",
             "foreach",
             "--recursive",
-            "git reset --hard && git clean -fdx",
+            "git reset --hard && git clean -ffdx",
         ],
     )
     .await?;
@@ -8931,5 +8938,113 @@ mod tests {
             err.contains("origin/main:VERSION.txt"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_clean_detached_worktree_removes_retired_submodule_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub_repo = tmp.path().join("sub");
+        let main_repo = tmp.path().join("main");
+        let wt_dir = tmp.path().join("wt/sds-release-sunshine");
+
+        let git_ok = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git -C {} {:?} failed: {}",
+                dir.display(),
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let init_repo = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            let out = std::process::Command::new("git")
+                .args(["init", "--initial-branch=main", dir.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            git_ok(dir, &["config", "user.name", "Test"]);
+            git_ok(dir, &["config", "user.email", "test@localhost.invalid"]);
+        };
+
+        let enet_repo = tmp.path().join("enet");
+        let nanors_repo = tmp.path().join("nanors");
+        for (repo, file) in [(&enet_repo, "enet.txt"), (&nanors_repo, "nanors.txt")] {
+            init_repo(repo);
+            fs::write(repo.join(file), "nested\n").unwrap();
+            git_ok(repo, &["add", file]);
+            git_ok(repo, &["commit", "-m", "init nested"]);
+        }
+
+        init_repo(&sub_repo);
+        fs::write(sub_repo.join("lib.txt"), "hello\n").unwrap();
+        git_ok(&sub_repo, &["add", "lib.txt"]);
+        git_ok(&sub_repo, &["commit", "-m", "init sub"]);
+        for (repo, name) in [(&enet_repo, "enet"), (&nanors_repo, "nanors")] {
+            git_ok(
+                &sub_repo,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    repo.to_str().unwrap(),
+                    name,
+                ],
+            );
+        }
+        git_ok(&sub_repo, &["commit", "-m", "add nested submodules"]);
+
+        init_repo(&main_repo);
+        fs::write(main_repo.join("README.md"), "main\n").unwrap();
+        git_ok(&main_repo, &["add", "README.md"]);
+        git_ok(&main_repo, &["commit", "-m", "init main"]);
+        git_ok(
+            &main_repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_repo.to_str().unwrap(),
+                "third-party/moonlight-common-c",
+            ],
+        );
+        git_ok(&main_repo, &["commit", "-m", "add submodule"]);
+        let commit_a = git_ok(&main_repo, &["rev-parse", "HEAD"]);
+
+        prepare_clean_detached_worktree(
+            &main_repo,
+            &wt_dir,
+            &commit_a,
+            &[("third-party/moonlight-common-c", sub_repo.clone())],
+        )
+        .await
+        .unwrap();
+        assert!(wt_dir.join("third-party/moonlight-common-c/.git").exists());
+
+        git_ok(&main_repo, &["rm", "-f", "third-party/moonlight-common-c"]);
+        git_ok(&main_repo, &["rm", "-f", ".gitmodules"]);
+        git_ok(&main_repo, &["commit", "-m", "retire submodule"]);
+        let commit_b = git_ok(&main_repo, &["rev-parse", "HEAD"]);
+
+        prepare_clean_detached_worktree(
+            &main_repo,
+            &wt_dir,
+            &commit_b,
+            &[("third-party/moonlight-common-c", sub_repo.clone())],
+        )
+        .await
+        .unwrap();
+        assert!(!wt_dir.join("third-party/moonlight-common-c").exists());
+        assert_eq!(git_ok(&wt_dir, &["status", "--porcelain"]), "");
     }
 }
