@@ -299,7 +299,7 @@ async fn unexpected_artifact_content_is_refused() {
 #[cfg(target_os = "linux")]
 mod root_install {
     use super::*;
-    use sds_installer::fleet::{build_swap_script, ATTESTED_ONLY_MARKER};
+    use sds_installer::fleet::{build_rollback_script, build_swap_script, ATTESTED_ONLY_MARKER};
     use std::path::Path;
     use std::process::{Command, Output};
 
@@ -340,23 +340,50 @@ mod root_install {
         }
 
         fn install(&self, staged: &Payload, expected: &Payload, attested: bool) -> Output {
+            self.install_over("11223344", staged, expected, attested)
+        }
+
+        /// `previous` names the backup of the build that is replaced.
+        fn install_over(
+            &self,
+            previous: &str,
+            staged: &Payload,
+            expected: &Payload,
+            attested: bool,
+        ) -> Output {
             let stage = self.home.path().join(STAGE_REL);
             let _ = fs::remove_dir_all(&stage);
             fs::create_dir_all(&stage).unwrap();
             fs::write(stage.join("release.tar.gz"), &staged.archive).unwrap();
             fs::write(stage.join("BUILD-INFO.txt"), "commit=test\n").unwrap();
             fs::write(stage.join("DO-NOT-OVERWRITE.md"), "test\n").unwrap();
-            let script = build_swap_script(
+            self.run(&build_swap_script(
                 STAGE_REL,
                 &self.inst(),
-                "11223344",
+                previous,
                 "sds-host-sunshine.service",
                 &expected.bin_sha,
                 &expected.assets_sha,
                 None,
                 Some(&expected.archive_sha),
                 attested,
-            );
+            ))
+        }
+
+        fn roll_back_to(&self, previous: &str) -> Output {
+            let backup = |file: &str| format!("{}/{file}.bak-{previous}", self.inst());
+            self.run(&build_rollback_script(
+                STAGE_REL,
+                &self.inst(),
+                &backup("sunshine"),
+                &backup("assets"),
+                &backup("BUILD-INFO.txt"),
+                &backup("DO-NOT-OVERWRITE.md"),
+                "sds-host-sunshine.service",
+            ))
+        }
+
+        fn run(&self, script: &str) -> Output {
             // The test machine has no Sunshine service to restart.
             let script = format!("systemctl() {{ :; }}\n{script}");
             Command::new("bash")
@@ -438,6 +465,13 @@ mod root_install {
         );
         assert!(!inst_dir.exists());
 
+        // A refused first install leaves nothing behind.
+        let me = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+        sudo(&["chown", me.trim(), &host.root]);
+        assert_refused(&host.install(&first, &first, true), "not owned by root");
+        assert!(!inst_dir.exists());
+        sudo(&["chown", "0", &host.root]);
+
         assert_ok(&host.install(&first, &first, true));
         assert_eq!(host.installed(), fake_binary("first"));
         for path in [
@@ -482,7 +516,6 @@ mod root_install {
         assert_eq!(host.installed(), fake_binary("first"));
 
         // A directory somebody else can change is refused, at any level.
-        let me = String::from_utf8(Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
         for dir in [inst.as_str(), host.root.as_str()] {
             sudo(&["chown", me.trim(), dir]);
             assert_refused(&host.install(&second, &second, true), "not owned by root");
@@ -494,12 +527,18 @@ mod root_install {
         assert_eq!(host.installed(), fake_binary("first"));
 
         // The next attested release replaces it and keeps the previous one for a rollback.
-        assert_ok(&host.install(&second, &second, true));
+        assert_ok(&host.install_over("55667788", &second, &second, true));
         assert_eq!(host.installed(), fake_binary("second"));
         assert_eq!(
-            fs::read(inst_dir.join("sunshine.bak-11223344")).unwrap(),
+            fs::read(inst_dir.join("sunshine.bak-55667788")).unwrap(),
             fake_binary("first")
         );
-        assert!(marker.is_file());
+
+        // A rollback restores it, and the host still takes only signed releases.
+        assert_ok(&host.roll_back_to("55667788"));
+        assert_eq!(host.installed(), fake_binary("first"));
+        assert_root_owned_and_locked(&inst_dir.join("sunshine"));
+        assert_refused(&host.install(&second, &second, false), ATTESTED_ONLY_MARKER);
+        assert_eq!(host.installed(), fake_binary("first"));
     }
 }

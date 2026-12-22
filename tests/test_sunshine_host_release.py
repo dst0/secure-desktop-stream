@@ -238,6 +238,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertRegex(self.workflow, r"(?s)workflow_dispatch:\s+inputs:\s+commit:.*?required: true")
         self.assertIn('"$REQUESTED_COMMIT" == "$GITHUB_SHA"', job_block(self.workflow, "release"))
 
+    def test_every_commit_on_main_gets_its_own_run(self) -> None:
+        self.assertIn(
+            "group: sunshine-host-release-"
+            "${{ github.event_name == 'pull_request' && github.ref || github.sha }}",
+            self.workflow,
+        )
+
+    def test_scripts_inside_the_installer_keep_unix_line_endings(self) -> None:
+        answer = subprocess.run(
+            ["git", "check-attr", "eol", "--", "tools/sunshine-container-build.sh"],
+            cwd=SCRIPT.parent.parent, check=True, capture_output=True, text=True,
+        ).stdout
+        self.assertEqual(answer.strip().rsplit(" ", 1)[-1], "lf")
+
     def test_installer_expects_what_the_workflow_produces(self) -> None:
         installer = ATTESTED_RS.read_text()
         self.assertIn(".github/workflows/sunshine-host-release.yml", installer)

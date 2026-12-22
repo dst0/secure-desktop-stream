@@ -8164,6 +8164,17 @@ mod tests {
         assert!(host_results_allow_client_swap(&[skipped]));
     }
 
+    #[tokio::test]
+    async fn host_for_signed_releases_does_not_build_for_the_others() {
+        let marked = [("stream-host".to_string(), "192.168.10.50".to_string())];
+        let err = refuse_attested_only_build_host("192.168.10.50", &marked)
+            .await
+            .unwrap_err();
+        assert!(err.contains("stream-host") && err.contains("--build-ssh"));
+        let other = refuse_attested_only_build_host("192.168.10.51", &marked).await;
+        assert_eq!(other, Ok(()));
+    }
+
     #[test]
     fn signed_release_records_its_source_next_to_the_binary() {
         let manifest = HostReleaseManifest {

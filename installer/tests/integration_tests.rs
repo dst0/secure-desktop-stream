@@ -1826,6 +1826,9 @@ async fn install_host_local_rejects_windows_from_source_and_cross_os_apply() {
         .elevated_commands
         .iter()
         .any(|c| c.contains("/opt/secure-desktop-stream-sds-host/sunshine")));
+    // The first root command stops on a host that takes only signed releases.
+    assert!(dry.elevated_commands[0]
+        .contains("/opt/secure-desktop-stream-sds-host/REQUIRE-ATTESTED-RELEASE"));
 }
 
 #[tokio::test]
@@ -1880,6 +1883,8 @@ async fn deploy_host_ssh_dry_run_with_archive_plans_remote_install_to_opt() {
         .elevated_commands
         .iter()
         .any(|c| c.contains("/opt/secure-desktop-stream-sds-host-a/sunshine")));
+    assert!(res.elevated_commands[0]
+        .contains("/opt/secure-desktop-stream-sds-host-a/REQUIRE-ATTESTED-RELEASE"));
     assert!(res
         .elevated_commands
         .iter()

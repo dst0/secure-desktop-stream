@@ -464,3 +464,37 @@ pub async fn install_attested_release(
         client_swap_spawned: false,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_without_an_install_directory_or_service_is_refused() {
+        let host = |changes: Value| -> FleetHostStatus {
+            let mut json = serde_json::json!({
+                "uuid": "", "name": "stream-host", "host_ip": "192.168.10.50",
+                "reachable": true, "service_active": true, "pq_tls_ok": true,
+                "update_available": true, "attested_only": false,
+                "install_dir": "/opt/secure-desktop-stream-host",
+                "service_name": "sds-host-sunshine.service",
+            });
+            let fields = json.as_object_mut().unwrap();
+            fields.extend(changes.as_object().unwrap().clone());
+            serde_json::from_value(json).unwrap()
+        };
+        assert_eq!(check_installable(&host(serde_json::json!({}))), Ok(()));
+        for (changes, reason) in [
+            (serde_json::json!({"reachable": false}), "unreachable"),
+            (
+                serde_json::json!({"reachable": false, "error": "ssh timed out"}),
+                "ssh timed out",
+            ),
+            (serde_json::json!({"install_dir": null}), "install directory"),
+            (serde_json::json!({"service_name": null}), "service"),
+        ] {
+            let err = check_installable(&host(changes)).unwrap_err();
+            assert!(err.contains(reason), "expected {reason:?} in {err:?}");
+        }
+    }
+}

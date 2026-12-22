@@ -5947,6 +5947,44 @@ mod tests {
         assert!(tunnel_args.contains(&"PermitLocalCommand=no".to_string()));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn payload_install_stops_on_a_host_that_takes_only_signed_releases() {
+        use crate::fleet::ATTESTED_ONLY_MARKER;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = render_root_apply_script(
+            Some("user"),
+            Some("/home/user"),
+            &[
+                refuse_attested_only_host_cmd(dir.path().to_str().unwrap()),
+                "echo installed".into(),
+            ],
+        );
+        let run = || {
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
+            )
+        };
+        assert_eq!(run(), (true, "installed".into(), String::new()));
+
+        let marker = dir.path().join(ATTESTED_ONLY_MARKER);
+        std::os::unix::fs::symlink("missing", &marker).unwrap();
+        for _ in 0..2 {
+            let (ok, stdout, stderr) = run();
+            assert!(!ok && stdout.is_empty(), "{stdout}");
+            assert!(stderr.contains("fleet-install-release"), "{stderr}");
+            let _ = fs::remove_file(&marker);
+            fs::write(&marker, "x").unwrap();
+        }
+    }
+
     #[test]
     fn daemon_reload_precedence_does_not_swallow_prior_install_failure() {
         use crate::config_gen::{EncoderKind, FirewallBackend};
