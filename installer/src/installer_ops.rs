@@ -2078,14 +2078,17 @@ pub fn stage_linux_source_build_payload(
     Ok((staged_bin, has_assets.then_some(staged_assets)))
 }
 
-/// Root command that stops the script on a host that takes only signed releases.
+const ATTESTED_ONLY_REFUSAL: &str =
+    "This host accepts only signed releases; use sds-installer fleet-install-release";
+
+/// Shell command that stops the script on a host that takes only signed releases.
 fn refuse_attested_only_host_cmd(install_dir: &str) -> String {
     let marker = shell_single_quote(&format!(
         "{install_dir}/{}",
         crate::fleet::ATTESTED_ONLY_MARKER
     ));
     format!(
-        "if [ -e {marker} ] || [ -L {marker} ]; then echo 'This host accepts only signed releases; use sds-installer fleet-install-release' >&2; exit 1; fi"
+        "if [ -e {marker} ] || [ -L {marker} ]; then echo '{ATTESTED_ONLY_REFUSAL}' >&2; exit 1; fi"
     )
 }
 
@@ -3371,6 +3374,12 @@ pub async fn install_host_local_with_auth(
         }
     }
     let bundle = generate_host_bundle(&cfg)?;
+    let installs_linux_payload = cfg.profile != HostProfileKind::WindowsHost
+        && (req.from_source || req.archive_path.is_some());
+    let marker = Path::new(&bundle.install_dir).join(crate::fleet::ATTESTED_ONLY_MARKER);
+    if installs_linux_payload && fs::symlink_metadata(marker).is_ok() {
+        return Err(ATTESTED_ONLY_REFUSAL.into());
+    }
     let home = user_home()?;
     let stage_root = home
         .join(".local/share/sds-installer-stage")
@@ -3566,9 +3575,7 @@ pub async fn install_host_local_with_auth(
         }
     }
     elevated.extend(bundle.firewall.setup_streaming.clone());
-    if req.from_source
-        || (req.archive_path.is_some() && req.config.profile != HostProfileKind::WindowsHost)
-    {
+    if installs_linux_payload {
         elevated.insert(0, refuse_attested_only_host_cmd(&bundle.install_dir));
     }
 
@@ -4326,6 +4333,23 @@ pub async fn deploy_host_ssh(
     deploy_host_ssh_with_auth(req, None, emit).await
 }
 
+/// First command that writes on the remote host.
+fn build_remote_stage_dirs_cmd(
+    instance_name: &str,
+    install_dir: &str,
+    desktop_mkdir: &str,
+    has_archive: bool,
+) -> String {
+    let mkdir = format!(
+        "umask 077 && mkdir -p \"$HOME/.local/share/sds-installer-stage/{instance_name}\" \"$HOME/Downloads/Moonlight\" \"$HOME/Downloads/Moonlight/Outbox\"{desktop_mkdir}"
+    );
+    if has_archive {
+        format!("{}; {mkdir}", refuse_attested_only_host_cmd(install_dir))
+    } else {
+        mkdir
+    }
+}
+
 fn build_ssh_deploy_elevated_commands(bundle: &GeneratedBundle, has_archive: bool) -> Vec<String> {
     let mut elevated = Vec::new();
     if has_archive {
@@ -4586,9 +4610,11 @@ pub async fn deploy_host_ssh_with_auth(
     let mut mkdir_args = ssh_base_args(req.require_pq_ssh, req.strict_ssh_host_key);
     mkdir_args.push("--".into());
     mkdir_args.push(ssh_target.clone());
-    mkdir_args.push(format!(
-        "umask 077 && mkdir -p \"$HOME/.local/share/sds-installer-stage/{}\" \"$HOME/Downloads/Moonlight\" \"$HOME/Downloads/Moonlight/Outbox\"{desktop_mkdir}",
-        bundle.instance_name
+    mkdir_args.push(build_remote_stage_dirs_cmd(
+        &bundle.instance_name,
+        &bundle.install_dir,
+        &desktop_mkdir,
+        req.archive_path.is_some(),
     ));
     let mut mk_cmd = Command::new("ssh");
     mk_cmd.args(&mkdir_args).stdin(Stdio::null());
@@ -4596,8 +4622,8 @@ pub async fn deploy_host_ssh_with_auth(
     let mk_out = mk_cmd.output().await.map_err(|e| e.to_string())?;
     if !mk_out.status.success() {
         return Err(format!(
-            "Remote mkdir failed: {}",
-            String::from_utf8_lossy(&mk_out.stderr)
+            "Preparing the remote host failed: {}",
+            String::from_utf8_lossy(&mk_out.stderr).trim()
         ));
     }
 

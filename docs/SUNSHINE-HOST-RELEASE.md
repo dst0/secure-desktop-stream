@@ -77,7 +77,8 @@ The first signed install writes `REQUIRE-ATTESTED-RELEASE` into the install dire
 - `fleet-update`, also with `--force` and from Moonlight, leaves the host as it is and says why. The
   other hosts and the Mac client still update.
 - The root step refuses a Fleet Update build even if the first check was skipped.
-- `install-host` and `deploy-ssh` refuse to install Sunshine there from an archive or from source.
+- `install-host` and `deploy-ssh` refuse to install Sunshine there from an archive or from source,
+  before they build or write anything.
 - `fleet-update` stops if this host is the build host for another one, because the build scripts must
   not run there. Set another one with `--build-ssh` or `build_host_ssh` in `fleet-hosts.json`.
 - Moonlight still shows when `main` has a newer Sunshine.

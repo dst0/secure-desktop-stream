@@ -628,7 +628,7 @@ async fn refuse_attested_only_build_host(
     for (name, ssh_target) in attested_only {
         if is_same_ssh_endpoint(ssh_target, build_ssh).await {
             return Err(format!(
-                "{name} accepts only signed releases and must not build for other hosts; choose another build host with --build-ssh or SDS_FLEET_BUILD_SSH"
+                "{name} accepts only signed releases and must not build for other hosts; choose another build host with --build-ssh or build_host_ssh in fleet-hosts.json"
             ));
         }
     }
@@ -7077,8 +7077,16 @@ printf 'BIN_SHA=%s\nASSETS_SHA=%s\nARCHIVE_SHA=%s\n' "$bin_sha" "$ast_sha" "$arc
 }
 
 fn build_remote_prep_cmd() -> String {
-    let script = concat!(
-        "set -euo pipefail\n",
+    // The host checks itself: it may not be among the hosts that were inspected.
+    let refuse_attested_only = format!(
+        "set -euo pipefail\n\
+         for m in /opt/secure-desktop-stream-*/{ATTESTED_ONLY_MARKER}; do\n\
+         \x20 if [ -e \"$m\" ] || [ -L \"$m\" ]; then\n\
+         \x20   echo \"$m: this host accepts only signed releases and must not build for other hosts\" >&2; exit 1\n\
+         \x20 fi\n\
+         done\n"
+    );
+    let prepare = concat!(
         "mkdir -p \"$HOME/build/sds/src\"\n",
         "exec 9>\"$HOME/build/sds/.build.lock\"\n",
         "flock 9\n",
@@ -7092,7 +7100,10 @@ fn build_remote_prep_cmd() -> String {
         "  fi\n",
         "fi\n",
     );
-    format!("bash -c {}", shell_single_quote(script))
+    format!(
+        "bash -c {}",
+        shell_single_quote(&format!("{refuse_attested_only}{prepare}"))
+    )
 }
 
 fn build_remote_node_sync_cmd() -> String {
