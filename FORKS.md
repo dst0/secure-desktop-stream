@@ -2,8 +2,8 @@
 
 | Submodule / Component | Public `origin` (`main`) | Upstream | Base | Current Pinned SHA |
 | --- | --- | --- | --- | --- |
-| `sunshine/` | https://github.com/dst0/Sunshine | https://github.com/LizardByte/Sunshine | tag `v2026.1120.205658` (`de1e671e`) + upstream sync (`2026-12-18`) | `ee959c25584c67f7d919f5d5a364c406a8ae30f4` |
-| `moonlight-qt/` | https://github.com/dst0/moonlight-qt | https://github.com/moonlight-stream/moonlight-qt | `master` @ `2dc63d1f` (v6.2.0-79) + upstream sync (`2026-12-18`) | `9e1a6cdff9970c5e778eee78c9804efd21d32c9a` |
+| `sunshine/` | https://github.com/dst0/Sunshine | https://github.com/LizardByte/Sunshine | tag `v2026.1120.205658` (`de1e671e`) + upstream sync (`2026-12-18`) | `cddd9d93007808dc74f2bce97a1ea65445b95cfa` |
+| `moonlight-qt/` | https://github.com/dst0/moonlight-qt | https://github.com/moonlight-stream/moonlight-qt | `master` @ `2dc63d1f` (v6.2.0-79) + upstream sync (`2026-12-18`) | `5c20b04cb248e4b647b41e5a47b554238376a7f0` |
 | `moonlight-common-c/` | https://github.com/dst0/moonlight-common-c | https://github.com/moonlight-stream/moonlight-common-c | `master` @ `94c65fd` + upstream sync (`2026-12-18`) | `ddc1afb45333d82cb680843ae01223d2aa8a8316` |
 
 `moonlight-qt` tracks `master` rather than the `v6.2.0` tag because `master` pins the same `moonlight-common-c` commit (`94c65fd`) as the Sunshine release, keeping host and client on one shared protocol fork.

@@ -20,7 +20,7 @@ EXPORTER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(EXPORTER)
 # This explicit Windows COPYONLY contract is reviewed with tests/CMakeLists.txt.
 # A changed generator must be reviewed instead of silently changing bundle scope.
-REVIEWED_TEST_CMAKE_SHA256 = '6dac1f72050b49e054c7792b9512975e71d54df8fe650d7b11387ae49c48e4fa'
+REVIEWED_TEST_CMAKE_SHA256 = '39d5a036dcfa339717bf81ecd351e0a1d0f8033e865374180e42b760d240a56b'
 COPYONLY_PATHS = {
     'VERSION.txt',
     'cmake/compile_definitions/macos.cmake',
