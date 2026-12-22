@@ -6004,6 +6004,35 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ssh_deploy_stops_on_a_marked_host_before_it_writes_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, inst) = (dir.path().join("home"), dir.path().join("inst"));
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&inst).unwrap();
+        fs::write(inst.join(crate::fleet::ATTESTED_ONLY_MARKER), "x").unwrap();
+        let run = |has_archive: bool| {
+            let cmd =
+                build_remote_stage_dirs_cmd("sds-test", inst.to_str().unwrap(), "", has_archive);
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &cmd])
+                .env("HOME", &home)
+                .output()
+                .unwrap()
+        };
+        let refused = run(true);
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("fleet-install-release"));
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+
+        // Configuration alone does not replace Sunshine.
+        assert!(run(false).status.success());
+        assert!(home
+            .join(".local/share/sds-installer-stage/sds-test")
+            .is_dir());
+    }
+
     #[test]
     fn daemon_reload_precedence_does_not_swallow_prior_install_failure() {
         use crate::config_gen::{EncoderKind, FirewallBackend};

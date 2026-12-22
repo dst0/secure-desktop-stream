@@ -1802,6 +1802,35 @@ async fn install_host_local_rejects_windows_from_source_and_cross_os_apply() {
         require_cnsa2: true,
         install_dir: None,
     };
+    // A host that takes only signed releases is refused before anything is built or written.
+    let marked = tempdir().unwrap();
+    std::fs::write(marked.path().join("REQUIRE-ATTESTED-RELEASE"), "x").unwrap();
+    let mut marked_cfg = linux_cfg.clone();
+    marked_cfg.install_dir = Some(marked.path().display().to_string());
+    for from_source in [false, true] {
+        let err = install_host_local(
+            &LocalHostInstallRequest {
+                config: marked_cfg.clone(),
+                archive_path: (!from_source).then(|| "/tmp/sunshine.tar.gz".into()),
+                archive_sha256: (!from_source).then(|| "a".repeat(64)),
+                from_source,
+                repo_root: None,
+                include_storage_tools: false,
+                execute_sudo: false,
+                auto_deps: false,
+                dry_run: true,
+                pqc_manifest_path: None,
+                pqc_sig_bundle_path: None,
+                pqc_trust_policy_path: None,
+                require_pqc_manifest: false,
+            },
+            &emit,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("fleet-install-release"), "{err}");
+    }
+
     let dry = install_host_local(
         &LocalHostInstallRequest {
             config: linux_cfg,

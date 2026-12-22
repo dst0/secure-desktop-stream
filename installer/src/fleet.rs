@@ -8196,6 +8196,32 @@ mod tests {
         assert!(err.contains("stream-host") && err.contains("--build-ssh"));
         let other = refuse_attested_only_build_host("192.168.10.51", &marked).await;
         assert_eq!(other, Ok(()));
+
+        // The build host checks itself too: it may not be among the inspected hosts.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let inst = dir.path().join("secure-desktop-stream-host");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&inst).unwrap();
+            let cmd =
+                build_remote_prep_cmd().replace("/opt/", &format!("{}/", dir.path().display()));
+            let run = || {
+                let out = std::process::Command::new("bash")
+                    .args(["-c", &cmd])
+                    .env("HOME", &home)
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&out.stderr).contains("must not build for other hosts")
+            };
+            fs::write(inst.join(ATTESTED_ONLY_MARKER), "x").unwrap();
+            assert!(run());
+            assert!(!home.join("build").exists());
+            fs::remove_file(inst.join(ATTESTED_ONLY_MARKER)).unwrap();
+            assert!(!run());
+            assert!(home.join("build").exists());
+        }
     }
 
     #[test]
