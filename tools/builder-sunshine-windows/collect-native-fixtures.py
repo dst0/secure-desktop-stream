@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Admit COPYONLY native fixtures from the sealed source's sha256sum inventory.
 
-Every generated runtime fixture must match a reviewed source file. Five tray
-icon renames are explicit; unknown files fail instead of silently reducing the
-suite. The result is the exporter's scoped, standard sha256sum input list.
+Every generated runtime fixture must match a reviewed source file. Four in-tree
+tray icon renames and one CPM-pinned icon are explicit; unknown files fail
+instead of silently reducing the suite. The result is the exporter's scoped,
+standard sha256sum input list.
 """
 
 import argparse
@@ -55,10 +56,24 @@ LOCALES_PREFIX = 'src_assets/common/assets/web/public/assets/locale/'
 SHADERS_PREFIX = 'src_assets/windows/assets/shaders/directx/'
 RENAMES = {
     'test_assets/web/images/logo-sunshine.svg': 'sunshine.svg',
-    'test_assets/web/images/logo-libvirtualhid.svg': 'third-party/libvirtualhid/libvirtualhid.svg',
     **{'test_assets/web/images/' + icon: 'src_assets/common/assets/web/public/images/' + icon
        for icon in ('sunshine-locked.svg', 'sunshine-playing.svg', 'sunshine-pausing.svg')},
 }
+# CPM-fetched runtime fixtures outside source_root, pinned to package-lock.cmake.
+CPM_PINNED_FIXTURES = {
+    'test_assets/web/images/logo-libvirtualhid.svg': (
+        'LIBVIRTUALHID_COMMIT',
+        '140cb3de0a1f8980cfe24768f474ef4b47f8ae76',
+        'eed71d6ba8a4b3fdbf9c04e43485bad469c8ba2ee6e453120784739950d367b3',
+    ),
+}
+
+
+def verify_cpm_lock_commit(lock_text, var_name, expected_commit):
+    """Require the pinned CPM dependency commit in package-lock.cmake."""
+    match = re.search(rf'(?m)^\s*set\(\s*{re.escape(var_name)}\s+([0-9a-fA-F]{{40}})\s*\)\s*$', lock_text)
+    if not match or match.group(1).lower() != expected_commit.lower():
+        raise ValueError('unreviewed CPM fixture commit in package-lock.cmake: ' + var_name)
 
 
 def read_source_inventory(path):
@@ -95,7 +110,7 @@ def collect(source_root, test_root, source_inventory, output):
     if required != EXPORTER.required_source_fixtures(source_root):
         raise ValueError('source shader fixture set differs from sealed inventory')
     runtime = EXPORTER.runtime_fixtures(test_root)
-    expected_runtime = {'tests/' + name for name in COPYONLY_PATHS | RENAMES.keys()}
+    expected_runtime = {'tests/' + name for name in COPYONLY_PATHS | RENAMES.keys() | CPM_PINNED_FIXTURES.keys()}
     expected_runtime |= {'tests/' + name for name in inventory if name.startswith(LOCALES_PREFIX)}
     if 'packaging/linux/copr/Sunshine.spec' in inventory:
         expected_runtime.add('tests/packaging/linux/copr/Sunshine.spec')
@@ -103,9 +118,30 @@ def collect(source_root, test_root, source_inventory, output):
         raise ValueError('missing required runtime fixtures: ' + ', '.join(sorted(missing)))
     if unknown := runtime - expected_runtime:
         raise ValueError('unknown runtime fixtures outside reviewed COPYONLY contract: ' + ', '.join(sorted(unknown)))
+    lock_text = ''
+    if CPM_PINNED_FIXTURES:
+        lock_expected = inventory.get('package-lock.cmake')
+        if lock_expected is None:
+            raise ValueError('package-lock.cmake missing from sealed source inventory')
+        lock_source = EXPORTER.admitted_file(source_root, 'package-lock.cmake')
+        with lock_source.open('rb') as file:
+            lock_actual = hashlib.file_digest(file, 'sha256').hexdigest()
+        if lock_actual != lock_expected:
+            raise ValueError('fixture differs from sealed source: tests/package-lock.cmake')
+        lock_text = lock_source.read_text(encoding='utf-8')
     for name in sorted(required | runtime):
         EXPORTER.safe_name(name)
         namespace, relative = name.split('/', 1)
+        if namespace == 'tests' and relative in CPM_PINNED_FIXTURES:
+            lock_var, expected_commit, expected_digest = CPM_PINNED_FIXTURES[relative]
+            verify_cpm_lock_commit(lock_text, lock_var, expected_commit)
+            target = EXPORTER.admitted_file(test_root, relative)
+            with target.open('rb') as file:
+                actual = hashlib.file_digest(file, 'sha256').hexdigest()
+            if actual != expected_digest:
+                raise ValueError('fixture differs from reviewed CPM pin: ' + name)
+            entries[name] = expected_digest
+            continue
         origin = RENAMES.get(relative, relative) if namespace == 'tests' else relative
         expected = inventory.get(origin)
         if expected is None:

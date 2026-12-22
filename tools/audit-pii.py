@@ -464,12 +464,25 @@ def scan_submodule_deltas(
     return findings
 
 
+def _is_local_worktree_submodule_alternates(rel_parts: tuple[str, ...]) -> bool:
+    """Allow local `git worktree` submodule alternates only, never repo/worktree root alternates."""
+    if len(rel_parts) < 7 or rel_parts[0] != ".git" or rel_parts[-3:] != ("objects", "info", "alternates"):
+        return False
+    tail = rel_parts[1:-3]
+    if tail[0] == "worktrees" and tail[1] not in ("", ".", "..") and "modules" in tail[2:]:
+        return True
+    if tail[0] == "modules" and "worktrees" in tail[2:]:
+        wt_idx = tail.index("worktrees")
+        if wt_idx + 2 < len(tail) and tail[wt_idx + 1] not in ("", ".", "..") and "modules" in tail[wt_idx + 2:]:
+            return True
+    return False
+
+
 def scan_git_internals(root: Path, private_rules: list[PrivateRule], redact_matches: bool) -> list[str]:
     findings: list[str] = []
     for alt in root.glob(".git/**/alternates"):
         rel_parts = alt.relative_to(root).parts
-        # Local `git worktree` creates submodule alternates under `.git/worktrees/<name>/modules/...`.
-        if len(rel_parts) >= 4 and rel_parts[:2] == (".git", "worktrees") and "modules" in rel_parts[3:]:
+        if _is_local_worktree_submodule_alternates(rel_parts):
             continue
         findings.append(f"git-internal:{alt.relative_to(root)}: object alternates file must not exist in portable repo")
     gitmodules = root / ".gitmodules"
