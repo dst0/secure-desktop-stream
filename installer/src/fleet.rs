@@ -117,6 +117,16 @@ pub struct FleetHostSpec {
     pub host_os: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitRelation {
+    Behind,
+    Equal,
+    Ahead,
+    Diverged,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FleetHostStatus {
     pub uuid: String,
@@ -139,6 +149,8 @@ pub struct FleetHostStatus {
     pub current_version: Option<String>,
     pub current_binary_sha256: Option<String>,
     pub target_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_relation: Option<CommitRelation>,
     pub update_available: bool,
     pub error: Option<String>,
 }
@@ -155,6 +167,10 @@ pub struct FleetClientStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_version: Option<String>,
     pub target_protocol_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_relation: Option<CommitRelation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_commit_relation: Option<CommitRelation>,
     pub update_available: bool,
     pub error: Option<String>,
 }
@@ -1698,6 +1714,182 @@ fn version_and_commit_match(
     commit_ok && version_ok
 }
 
+fn parse_is_ancestor_exit_code(code: Option<i32>) -> Option<bool> {
+    match code {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+async fn git_is_ancestor_async(repo_dir: &Path, ancestor: &str, descendant: &str) -> Option<bool> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    configure_cmd_env(&mut cmd);
+    let out = tokio::time::timeout(Duration::from_secs(10), cmd.status())
+        .await
+        .ok()?
+        .ok()?;
+    parse_is_ancestor_exit_code(out.code())
+}
+
+fn git_is_ancestor_sync(repo_dir: &Path, ancestor: &str, descendant: &str) -> Option<bool> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::platform::configure_std_cmd_env(&mut cmd);
+    let status = cmd.status().ok()?;
+    parse_is_ancestor_exit_code(status.code())
+}
+
+async fn classify_commit_relation_async(
+    repo_dir: Option<&Path>,
+    current_commit: Option<&str>,
+    target_commit: Option<&str>,
+) -> CommitRelation {
+    let (Some(cur_raw), Some(tgt_raw)) = (current_commit, target_commit) else {
+        return CommitRelation::Unknown;
+    };
+    let (Ok(cur), Ok(tgt)) = (
+        validate_git_commit_hex(cur_raw),
+        validate_git_commit_hex(tgt_raw),
+    ) else {
+        return CommitRelation::Unknown;
+    };
+    if commits_match(&cur, &tgt) {
+        return CommitRelation::Equal;
+    }
+    let Some(dir) = repo_dir.filter(|p| p.exists()) else {
+        return CommitRelation::Unknown;
+    };
+    match git_is_ancestor_async(dir, &cur, &tgt).await {
+        Some(true) => CommitRelation::Behind,
+        Some(false) => match git_is_ancestor_async(dir, &tgt, &cur).await {
+            Some(true) => CommitRelation::Ahead,
+            Some(false) => CommitRelation::Diverged,
+            None => CommitRelation::Unknown,
+        },
+        None => CommitRelation::Unknown,
+    }
+}
+
+fn classify_commit_relation_sync(
+    repo_dir: Option<&Path>,
+    current_commit: Option<&str>,
+    target_commit: Option<&str>,
+) -> CommitRelation {
+    let (Some(cur_raw), Some(tgt_raw)) = (current_commit, target_commit) else {
+        return CommitRelation::Unknown;
+    };
+    let (Ok(cur), Ok(tgt)) = (
+        validate_git_commit_hex(cur_raw),
+        validate_git_commit_hex(tgt_raw),
+    ) else {
+        return CommitRelation::Unknown;
+    };
+    if commits_match(&cur, &tgt) {
+        return CommitRelation::Equal;
+    }
+    let Some(dir) = repo_dir.filter(|p| p.exists()) else {
+        return CommitRelation::Unknown;
+    };
+    match git_is_ancestor_sync(dir, &cur, &tgt) {
+        Some(true) => CommitRelation::Behind,
+        Some(false) => match git_is_ancestor_sync(dir, &tgt, &cur) {
+            Some(true) => CommitRelation::Ahead,
+            Some(false) => CommitRelation::Diverged,
+            None => CommitRelation::Unknown,
+        },
+        None => CommitRelation::Unknown,
+    }
+}
+
+fn evaluate_host_update_available(
+    target_commit: Option<&str>,
+    target_version: Option<&str>,
+    cur_commit: Option<&str>,
+    cur_version: Option<&str>,
+    relation: CommitRelation,
+) -> bool {
+    if target_commit.is_none() {
+        return false;
+    }
+    if cur_commit.is_none() {
+        return true;
+    }
+    match relation {
+        CommitRelation::Behind => true,
+        CommitRelation::Equal => {
+            !version_and_commit_match(target_version, cur_version, target_commit, cur_commit)
+        }
+        CommitRelation::Ahead | CommitRelation::Diverged | CommitRelation::Unknown => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_client_update_available(
+    target_commit: Option<&str>,
+    target_version: Option<&str>,
+    cur_commit: Option<&str>,
+    cur_version: Option<&str>,
+    target_protocol_commit: Option<&str>,
+    cur_protocol_commit: Option<&str>,
+    dirty: bool,
+    relation: CommitRelation,
+    proto_relation: CommitRelation,
+) -> bool {
+    if target_commit.is_none() {
+        return false;
+    }
+    if cur_commit.is_none() {
+        return true;
+    }
+    match relation {
+        CommitRelation::Behind => true,
+        CommitRelation::Equal => {
+            let proto_needs_update = target_protocol_commit.is_some()
+                && (cur_protocol_commit.is_none() || proto_relation == CommitRelation::Behind);
+            dirty
+                || !version_and_commit_match(target_version, cur_version, target_commit, cur_commit)
+                || proto_needs_update
+        }
+        CommitRelation::Ahead | CommitRelation::Diverged | CommitRelation::Unknown => false,
+    }
+}
+
+fn format_skip_status_message(
+    label: &str,
+    cur_commit: Option<&str>,
+    target_short: &str,
+    relation: Option<CommitRelation>,
+) -> String {
+    let cur_short = cur_commit
+        .map(|c| c[..8.min(c.len())].to_string())
+        .unwrap_or_else(|| "unknown".into());
+    match relation {
+        Some(CommitRelation::Ahead) => {
+            format!("Skipping {label}: installed commit {cur_short} is ahead of {target_short}")
+        }
+        Some(CommitRelation::Diverged) => {
+            format!("Skipping {label}: installed commit {cur_short} diverged from {target_short}")
+        }
+        Some(CommitRelation::Unknown) => {
+            format!("Skipping {label}: cannot verify {cur_short} is older than {target_short}")
+        }
+        _ => format!("{label} is already at {target_short}"),
+    }
+}
+
 fn atomic_advance_pct(pct: &AtomicU8, candidate: u8) -> bool {
     let mut cur = pct.load(Ordering::Relaxed);
     while candidate > cur {
@@ -2166,6 +2358,26 @@ pub fn read_installed_client_status(
     target_client_version: Option<&str>,
     target_protocol_commit: Option<&str>,
 ) -> FleetClientStatus {
+    read_installed_client_status_with_repos(
+        scope,
+        explicit,
+        target_client_commit,
+        target_client_version,
+        target_protocol_commit,
+        None,
+        None,
+    )
+}
+
+pub fn read_installed_client_status_with_repos(
+    scope: InstallScope,
+    explicit: Option<&Path>,
+    target_client_commit: Option<&str>,
+    target_client_version: Option<&str>,
+    target_protocol_commit: Option<&str>,
+    client_repo_dir: Option<&Path>,
+    proto_repo_dir: Option<&Path>,
+) -> FleetClientStatus {
     let clean_target_version = target_client_version
         .and_then(normalize_version_str)
         .and_then(validate_version_token);
@@ -2180,6 +2392,8 @@ pub fn read_installed_client_status(
             target_commit: target_client_commit.map(ToString::to_string),
             target_version: clean_target_version,
             target_protocol_commit: target_protocol_commit.map(ToString::to_string),
+            commit_relation: target_client_commit.map(|_| CommitRelation::Unknown),
+            protocol_commit_relation: target_protocol_commit.map(|_| CommitRelation::Unknown),
             update_available: target_client_commit.is_some(),
             error: Some(
                 "Moonlight Secure Desktop.app not found in ~/Applications or /Applications".into(),
@@ -2216,19 +2430,21 @@ pub fn read_installed_client_status(
 
     let cur_version = read_macos_bundle_short_version(&app_path).or(cur_build_ver);
 
-    let update_available = match target_client_commit {
-        Some(tc) => {
-            dirty
-                || !version_and_commit_match(
-                    clean_target_version.as_deref(),
-                    cur_version.as_deref(),
-                    Some(tc),
-                    cur_commit.as_deref(),
-                )
-                || target_protocol_commit.is_some_and(|tp| cur_proto.as_deref() != Some(tp))
-        }
-        None => false,
-    };
+    let commit_relation = target_client_commit
+        .map(|tc| classify_commit_relation_sync(client_repo_dir, cur_commit.as_deref(), Some(tc)));
+    let protocol_commit_relation = target_protocol_commit
+        .map(|tp| classify_commit_relation_sync(proto_repo_dir, cur_proto.as_deref(), Some(tp)));
+    let update_available = evaluate_client_update_available(
+        target_client_commit,
+        clean_target_version.as_deref(),
+        cur_commit.as_deref(),
+        cur_version.as_deref(),
+        target_protocol_commit,
+        cur_proto.as_deref(),
+        dirty,
+        commit_relation.unwrap_or(CommitRelation::Unknown),
+        protocol_commit_relation.unwrap_or(CommitRelation::Unknown),
+    );
 
     FleetClientStatus {
         installed_path: Some(app_path.display().to_string()),
@@ -2239,6 +2455,8 @@ pub fn read_installed_client_status(
         target_commit: target_client_commit.map(ToString::to_string),
         target_version: clean_target_version,
         target_protocol_commit: target_protocol_commit.map(ToString::to_string),
+        commit_relation,
+        protocol_commit_relation,
         update_available,
         error: err,
     }
@@ -2639,6 +2857,7 @@ async fn inspect_single_host(
     target_commit: Option<String>,
     target_version: Option<String>,
     strict_ssh_host_key: bool,
+    sunshine_repo_dir: Option<PathBuf>,
 ) -> FleetHostStatus {
     let https_port = spec.https_port.unwrap_or(47984);
     let hint_commit = spec
@@ -2646,12 +2865,6 @@ async fn inspect_single_host(
         .as_deref()
         .and_then(|c| validate_git_commit_hex(c).ok());
     let hint_version = spec.current_version_hint.clone();
-    let hint_matches = version_and_commit_match(
-        target_version.as_deref(),
-        hint_version.as_deref(),
-        target_commit.as_deref(),
-        hint_commit.as_deref(),
-    );
 
     if let Err(e) = verify_host_resolves_lan(&spec.host_ip, https_port).await {
         return FleetHostStatus {
@@ -2672,13 +2885,31 @@ async fn inspect_single_host(
             current_version: hint_version,
             current_binary_sha256: None,
             target_commit,
+            commit_relation: None,
             update_available: false,
             error: Some(e),
         };
     }
 
     if is_non_linux_host_os(spec.host_os.as_deref()) {
-        let update_available = target_commit.is_some() && !hint_matches;
+        let relation = match target_commit.as_deref() {
+            Some(tc) => Some(
+                classify_commit_relation_async(
+                    sunshine_repo_dir.as_deref(),
+                    hint_commit.as_deref(),
+                    Some(tc),
+                )
+                .await,
+            ),
+            None => None,
+        };
+        let update_available = evaluate_host_update_available(
+            target_commit.as_deref(),
+            target_version.as_deref(),
+            hint_commit.as_deref(),
+            hint_version.as_deref(),
+            relation.unwrap_or(CommitRelation::Unknown),
+        );
         return FleetHostStatus {
             uuid: spec.uuid,
             name: spec.name,
@@ -2697,13 +2928,31 @@ async fn inspect_single_host(
             current_version: hint_version,
             current_binary_sha256: None,
             target_commit,
+            commit_relation: relation,
             update_available,
             error: None,
         };
     }
 
     let Some(ref ssh_target) = spec.ssh_target else {
-        let update_available = target_commit.is_some() && !hint_matches;
+        let relation = match target_commit.as_deref() {
+            Some(tc) => Some(
+                classify_commit_relation_async(
+                    sunshine_repo_dir.as_deref(),
+                    hint_commit.as_deref(),
+                    Some(tc),
+                )
+                .await,
+            ),
+            None => None,
+        };
+        let update_available = evaluate_host_update_available(
+            target_commit.as_deref(),
+            target_version.as_deref(),
+            hint_commit.as_deref(),
+            hint_version.as_deref(),
+            relation.unwrap_or(CommitRelation::Unknown),
+        );
         return FleetHostStatus {
             uuid: spec.uuid,
             name: spec.name,
@@ -2722,6 +2971,7 @@ async fn inspect_single_host(
             current_version: hint_version,
             current_binary_sha256: None,
             target_commit,
+            commit_relation: relation,
             update_available,
             error: Some("No SSH target configured or matched in ~/.ssh/config".into()),
         };
@@ -2788,13 +3038,24 @@ async fn inspect_single_host(
 
     let cur_commit = parsed.commit.or(hint_commit);
     let cur_version = parsed.version.or(hint_version);
-    let version_and_commit_matches = version_and_commit_match(
-        target_version.as_deref(),
-        cur_version.as_deref(),
+    let commit_relation = match target_commit.as_deref() {
+        Some(tc) => Some(
+            classify_commit_relation_async(
+                sunshine_repo_dir.as_deref(),
+                cur_commit.as_deref(),
+                Some(tc),
+            )
+            .await,
+        ),
+        None => None,
+    };
+    let update_available = evaluate_host_update_available(
         target_commit.as_deref(),
+        target_version.as_deref(),
         cur_commit.as_deref(),
+        cur_version.as_deref(),
+        commit_relation.unwrap_or(CommitRelation::Unknown),
     );
-    let update_available = target_commit.is_some() && !version_and_commit_matches;
 
     FleetHostStatus {
         uuid: spec.uuid,
@@ -2814,6 +3075,7 @@ async fn inspect_single_host(
         current_version: cur_version,
         current_binary_sha256: parsed.binary_sha256,
         target_commit,
+        commit_relation,
         update_available,
         error: combined_err,
     }
@@ -2881,14 +3143,19 @@ pub async fn collect_fleet_status(
         .as_ref()
         .and_then(|g| (!g.protocol_commit.is_empty()).then(|| g.protocol_commit.clone()));
 
+    let sunshine_repo_dir = repo_root.as_ref().map(|r| r.join("sunshine"));
+    let client_repo_dir = repo_root.as_ref().map(|r| r.join("moonlight-qt"));
+    let proto_repo_dir = repo_root.as_ref().map(|r| r.join("moonlight-common-c"));
+
     let mut join_set = JoinSet::new();
     for (idx, spec) in hosts_in.into_iter().enumerate() {
         let tc = target_sunshine_commit.clone();
         let tv = target_sunshine_version.clone();
+        let srepo = sunshine_repo_dir.clone();
         join_set.spawn(async move {
             (
                 idx,
-                inspect_single_host(spec, tc, tv, strict_ssh_host_key).await,
+                inspect_single_host(spec, tc, tv, strict_ssh_host_key, srepo).await,
             )
         });
     }
@@ -2906,12 +3173,14 @@ pub async fn collect_fleet_status(
     let target_client_version = git_targets
         .as_ref()
         .and_then(|g| (!g.client_version.is_empty()).then(|| g.client_version.clone()));
-    let client = read_installed_client_status(
+    let client = read_installed_client_status_with_repos(
         client_scope,
         dest_app,
         target_client_commit.as_deref(),
         target_client_version.as_deref(),
         target_protocol_commit.as_deref(),
+        client_repo_dir.as_deref(),
+        proto_repo_dir.as_deref(),
     );
 
     FleetStatusReport {
@@ -5609,6 +5878,10 @@ pub async fn run_fleet_update(
         })))
     });
 
+    let sunshine_repo_dir = repo_root.join("sunshine");
+    let client_repo_dir = repo_root.join("moonlight-qt");
+    let proto_repo_dir = repo_root.join("moonlight-common-c");
+
     let mut errors = Vec::new();
     let mut host_statuses = Vec::new();
     if req.include_hosts {
@@ -5618,7 +5891,8 @@ pub async fn run_fleet_update(
             let tc = Some(git.sunshine_commit.clone());
             let tv = tv_base.clone();
             let strict = req.strict_ssh_host_key;
-            js.spawn(async move { (idx, inspect_single_host(spec, tc, tv, strict).await) });
+            let srepo = Some(sunshine_repo_dir.clone());
+            js.spawn(async move { (idx, inspect_single_host(spec, tc, tv, strict, srepo).await) });
         }
         let mut indexed = Vec::new();
         while let Some(res) = js.join_next().await {
@@ -5696,7 +5970,12 @@ pub async fn run_fleet_update(
                 &target_key,
                 "ok",
                 100,
-                format!("{} is already at {}", h.name, git.sunshine_short),
+                format_skip_status_message(
+                    &h.name,
+                    h.current_commit.as_deref(),
+                    &git.sunshine_short,
+                    h.commit_relation,
+                ),
                 Some(r.clone()),
             );
             host_results.push(r);
@@ -5726,12 +6005,14 @@ pub async fn run_fleet_update(
     }
 
     let client_status = if req.include_client {
-        Some(read_installed_client_status(
+        Some(read_installed_client_status_with_repos(
             req.client_scope,
             req.dest_app.as_deref(),
             Some(&git.client_commit),
             (!git.client_version.is_empty()).then_some(git.client_version.as_str()),
             (!git.protocol_commit.is_empty()).then_some(git.protocol_commit.as_str()),
+            Some(&client_repo_dir),
+            Some(&proto_repo_dir),
         ))
     } else {
         None
@@ -6003,7 +6284,12 @@ pub async fn run_fleet_update(
                         "client",
                         "ok",
                         100,
-                        format!("Mac client is already at {}", git.client_short),
+                        format_skip_status_message(
+                            "Mac client",
+                            cs.current_commit.as_deref(),
+                            &git.client_short,
+                            cs.commit_relation,
+                        ),
                         None,
                     );
                 }
@@ -7733,6 +8019,7 @@ mod tests {
             current_version: Some("2026.1208.1".into()),
             current_binary_sha256: Some("b".repeat(64)),
             target_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            commit_relation: Some(CommitRelation::Equal),
             update_available: false,
             error: None,
         };
@@ -7748,6 +8035,8 @@ mod tests {
             target_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
             target_version: Some("6.3.2".into()),
             target_protocol_commit: None,
+            commit_relation: Some(CommitRelation::Equal),
+            protocol_commit_relation: None,
             update_available: false,
             error: None,
         };
@@ -7863,7 +8152,11 @@ mod tests {
         );
         assert_eq!(status_json_only.current_version.as_deref(), Some("6.3.1"));
         assert_eq!(status_json_only.target_version.as_deref(), Some("6.3.2"));
-        assert!(status_json_only.update_available);
+        assert_eq!(
+            status_json_only.commit_relation,
+            Some(CommitRelation::Unknown)
+        );
+        assert!(!status_json_only.update_available);
 
         if cfg!(target_os = "macos") {
             fs::write(
@@ -8276,6 +8569,7 @@ mod tests {
             Some(target_commit.into()),
             Some("0.24.0".into()),
             false,
+            None,
         )
         .await;
         assert!(!status_no_ssh.update_available);
@@ -8299,12 +8593,13 @@ mod tests {
             Some(target_commit.into()),
             Some("0.24.0".into()),
             false,
+            None,
         )
         .await;
         assert!(!status_ssh_err.update_available);
         assert!(status_ssh_err.error.is_some());
 
-        // 2. Windows host skips Linux SSH probe (even with ProxyJump-style target) and evaluates update_available by version + commit
+        // 2. Windows host skips Linux SSH probe (even with ProxyJump-style target) and evaluates update_available by version + strictly newer commit
         let win_matching = FleetHostSpec {
             uuid: "u-win-1".into(),
             name: "windows-host".into(),
@@ -8323,24 +8618,31 @@ mod tests {
             Some(target_commit.into()),
             Some("0.24.0".into()),
             false,
+            None,
         )
         .await;
         assert!(!win_status_ok.update_available);
+        assert_eq!(win_status_ok.commit_relation, Some(CommitRelation::Equal));
         assert_eq!(win_status_ok.error, None);
         assert_eq!(win_status_ok.host_os.as_deref(), Some("windows"));
 
-        // Version mismatch -> update_available == true, error == None
+        // Version mismatch on equal commit -> update_available == true, error == None
         let win_status_ver_mismatch = inspect_single_host(
             win_matching,
             Some(target_commit.into()),
             Some("0.25.0".into()),
             false,
+            None,
         )
         .await;
         assert!(win_status_ver_mismatch.update_available);
+        assert_eq!(
+            win_status_ver_mismatch.commit_relation,
+            Some(CommitRelation::Equal)
+        );
         assert_eq!(win_status_ver_mismatch.error, None);
 
-        // Commit mismatch -> update_available == true, error == None
+        // Unverifiable commit mismatch (no repo ancestry) -> fail-closed update_available == false, error == None
         let win_commit_mismatch = FleetHostSpec {
             current_commit_hint: Some(other_commit.into()),
             current_version_hint: Some("0.24.0".into()),
@@ -8364,10 +8666,210 @@ mod tests {
             Some(target_commit.into()),
             Some("0.24.0".into()),
             false,
+            None,
         )
         .await;
-        assert!(win_status_commit_mismatch.update_available);
+        assert!(!win_status_commit_mismatch.update_available);
+        assert_eq!(
+            win_status_commit_mismatch.commit_relation,
+            Some(CommitRelation::Unknown)
+        );
         assert_eq!(win_status_commit_mismatch.error, None);
+    }
+
+    #[tokio::test]
+    async fn strictly_newer_commit_relation_controls_update_available() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git_ok = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git_ok(&["init", "-b", "main"]);
+        fs::write(repo.join("f.txt"), "base\n").unwrap();
+        git_ok(&["add", "f.txt"]);
+        git_ok(&["commit", "-m", "base"]);
+        let c_base = git_ok(&["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("f.txt"), "main-2\n").unwrap();
+        git_ok(&["add", "f.txt"]);
+        git_ok(&["commit", "-m", "main-2"]);
+        let c_target = git_ok(&["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("f.txt"), "ahead-3\n").unwrap();
+        git_ok(&["add", "f.txt"]);
+        git_ok(&["commit", "-m", "ahead-3"]);
+        let c_ahead = git_ok(&["rev-parse", "HEAD"]);
+
+        git_ok(&["checkout", "-b", "side", &c_base]);
+        fs::write(repo.join("side.txt"), "div\n").unwrap();
+        git_ok(&["add", "side.txt"]);
+        git_ok(&["commit", "-m", "side"]);
+        let c_diverged = git_ok(&["rev-parse", "HEAD"]);
+
+        let c_missing = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+        assert_eq!(
+            classify_commit_relation_async(Some(&repo), Some(&c_base), Some(&c_target)).await,
+            CommitRelation::Behind
+        );
+        assert_eq!(
+            classify_commit_relation_async(Some(&repo), Some(&c_target), Some(&c_target)).await,
+            CommitRelation::Equal
+        );
+        assert_eq!(
+            classify_commit_relation_async(Some(&repo), Some(&c_ahead), Some(&c_target)).await,
+            CommitRelation::Ahead
+        );
+        assert_eq!(
+            classify_commit_relation_async(Some(&repo), Some(&c_diverged), Some(&c_target)).await,
+            CommitRelation::Diverged
+        );
+        assert_eq!(
+            classify_commit_relation_async(Some(&repo), Some(c_missing), Some(&c_target)).await,
+            CommitRelation::Unknown
+        );
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let mk_win = |commit: &str| FleetHostSpec {
+            uuid: "u-win".into(),
+            name: "win".into(),
+            host_ip: "127.0.0.1".into(),
+            ssh_target: None,
+            https_port: Some(closed_port),
+            pinned_cert_sha256: None,
+            install_dir: None,
+            service_name: None,
+            current_commit_hint: Some(commit.into()),
+            current_version_hint: Some("0.1.2".into()),
+            host_os: Some("windows".into()),
+        };
+
+        let s_behind = inspect_single_host(
+            mk_win(&c_base),
+            Some(c_target.clone()),
+            Some("0.1.2".into()),
+            false,
+            Some(repo.clone()),
+        )
+        .await;
+        assert!(s_behind.update_available);
+        assert_eq!(s_behind.commit_relation, Some(CommitRelation::Behind));
+
+        let s_ahead = inspect_single_host(
+            mk_win(&c_ahead),
+            Some(c_target.clone()),
+            Some("0.1.2".into()),
+            false,
+            Some(repo.clone()),
+        )
+        .await;
+        assert!(!s_ahead.update_available);
+        assert_eq!(s_ahead.commit_relation, Some(CommitRelation::Ahead));
+
+        let s_div = inspect_single_host(
+            mk_win(&c_diverged),
+            Some(c_target.clone()),
+            Some("0.1.2".into()),
+            false,
+            Some(repo.clone()),
+        )
+        .await;
+        assert!(!s_div.update_available);
+        assert_eq!(s_div.commit_relation, Some(CommitRelation::Diverged));
+
+        // Local client status uses repo ancestry for both client and protocol commits.
+        let app_dir = tmp.path().join("Moonlight Secure Desktop.app");
+        let resources = app_dir.join("Contents/Resources");
+        fs::create_dir_all(&resources).unwrap();
+        let write_client = |client_c: &str, proto_c: &str, dirty: bool| {
+            fs::write(
+                resources.join("sds-build.json"),
+                format!(
+                    r#"{{"client_commit":"{client_c}","protocol_commit":"{proto_c}","client_dirty":{dirty},"client_version":"6.3.2"}}"#
+                ),
+            )
+            .unwrap();
+        };
+
+        write_client(&c_base, &c_base, false);
+        let c_behind_status = read_installed_client_status_with_repos(
+            InstallScope::User,
+            Some(&app_dir),
+            Some(&c_target),
+            Some("6.3.2"),
+            Some(&c_base),
+            Some(&repo),
+            Some(&repo),
+        );
+        assert!(c_behind_status.update_available);
+        assert_eq!(
+            c_behind_status.commit_relation,
+            Some(CommitRelation::Behind)
+        );
+
+        write_client(&c_ahead, &c_base, true);
+        let c_ahead_status = read_installed_client_status_with_repos(
+            InstallScope::User,
+            Some(&app_dir),
+            Some(&c_target),
+            Some("6.3.2"),
+            Some(&c_target),
+            Some(&repo),
+            Some(&repo),
+        );
+        assert!(!c_ahead_status.update_available);
+        assert_eq!(c_ahead_status.commit_relation, Some(CommitRelation::Ahead));
+
+        write_client(&c_target, &c_ahead, false);
+        let c_proto_ahead = read_installed_client_status_with_repos(
+            InstallScope::User,
+            Some(&app_dir),
+            Some(&c_target),
+            Some("6.3.2"),
+            Some(&c_target),
+            Some(&repo),
+            Some(&repo),
+        );
+        assert!(!c_proto_ahead.update_available);
+        assert_eq!(
+            c_proto_ahead.protocol_commit_relation,
+            Some(CommitRelation::Ahead)
+        );
+
+        write_client(&c_target, &c_base, false);
+        let c_proto_behind = read_installed_client_status_with_repos(
+            InstallScope::User,
+            Some(&app_dir),
+            Some(&c_target),
+            Some("6.3.2"),
+            Some(&c_target),
+            Some(&repo),
+            Some(&repo),
+        );
+        assert!(c_proto_behind.update_available);
+        assert_eq!(
+            c_proto_behind.protocol_commit_relation,
+            Some(CommitRelation::Behind)
+        );
     }
 
     #[tokio::test]
