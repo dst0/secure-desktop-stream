@@ -28,8 +28,9 @@ on:
 
 permissions: {}
 
+# Every commit on main gets its own run: only that run can build it later.
 concurrency:
-  group: sunshine-host-release-${{ github.ref }}
+  group: sunshine-host-release-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -116,7 +117,7 @@ jobs:
             echo "- Sunshine commit: \`$SUNSHINE_COMMIT\`"
             echo "- Archive SHA-256: \`$SHA256\`"
             echo
-            echo "Take the commit from the reviewed pull request, not from this page, and compare."
+            echo "Install it only if this is the commit that the reviewed pull request was merged as."
             echo
             echo '```bash'
             echo "sds-installer fleet-install-release --host <ssh-alias> --commit $GITHUB_SHA --sha256 $SHA256"

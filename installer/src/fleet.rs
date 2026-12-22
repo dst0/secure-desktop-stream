@@ -619,6 +619,22 @@ async fn is_same_ssh_endpoint(a: &str, b: &str) -> bool {
     ea.port == eb.port && ea.user == eb.user && ea.hostname.eq_ignore_ascii_case(&eb.hostname)
 }
 
+/// A host that takes only signed releases must not run the build scripts of the others either.
+/// `attested_only` holds the name and the SSH target of such hosts.
+async fn refuse_attested_only_build_host(
+    build_ssh: &str,
+    attested_only: &[(String, String)],
+) -> Result<(), String> {
+    for (name, ssh_target) in attested_only {
+        if is_same_ssh_endpoint(ssh_target, build_ssh).await {
+            return Err(format!(
+                "{name} accepts only signed releases and must not build for other hosts; choose another build host with --build-ssh or SDS_FLEET_BUILD_SSH"
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct ProcessGroupGuard {
     #[cfg(unix)]
     pgid: Option<i32>,
@@ -4552,15 +4568,17 @@ fi
 [ ! -L "$inst" ] || {{ echo "Refusing symlinked install dir $inst" >&2; exit 1; }}
 [ ! -L "$stage" ] && [ ! -L "$stage/sunshine" ] && [ -f "$stage/sunshine" ] && [ ! -L "$stage/assets" ] && [ -d "$stage/assets" ] || {{ echo "Root check rejected symlinked stage" >&2; exit 1; }}
 [ ! -L "$stage/BUILD-INFO.txt" ] && [ -f "$stage/BUILD-INFO.txt" ] && [ ! -L "$stage/DO-NOT-OVERWRITE.md" ] && [ -f "$stage/DO-NOT-OVERWRITE.md" ] || {{ echo "Root check rejected metadata file" >&2; exit 1; }}
-mkdir -p "$inst"
 if [ "$attested" = 1 ]; then
   dir="$inst"
+  while [ ! -e "$dir" ]; do dir=$(dirname "$dir"); done
   while :; do
     [ "$(stat -c %u "$dir")" = 0 ] && [ -z "$(find "$dir" -maxdepth 0 -perm /022)" ] || {{ echo "Refusing $inst: $dir is not owned by root or others can write to it" >&2; exit 1; }}
     [ "$dir" != / ] || break
     dir=$(dirname "$dir")
   done
 fi
+umask 022
+mkdir -p "$inst"
 avail_kb=$(df -Pk "$inst" | awk 'NR==2{{print $4}}')
 if [ "${{avail_kb:-0}}" -lt 614400 ]; then
   {{ ls -1dt "$inst"/sunshine.bak-* "$inst"/sunshine.bak.* 2>/dev/null || true; }} | tail -n +2 | while IFS= read -r p; do
@@ -4909,7 +4927,6 @@ fn cancelled_host_deploy(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn deploy_release_to_host(
     host: FleetHostStatus,
     release: Arc<BuiltHostRelease>,
@@ -5991,6 +6008,11 @@ pub async fn run_fleet_update(
 
     let mut host_results = Vec::new();
     let mut hosts_needing_update: Vec<FleetHostStatus> = Vec::new();
+    let attested_only_hosts: Vec<(String, String)> = host_statuses
+        .iter()
+        .filter(|h| h.attested_only)
+        .filter_map(|h| Some((h.name.clone(), h.ssh_target.clone()?)))
+        .collect();
     for h in host_statuses {
         if is_non_linux_host_os(h.host_os.as_deref()) {
             let os_label = h.host_os.as_deref().unwrap_or("non-linux");
@@ -6146,6 +6168,7 @@ pub async fn run_fleet_update(
     }
     let mut need_local_archive = false;
     if need_host_build {
+        refuse_attested_only_build_host(&build_ssh, &attested_only_hosts).await?;
         for h in &hosts_needing_update {
             let Some(ref target) = h.ssh_target else {
                 need_local_archive = true;

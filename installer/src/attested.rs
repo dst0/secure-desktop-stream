@@ -12,8 +12,8 @@ use crate::fleet::{
     load_fleet_hosts_file, normalize_version_str, resolve_default_fleet_hosts,
     resolve_sds_workspace_root, run_git_capture, validate_fleet_host_spec,
     validate_release_tarball_entries, validate_version_token, verify_ssh_target_is_lan,
-    BuiltHostRelease, CancelRegistry, FleetEvent, FleetHostSpec, FleetHostUpdateResult,
-    FleetUpdateResult, ReleaseOrigin,
+    BuiltHostRelease, CancelRegistry, FleetEvent, FleetHostSpec, FleetHostStatus,
+    FleetHostUpdateResult, FleetUpdateResult, ReleaseOrigin,
 };
 use crate::signing::{load_or_create_signing_keypair, sign_release_manifest, HostReleaseManifest};
 use crate::validation::{
@@ -342,6 +342,21 @@ async fn resolve_host(host: &str) -> Result<FleetHostSpec, String> {
     Ok(spec)
 }
 
+/// Fails for a host where the install itself would, so that a dry run does not call it ready.
+fn check_installable(host: &FleetHostStatus) -> Result<(), String> {
+    let missing = if !host.reachable {
+        "is unreachable over SSH"
+    } else if host.install_dir.is_none() {
+        "has no Sunshine install directory"
+    } else if host.service_name.is_none() {
+        "has no Sunshine service"
+    } else {
+        return Ok(());
+    };
+    let detail = host.error.as_deref().unwrap_or("no further details");
+    Err(format!("{} {missing}: {detail}", host.name))
+}
+
 /// Downloads, checks and installs the named release on one host. `gh` is the GitHub CLI.
 pub async fn install_attested_release(
     gh: &Path,
@@ -377,11 +392,7 @@ pub async fn install_attested_release(
         Some(repo_root.join("sunshine")),
     )
     .await;
-    if !host.reachable {
-        return Err(host
-            .error
-            .unwrap_or_else(|| format!("{} is unreachable over SSH", host.name)));
-    }
+    check_installable(&host)?;
 
     let result = if req.dry_run {
         FleetHostUpdateResult {
@@ -490,7 +501,10 @@ mod tests {
                 serde_json::json!({"reachable": false, "error": "ssh timed out"}),
                 "ssh timed out",
             ),
-            (serde_json::json!({"install_dir": null}), "install directory"),
+            (
+                serde_json::json!({"install_dir": null}),
+                "install directory",
+            ),
             (serde_json::json!({"service_name": null}), "service"),
         ] {
             let err = check_installable(&host(changes)).unwrap_err();

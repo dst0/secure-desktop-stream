@@ -2078,6 +2078,17 @@ pub fn stage_linux_source_build_payload(
     Ok((staged_bin, has_assets.then_some(staged_assets)))
 }
 
+/// Root command that stops the script on a host that takes only signed releases.
+fn refuse_attested_only_host_cmd(install_dir: &str) -> String {
+    let marker = shell_single_quote(&format!(
+        "{install_dir}/{}",
+        crate::fleet::ATTESTED_ONLY_MARKER
+    ));
+    format!(
+        "if [ -e {marker} ] || [ -L {marker} ]; then echo 'This host accepts only signed releases; use sds-installer fleet-install-release' >&2; exit 1; fi"
+    )
+}
+
 fn build_linux_host_payload_install_cmds(
     install_dir: &str,
     bin_path: &Path,
@@ -3555,6 +3566,11 @@ pub async fn install_host_local_with_auth(
         }
     }
     elevated.extend(bundle.firewall.setup_streaming.clone());
+    if req.from_source
+        || (req.archive_path.is_some() && req.config.profile != HostProfileKind::WindowsHost)
+    {
+        elevated.insert(0, refuse_attested_only_host_cmd(&bundle.install_dir));
+    }
 
     if req.config.profile.is_virtual_linux()
         && req.config.desktop_privileges == DesktopPrivilegeMode::AllowSudo
@@ -4312,6 +4328,9 @@ pub async fn deploy_host_ssh(
 
 fn build_ssh_deploy_elevated_commands(bundle: &GeneratedBundle, has_archive: bool) -> Vec<String> {
     let mut elevated = Vec::new();
+    if has_archive {
+        elevated.push(refuse_attested_only_host_cmd(&bundle.install_dir));
+    }
     for file in bundle.files.values() {
         if file.requires_root && file.target_hint.starts_with('/') {
             elevated.push(format!(

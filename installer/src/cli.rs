@@ -581,7 +581,7 @@ pub enum Commands {
         /// SSH alias of the host
         #[arg(long)]
         host: String,
-        /// Full 40-character commit id of secure-desktop-stream, from the reviewed pull request
+        /// Full id of the commit on main that the reviewed pull request was merged as
         #[arg(long)]
         commit: String,
         /// SHA-256 of the release archive; a file with another hash is refused
@@ -1574,12 +1574,13 @@ pub fn run_cli_status(cli: Cli) -> u8 {
                 );
                 for h in &report.hosts {
                     println!(
-                        "  Host {} ({}): ssh={:?} current={:?} update_available={} pq_tls={} err={:?}",
+                        "  Host {} ({}): ssh={:?} current={:?} update_available={} signed_only={} pq_tls={} err={:?}",
                         h.name,
                         h.host_ip,
                         h.ssh_target,
                         h.current_commit.as_deref().map(|c| &c[..8.min(c.len())]),
                         h.update_available,
+                        h.attested_only,
                         h.pq_tls_ok,
                         h.error
                     );

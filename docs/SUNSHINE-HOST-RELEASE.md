@@ -36,15 +36,22 @@ The build is not bit-for-bit reproducible, so a second run gives another SHA-256
 
 ## Install
 
-The operator's machine needs the [GitHub CLI](https://cli.github.com), signed in, and an
-`sds-installer` that has this command.
+The operator's machine needs:
+
+- the [GitHub CLI](https://cli.github.com) 2.68 or newer, signed in;
+- an `sds-installer` that has this command;
+- a clone of this repository with the `sunshine` submodule (`git submodule update --init sunshine`).
+  Run the command there or pass `--repo-root`.
 
 ```bash
 sds-installer fleet-install-release --host <ssh-alias> --commit <full commit> --sha256 <archive SHA-256> --dry-run
 ```
 
 `--dry-run` makes every check below up to the host and installs nothing. The same command without it
-installs. Take the commit from the merged pull request that was reviewed, not from the list of runs:
+installs.
+
+`--commit` is the commit on `main` that the reviewed pull request was merged as ("merged commit … into
+`main`" on its page), not the last commit of its branch. Do not take it from the list of runs:
 anybody who can push to `main` can get a signed build of an unreviewed commit.
 
 | Check | Refused when |
@@ -70,10 +77,15 @@ The first signed install writes `REQUIRE-ATTESTED-RELEASE` into the install dire
 - `fleet-update`, also with `--force` and from Moonlight, leaves the host as it is and says why. The
   other hosts and the Mac client still update.
 - The root step refuses a Fleet Update build even if the first check was skipped.
+- `install-host` and `deploy-ssh` refuse to install Sunshine there from an archive or from source.
+- `fleet-update` stops if this host is the build host for another one, because the build scripts must
+  not run there. Set another one with `--build-ssh` or `build_host_ssh` in `fleet-hosts.json`.
+- Moonlight still shows when `main` has a newer Sunshine.
 - The file stays after a rollback. To go back to Fleet Update builds, remove it as root.
 
-An `sds-installer` older than this command does not know the file and would still replace the build,
-so update every installed copy first. Moonlight runs the installed copy, not one of its own.
+The file guards against mistakes, not against somebody who is root on the host. An `sds-installer`
+older than this command does not know the file and would still replace the build, so update every
+installed copy first. Moonlight runs the installed copy, not one of its own.
 
 `BUILD-INFO.txt` on the host records the Sunshine commit, the release commit, the archive SHA-256 and
 the workflow run.
