@@ -87,6 +87,7 @@ sds-installer verify-archive --archive ./sds-installer-macos.zip --sha256 <64-he
 # One-click signed fleet update orchestration (targets reviewed origin/main commits)
 sds-installer fleet-status --json
 sds-installer fleet-update --cpus 2 --ndjson [--include-client] [--run-host-tests] [--dry-run]
+sds-installer fleet-install-release --host <ssh-alias> --commit <40-hex> --sha256 <64-hex> [--dry-run]
 sds-installer fleet-save-host --uuid <UUID> --host-ip <IP> --ssh <user@host>
 sds-installer apply-client-swap --staged-app <path.app> --dest-app <path.app> [--wait-pid <pid>] [--relaunch]
 
@@ -95,6 +96,8 @@ bash installer/packaging/package-release.sh [--out DIR] [--binary PATH] [--versi
 ```
 
 Ed25519 release manifests (`signing.rs`) sign staged Sunshine tarballs built once from clean `origin/main` worktrees (`wt/`), verify paired `<sdsBuildCommit>`/`<sdsBuildVersion>` provenance against remote PQ-SSH state before deployment, roll back atomically on health-probe failure, and coordinate detached macOS `.app` swaps with crash rollback (`fleet.rs`).
+
+`fleet-install-release` (`attested.rs`) installs a Sunshine that GitHub Actions built and signed from one reviewed commit, for hosts that must not trust the SSH build host. It refuses an archive with another SHA-256 or another source. See [docs/SUNSHINE-HOST-RELEASE.md](../docs/SUNSHINE-HOST-RELEASE.md).
 
 ### Remote access over a tailnet
 

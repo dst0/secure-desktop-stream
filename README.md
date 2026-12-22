@@ -48,8 +48,8 @@ Post-quantum hardened remote desktop streaming umbrella monorepo combining a sec
 | `moonlight-common-c/` | Public protocol library submodule (`dst0/moonlight-common-c`) |
 | `installer/` | Cross-platform pure-CPU native Rust GUI (`iced 0.13` + `tiny-skia` + `softbuffer`) + `ratatui` TUI + CLI installer, dependency checker/auto-installer (`deps`), PQ probe, SSH fleet deployer & signed `1 -> N` updater (`fleet-*`), and manifest-backed uninstaller (`uninstall`) |
 | `profiles/` | Generic, parameterized configuration & systemd/PowerShell templates for all 5 host profiles (`linux-virtual-wayland`, `linux-virtual-x11`, `linux-physical-x11`, `linux-physical-gnome`, `windows-host`) |
-| `tools/` | Single-pass `batch-verify.sh`, hardened macOS/Linux client builders (`bundle-sdl-runtime.py` + tests), Docker Linux/Windows Sunshine builders (`remote_source_prune.py` + tests), PII auditor (`audit-pii.py`), fork sync helper (`sync-forks.sh`), and acceptance fixtures |
-| `docs/` | System architecture ([ARCHITECTURE.md](docs/ARCHITECTURE.md)), protocol contract ([DESIGN.md](docs/DESIGN.md)), acceptance status ([E2E-ACCEPTANCE.md](docs/E2E-ACCEPTANCE.md), [windows-acceptance.md](docs/windows-acceptance.md)), file clipboard spec, transport budget, and branch sync instructions |
+| `tools/` | Single-pass `batch-verify.sh`, hardened macOS/Linux client builders (`bundle-sdl-runtime.py` + tests), Docker Linux/Windows Sunshine builders (`remote_source_prune.py` + tests), signed host release build (`build-sunshine-host-release.sh`), PII auditor (`audit-pii.py`), fork sync helper (`sync-forks.sh`), and acceptance fixtures |
+| `docs/` | System architecture ([ARCHITECTURE.md](docs/ARCHITECTURE.md)), protocol contract ([DESIGN.md](docs/DESIGN.md)), acceptance status ([E2E-ACCEPTANCE.md](docs/E2E-ACCEPTANCE.md), [windows-acceptance.md](docs/windows-acceptance.md)), signed Sunshine host release ([SUNSHINE-HOST-RELEASE.md](docs/SUNSHINE-HOST-RELEASE.md)), file clipboard spec, transport budget, and branch sync instructions |
 | `tests/` | Automated PII audit regression tests and UDP relay tests |
 
 ## Quick Start
