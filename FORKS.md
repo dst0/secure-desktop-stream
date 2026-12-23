@@ -2,7 +2,7 @@
 
 | Submodule / Component | Public `origin` (`main`) | Upstream | Base | Current Pinned SHA |
 | --- | --- | --- | --- | --- |
-| `sunshine/` | https://github.com/dst0/Sunshine | https://github.com/LizardByte/Sunshine | tag `v2026.1120.205658` (`de1e671e`) + upstream sync (`2026-12-18`) | `cddd9d93007808dc74f2bce97a1ea65445b95cfa` |
+| `sunshine/` | https://github.com/dst0/Sunshine | https://github.com/LizardByte/Sunshine | tag `v2026.1120.205658` (`de1e671e`) + upstream sync (`2026-12-18`) | `cc4f079c34d50d12f9aa7b4f6804ea825ebe2b52` |
 | `moonlight-qt/` | https://github.com/dst0/moonlight-qt | https://github.com/moonlight-stream/moonlight-qt | `master` @ `2dc63d1f` (v6.2.0-79) + upstream sync (`2026-12-18`) | `5c20b04cb248e4b647b41e5a47b554238376a7f0` |
 | `moonlight-common-c/` | https://github.com/dst0/moonlight-common-c | https://github.com/moonlight-stream/moonlight-common-c | `master` @ `94c65fd` + upstream sync (`2026-12-18`) | `ddc1afb45333d82cb680843ae01223d2aa8a8316` |
 
