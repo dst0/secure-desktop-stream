@@ -200,7 +200,7 @@ if [ "$from_source" = 1 ]; then
   cp "$built_bin" "$source_app/Contents/MacOS/sds-installer"
   chmod 755 "$source_app/Contents/MacOS/sds-installer"
   version=$("$built_bin" --version | awk '{print $2; exit}')
-  version=${version:-0.1.3}
+  version=${version:-0.1.4}
   cat > "$source_app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

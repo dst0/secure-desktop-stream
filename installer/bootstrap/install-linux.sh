@@ -125,7 +125,7 @@ if [ "$from_source" = 1 ]; then
   cp "$installer_root/target/release/sds-installer" "$work/app/sds-installer"
   chmod 755 "$work/app/sds-installer"
   ver=$("$work/app/sds-installer" --version | awk '{print $2; exit}')
-  printf '{"identity":"local.secure-desktop-stream.Installer","platform":"linux","arch":"%s","version":"%s"}\n' "$arch" "${ver:-0.1.3}" > "$work/app/release.json"
+  printf '{"identity":"local.secure-desktop-stream.Installer","platform":"linux","arch":"%s","version":"%s"}\n' "$arch" "${ver:-0.1.4}" > "$work/app/release.json"
 else
   for tool in curl unzip sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || fail "Required tool missing: $tool"
