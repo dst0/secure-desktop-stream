@@ -46,6 +46,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 const MIN_DEPLOY_FREE_MB: u64 = 250;
+
+/// Root-owned file in the install directory of a host that takes only signed releases
+/// (`attested.rs`). While it exists, Fleet Update builds are refused.
+pub const ATTESTED_ONLY_MARKER: &str = "REQUIRE-ATTESTED-RELEASE";
 const MAX_RELEASE_TAR_ENTRIES: usize = 10_000;
 const MAX_RELEASE_TAR_UNPACKED_BYTES: u64 = MAX_ARCHIVE_BYTES;
 
@@ -152,6 +156,9 @@ pub struct FleetHostStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_relation: Option<CommitRelation>,
     pub update_available: bool,
+    /// The host takes only signed releases (`ATTESTED_ONLY_MARKER`).
+    #[serde(default)]
+    pub attested_only: bool,
     pub error: Option<String>,
 }
 
@@ -201,7 +208,7 @@ pub struct FleetHostUpdateResult {
     pub ssh_target: String,
     pub install_dir: String,
     pub service_name: String,
-    pub status: String, // "updated" | "up_to_date" | "cancelled" | "rolled_back" | "failed" | "dry_run"
+    pub status: String, // "updated" | "up_to_date" | "skipped" | "cancelled" | "rolled_back" | "failed" | "dry_run"
     pub previous_commit: Option<String>,
     pub new_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,7 +280,7 @@ struct SavedHostOverride {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct FleetHostsFile {
+pub(crate) struct FleetHostsFile {
     #[serde(default)]
     repo_root: Option<String>,
     #[serde(default)]
@@ -444,7 +451,7 @@ fn validate_fleet_uuid(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn validate_fleet_host_spec(spec: &FleetHostSpec) -> Result<(), String> {
+pub(crate) fn validate_fleet_host_spec(spec: &FleetHostSpec) -> Result<(), String> {
     if !spec.uuid.trim().is_empty() {
         let _ = validate_fleet_uuid(&spec.uuid)?;
     }
@@ -610,6 +617,22 @@ async fn is_same_ssh_endpoint(a: &str, b: &str) -> bool {
         return false;
     };
     ea.port == eb.port && ea.user == eb.user && ea.hostname.eq_ignore_ascii_case(&eb.hostname)
+}
+
+/// A host that takes only signed releases must not run the build scripts of the others either.
+/// `attested_only` holds the name and the SSH target of such hosts.
+async fn refuse_attested_only_build_host(
+    build_ssh: &str,
+    attested_only: &[(String, String)],
+) -> Result<(), String> {
+    for (name, ssh_target) in attested_only {
+        if is_same_ssh_endpoint(ssh_target, build_ssh).await {
+            return Err(format!(
+                "{name} accepts only signed releases and must not build for other hosts; choose another build host with --build-ssh or build_host_ssh in fleet-hosts.json"
+            ));
+        }
+    }
+    Ok(())
 }
 
 struct ProcessGroupGuard {
@@ -1087,7 +1110,7 @@ fn load_fleet_hosts_file_in_dir(dir: &Path) -> FleetHostsFile {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn load_fleet_hosts_file() -> FleetHostsFile {
+pub(crate) fn load_fleet_hosts_file() -> FleetHostsFile {
     let Ok(dir) = app_support_dir() else {
         return FleetHostsFile::default();
     };
@@ -1294,7 +1317,7 @@ pub fn resolve_sds_workspace_root(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-fn resolve_default_fleet_hosts(
+pub(crate) fn resolve_default_fleet_hosts(
     passed: &[FleetHostSpec],
     ssh_entries: &[SshConfigHost],
     saved: &FleetHostsFile,
@@ -1481,7 +1504,7 @@ impl Drop for AbortOnDrop {
     }
 }
 
-struct CancelRegistry {
+pub(crate) struct CancelRegistry {
     tx: watch::Sender<HashSet<String>>,
     cancel_file: Option<PathBuf>,
 }
@@ -1492,7 +1515,7 @@ impl CancelRegistry {
         Self::with_file(None)
     }
 
-    fn with_file(cancel_file: Option<PathBuf>) -> Self {
+    pub(crate) fn with_file(cancel_file: Option<PathBuf>) -> Self {
         let (tx, _rx) = watch::channel(HashSet::new());
         Self { tx, cancel_file }
     }
@@ -1670,7 +1693,7 @@ fn sync_cancel_file(path: &Path, reg: &CancelRegistry) -> Result<usize, String> 
     Ok(added)
 }
 
-fn validate_version_token(raw: &str) -> Option<String> {
+pub(crate) fn validate_version_token(raw: &str) -> Option<String> {
     let valid = validate_build_version(raw).ok()?;
     if !valid.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
         return None;
@@ -1678,7 +1701,7 @@ fn validate_version_token(raw: &str) -> Option<String> {
     Some(valid)
 }
 
-fn normalize_version_str(raw: &str) -> Option<&str> {
+pub(crate) fn normalize_version_str(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     let stripped = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed).trim();
     (!stripped.is_empty()).then_some(stripped)
@@ -1986,7 +2009,7 @@ enum ClientBuildOutcome {
     Cancelled,
 }
 
-async fn run_git_capture(repo_dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn run_git_capture(repo_dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(repo_dir)
@@ -2735,7 +2758,11 @@ bin_sha=""
 if [ -n "$dir" ] && [ -f "$dir/sunshine" ] && [ ! -L "$dir/sunshine" ]; then
   bin_sha=$(sha256sum "$dir/sunshine" 2>/dev/null | awk '{{print $1}}' || true)
 fi
-printf 'SERVICE=%s\nDIR=%s\nACTIVE=%s\nBIN_SHA=%s\nCERT_PATH=%s\n' "$svc" "$dir" "$active" "$bin_sha" "$cert_path"
+attested_only=0
+if [ -n "$dir" ] && {{ [ -e "$dir/{ATTESTED_ONLY_MARKER}" ] || [ -L "$dir/{ATTESTED_ONLY_MARKER}" ]; }}; then
+  attested_only=1
+fi
+printf 'SERVICE=%s\nDIR=%s\nACTIVE=%s\nBIN_SHA=%s\nCERT_PATH=%s\nATTESTED_ONLY=%s\n' "$svc" "$dir" "$active" "$bin_sha" "$cert_path" "$attested_only"
 if [ -n "$dir" ] && [ -f "$dir/BUILD-INFO.txt" ] && [ ! -L "$dir/BUILD-INFO.txt" ]; then
   echo '---BUILD-INFO---'
   head -n 30 "$dir/BUILD-INFO.txt" 2>/dev/null || true
@@ -2751,6 +2778,7 @@ pub struct ParsedHostInspect {
     pub service_active: bool,
     pub binary_sha256: Option<String>,
     pub cert_path: Option<String>,
+    pub attested_only: bool,
     pub commit: Option<String>,
     pub version: Option<String>,
 }
@@ -2784,6 +2812,8 @@ pub fn parse_host_inspect_output(raw: &str) -> ParsedHostInspect {
                 if let Ok(p) = is_safe_remote_cert_path(v) {
                     res.cert_path = Some(p);
                 }
+            } else if let Some(v) = trimmed.strip_prefix("ATTESTED_ONLY=") {
+                res.attested_only = v == "1";
             }
         } else if let Some(c) = trimmed.strip_prefix("commit=") {
             if res.commit.is_none() {
@@ -2859,7 +2889,7 @@ fn evaluate_probe_for_inspect(
     (ok, pinned, perr)
 }
 
-async fn inspect_single_host(
+pub(crate) async fn inspect_single_host(
     spec: FleetHostSpec,
     target_commit: Option<String>,
     target_version: Option<String>,
@@ -2894,6 +2924,7 @@ async fn inspect_single_host(
             target_commit,
             commit_relation: None,
             update_available: false,
+            attested_only: false,
             error: Some(e),
         };
     }
@@ -2937,6 +2968,7 @@ async fn inspect_single_host(
             target_commit,
             commit_relation: relation,
             update_available,
+            attested_only: false,
             error: None,
         };
     }
@@ -2980,6 +3012,7 @@ async fn inspect_single_host(
             target_commit,
             commit_relation: relation,
             update_available,
+            attested_only: false,
             error: Some("No SSH target configured or matched in ~/.ssh/config".into()),
         };
     };
@@ -3084,6 +3117,7 @@ async fn inspect_single_host(
         target_commit,
         commit_relation,
         update_available,
+        attested_only: parsed.attested_only,
         error: combined_err,
     }
 }
@@ -3207,18 +3241,28 @@ pub async fn collect_fleet_status(
     }
 }
 
+/// Where a host release was built. Written next to the installed binary.
 #[derive(Debug, Clone)]
-struct BuiltHostRelease {
-    manifest: HostReleaseManifest,
-    manifest_json: Vec<u8>,
-    manifest_sig: Vec<u8>,
-    signer_pubkey_bytes: Vec<u8>,
-    local_archive_path: Option<PathBuf>,
-    remote_release_dir_rel: String,
-    remote_archive_rel: String,
+pub(crate) enum ReleaseOrigin {
+    /// Fleet Update build on this SSH build host.
+    BuildHost(String),
+    /// Signed build of this commit of the umbrella repository on a GitHub-hosted runner.
+    Attested { commit: String, run_url: String },
 }
 
-fn emit_event(
+#[derive(Debug, Clone)]
+pub(crate) struct BuiltHostRelease {
+    pub(crate) manifest: HostReleaseManifest,
+    pub(crate) manifest_json: Vec<u8>,
+    pub(crate) manifest_sig: Vec<u8>,
+    pub(crate) signer_pubkey_bytes: Vec<u8>,
+    pub(crate) origin: ReleaseOrigin,
+    pub(crate) local_archive_path: Option<PathBuf>,
+    pub(crate) remote_release_dir_rel: String,
+    pub(crate) remote_archive_rel: String,
+}
+
+pub(crate) fn emit_event(
     tx: &Option<mpsc::UnboundedSender<FleetEvent>>,
     phase: &str,
     target: &str,
@@ -3243,7 +3287,7 @@ fn emit_event(
 fn format_do_not_overwrite_md(
     manifest: &HostReleaseManifest,
     old_hash_note: &str,
-    build_host: &str,
+    origin: &ReleaseOrigin,
 ) -> String {
     let short8 = &manifest.commit[..8.min(manifest.commit.len())];
     let pr_desc = manifest
@@ -3252,6 +3296,23 @@ fn format_do_not_overwrite_md(
         .map(|p| format!("PR/merge head {p}"))
         .unwrap_or_else(|| "reviewed main".to_string());
     let key_prefix = &manifest.signer_pubkey_hex[..16.min(manifest.signer_pubkey_hex.len())];
+    let (built_on, ship_new) = match origin {
+        ReleaseOrigin::BuildHost(ssh) => (
+            format!(
+                "Built on `{ssh}` in `~/build/sds/src/sunshine-main` (container `sds-sunshine-deps:26.04`);\n  release copy in `~/build/sds/release-{short8}`"
+            ),
+            "build from that\ncommit, and record the new hash here (or use Moonlight Fleet Update)".to_string(),
+        ),
+        ReleaseOrigin::Attested { commit, run_url } => (
+            format!(
+                "Built and signed by GitHub Actions from dst0/secure-desktop-stream `{commit}`\n  ({run_url}); archive sha256 `{}`",
+                manifest.archive_sha256
+            ),
+            format!(
+                "pin it in\ndst0/secure-desktop-stream `main`, and install the signed build with\n`sds-installer fleet-install-release`. This host refuses other builds (`{ATTESTED_ONLY_MARKER}`)"
+            ),
+        ),
+    };
     format!(
         "# Do not overwrite this Sunshine build\n\n\
 The `sunshine` binary and `assets/` here are the reviewed SDS host build from the merged\n\
@@ -3263,11 +3324,9 @@ branch or agent tree.\n\n\
 - Binary sha256: `{bin_sha}`\n\
 - Assets: staged from the same tree with `cmake --install`; manifest sha256 `{assets_sha}`\n\
   (`(cd assets && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum)`)\n\
-- Built on `{build_host}` in `~/build/sds/src/sunshine-main` (container `sds-sunshine-deps:26.04`);\n\
-  release copy in `~/build/sds/release-{short8}`\n\
+- {built_on}\n\
 - Backups next to this file: {old_hash_note}.\n\n\
-To ship new host code: merge it into dst0/Sunshine `main` through a reviewed PR, build from that\n\
-commit, and record the new hash here (or use Moonlight Fleet Update). Never `sudo install` over this file's neighbours directly.\n",
+To ship new host code: merge it into dst0/Sunshine `main` through a reviewed PR, {ship_new}. Never `sudo install` over this file's neighbours directly.\n",
         commit = manifest.commit,
         version = manifest.build_version,
         bin_sha = manifest.sunshine_sha256,
@@ -3275,13 +3334,20 @@ commit, and record the new hash here (or use Moonlight Fleet Update). Never `sud
     )
 }
 
-fn format_build_info_txt(manifest: &HostReleaseManifest) -> String {
+fn format_build_info_txt(manifest: &HostReleaseManifest, origin: &ReleaseOrigin) -> String {
     let pr_val = manifest
         .pr_head
         .as_deref()
         .unwrap_or(&manifest.commit[..8.min(manifest.commit.len())]);
+    let release = match origin {
+        ReleaseOrigin::BuildHost(_) => String::new(),
+        ReleaseOrigin::Attested { commit, run_url } => format!(
+            "release_commit={commit}\nrelease_sha256={}\nrelease_run={run_url}\n",
+            manifest.archive_sha256
+        ),
+    };
     format!(
-        "source=dst0/Sunshine main\ncommit={}\npr_head={}\nbuild_version={}\nbuilt={}\n{}  sunshine\n{}  assets-manifest\n",
+        "source=dst0/Sunshine main\ncommit={}\npr_head={}\nbuild_version={}\nbuilt={}\n{release}{}  sunshine\n{}  assets-manifest\n",
         manifest.commit,
         pr_val,
         manifest.build_version,
@@ -3392,6 +3458,7 @@ async fn try_reuse_cached_release(
         manifest_json: json_bytes,
         manifest_sig: sig_bytes,
         signer_pubkey_bytes: signer_pubkey_bytes.to_vec(),
+        origin: ReleaseOrigin::BuildHost(build_ssh.to_string()),
         local_archive_path: None,
         remote_release_dir_rel: rel_dir_rel,
         remote_archive_rel: archive_rel,
@@ -4011,11 +4078,12 @@ async fn build_sunshine_release_once(
 
     // Upload signed RELEASE-MANIFEST.json, .sig, BUILD-INFO.txt, DO-NOT-OVERWRITE.md to build host release dir.
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let build_info_txt = format_build_info_txt(&manifest);
+    let origin = ReleaseOrigin::BuildHost(build_ssh.to_string());
+    let build_info_txt = format_build_info_txt(&manifest, &origin);
     let do_not_overwrite = format_do_not_overwrite_md(
         &manifest,
         "`sunshine.bak-<old>` / `assets.bak-<old>`",
-        build_ssh,
+        &origin,
     );
 
     let mf_path = tmp.path().join("RELEASE-MANIFEST.json");
@@ -4099,6 +4167,7 @@ async fn build_sunshine_release_once(
         manifest_json,
         manifest_sig,
         signer_pubkey_bytes: pubkey_bytes,
+        origin,
         local_archive_path,
         remote_release_dir_rel: rel_dir_rel,
         remote_archive_rel,
@@ -4446,13 +4515,14 @@ pub fn build_swap_script(
     exp_ast: &str,
     remote_release_dir_rel: Option<&str>,
     archive_sha256: Option<&str>,
+    attested: bool,
 ) -> String {
     let payload_source_step = match (remote_release_dir_rel, archive_sha256) {
         (Some(rel_dir), _) => format!(
             "cp -p \"$HOME/{rel_dir}/sunshine\" \"$stage/sunshine\" && cp -RP --no-preserve=ownership \"$HOME/{rel_dir}/assets\" \"$stage/assets\""
         ),
         (None, Some(arc_sha)) => format!(
-            "printf '%s  %s\\n' {} \"$stage/release.tar.gz\" | sha256sum -c - && \
+            "printf '%s  %s\\n' {} \"$stage/release.tar.gz\" | sha256sum -c - || {{ echo \"Archive sha256 mismatch\" >&2; exit 1; }}\n\
              tv_out=$(tar -tvzf \"$stage/release.tar.gz\") && \
              tz_out=$(tar -tzf \"$stage/release.tar.gz\") && \
              if printf '%s\\n' \"$tv_out\" | grep -E '^[lhcbps]' >/dev/null || printf '%s\\n' \"$tz_out\" | grep -E '^/|^\\.\\./|/\\.\\./|/\\.\\.$|^\\.\\.$' >/dev/null; then echo \"Unsafe tar entry\" >&2; exit 1; fi && \
@@ -4483,16 +4553,31 @@ elf_magic=$(od -An -tx1 -N6 "$stage/sunshine" | tr -d '[:space:]')
 
 inst={inst_q}
 bak_tag={bak_q}
-sudo -n /bin/bash -s -- "$stage" "$inst" "$bak_tag" {exp_bin} {exp_ast} <<'ROOTEOF'
+sudo -n /bin/bash -s -- "$stage" "$inst" "$bak_tag" {exp_bin} {exp_ast} {attested} <<'ROOTEOF'
 set -euo pipefail
 stage="$1"
 inst="$2"
 bak_tag="$3"
 exp_bin="$4"
 exp_ast="$5"
+attested="${{6:-0}}"
+marker="$inst/{ATTESTED_ONLY_MARKER}"
+if [ "$attested" != 1 ] && {{ [ -e "$marker" ] || [ -L "$marker" ]; }}; then
+  echo "Refusing a Fleet Update build: $marker allows only signed releases (sds-installer fleet-install-release)" >&2; exit 1
+fi
 [ ! -L "$inst" ] || {{ echo "Refusing symlinked install dir $inst" >&2; exit 1; }}
 [ ! -L "$stage" ] && [ ! -L "$stage/sunshine" ] && [ -f "$stage/sunshine" ] && [ ! -L "$stage/assets" ] && [ -d "$stage/assets" ] || {{ echo "Root check rejected symlinked stage" >&2; exit 1; }}
 [ ! -L "$stage/BUILD-INFO.txt" ] && [ -f "$stage/BUILD-INFO.txt" ] && [ ! -L "$stage/DO-NOT-OVERWRITE.md" ] && [ -f "$stage/DO-NOT-OVERWRITE.md" ] || {{ echo "Root check rejected metadata file" >&2; exit 1; }}
+if [ "$attested" = 1 ]; then
+  dir="$inst"
+  while [ ! -e "$dir" ]; do dir=$(dirname "$dir"); done
+  while :; do
+    [ "$(stat -c %u "$dir")" = 0 ] && [ -z "$(find "$dir" -maxdepth 0 -perm /022)" ] || {{ echo "Refusing $inst: $dir is not owned by root or others can write to it" >&2; exit 1; }}
+    [ "$dir" != / ] || break
+    dir=$(dirname "$dir")
+  done
+fi
+umask 022
 mkdir -p "$inst"
 avail_kb=$(df -Pk "$inst" | awk 'NR==2{{print $4}}')
 if [ "${{avail_kb:-0}}" -lt 614400 ]; then
@@ -4587,6 +4672,12 @@ restore_on_err() {{
 trap - EXIT
 trap restore_on_err ERR
 printf 'BAK_BIN=%s\nBAK_ASSETS=%s\nBAK_INFO=%s\nBAK_DNO=%s\nSWAP_STARTED=1\n' "$bak_bin" "$bak_assets" "$bak_info" "$bak_dno"
+if [ "$attested" = 1 ]; then
+  # Stays after a rollback too: the next install must again be a signed release.
+  printf 'This host accepts only signed Sunshine releases (sds-installer fleet-install-release).\n' > "$new_dir/marker"
+  chmod 0644 "$new_dir/marker"
+  mv -Tf "$new_dir/marker" "$marker"
+fi
 if [ -d "$inst/assets" ] && [ ! -L "$inst/assets" ]; then
   mv -T "$inst/assets" "$bak_assets"
   moved_assets=1
@@ -4612,6 +4703,7 @@ exit 1"#,
         payload_source = payload_source_step,
         exp_bin = shell_single_quote(exp_bin),
         exp_ast = shell_single_quote(exp_ast),
+        attested = u8::from(attested),
         inst_q = shell_single_quote(install_dir),
         bak_q = shell_single_quote(prev_tag),
         svc_q = shell_single_quote(service_name),
@@ -4835,10 +4927,8 @@ fn cancelled_host_deploy(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn deploy_release_to_host(
+pub(crate) async fn deploy_release_to_host(
     host: FleetHostStatus,
-    build_ssh: &str,
     release: Arc<BuiltHostRelease>,
     strict_ssh_host_key: bool,
     tx: Option<mpsc::UnboundedSender<FleetEvent>>,
@@ -4941,7 +5031,10 @@ async fn deploy_release_to_host(
         std::process::id(),
         now_unix()
     );
-    let is_build_host = is_same_ssh_endpoint(&ssh_target, build_ssh).await;
+    let (is_build_host, attested) = match &release.origin {
+        ReleaseOrigin::BuildHost(ssh) => (is_same_ssh_endpoint(&ssh_target, ssh).await, false),
+        ReleaseOrigin::Attested { .. } => (false, true),
+    };
 
     emit_event(
         &tx,
@@ -5053,8 +5146,8 @@ async fn deploy_release_to_host(
         .unwrap_or_else(|| format!("pre-{}", now_unix()));
     let bak_note =
         format!("`sunshine.bak-{prev_tag}` / `assets.bak-{prev_tag}` (the build it replaced)");
-    let dno_text = format_do_not_overwrite_md(&release.manifest, &bak_note, build_ssh);
-    let bi_text = format_build_info_txt(&release.manifest);
+    let dno_text = format_do_not_overwrite_md(&release.manifest, &bak_note, &release.origin);
+    let bi_text = format_build_info_txt(&release.manifest, &release.origin);
 
     let tmp_meta = match tempfile::tempdir() {
         Ok(t) => t,
@@ -5180,6 +5273,7 @@ async fn deploy_release_to_host(
         &release.manifest.assets_manifest_sha256,
         is_build_host.then_some(release.remote_release_dir_rel.as_str()),
         (!is_build_host).then_some(release.manifest.archive_sha256.as_str()),
+        attested,
     );
 
     let mut bak_bin = format!("{install_dir}/sunshine.bak-{prev_tag}");
@@ -5914,6 +6008,11 @@ pub async fn run_fleet_update(
 
     let mut host_results = Vec::new();
     let mut hosts_needing_update: Vec<FleetHostStatus> = Vec::new();
+    let attested_only_hosts: Vec<(String, String)> = host_statuses
+        .iter()
+        .filter(|h| h.attested_only)
+        .filter_map(|h| Some((h.name.clone(), h.ssh_target.clone()?)))
+        .collect();
     for h in host_statuses {
         if is_non_linux_host_os(h.host_os.as_deref()) {
             let os_label = h.host_os.as_deref().unwrap_or("non-linux");
@@ -5983,6 +6082,19 @@ pub async fn run_fleet_update(
                     &git.sunshine_short,
                     h.commit_relation,
                 ),
+                Some(r.clone()),
+            );
+            host_results.push(r);
+        } else if h.attested_only {
+            let r = attested_only_skip_result(&h);
+            let target_key = host_target_key(&h.uuid, &h.host_ip, &h.name);
+            emit_event(
+                &tx,
+                "deploy-host",
+                &target_key,
+                "warn",
+                100,
+                r.error.clone().unwrap_or_default(),
                 Some(r.clone()),
             );
             host_results.push(r);
@@ -6056,6 +6168,7 @@ pub async fn run_fleet_update(
     }
     let mut need_local_archive = false;
     if need_host_build {
+        refuse_attested_only_build_host(&build_ssh, &attested_only_hosts).await?;
         for h in &hosts_needing_update {
             let Some(ref target) = h.ssh_target else {
                 need_local_archive = true;
@@ -6198,13 +6311,12 @@ pub async fn run_fleet_update(
                         ));
                         continue;
                     }
-                    let b_ssh = build_ssh.clone();
                     let rel = Arc::clone(&release_arc);
                     let strict = req.strict_ssh_host_key;
                     let tx_c = tx.clone();
                     let cancel_c = Arc::clone(&cancel_reg);
                     deploy_set.spawn(async move {
-                        deploy_release_to_host(host, &b_ssh, rel, strict, tx_c, cancel_c).await
+                        deploy_release_to_host(host, rel, strict, tx_c, cancel_c).await
                     });
                 }
                 while let Some(res) = deploy_set.join_next().await {
@@ -6787,6 +6899,30 @@ fn should_skip_up_to_date_host(h: &FleetHostStatus, force: bool) -> bool {
         && h.error.is_none()
 }
 
+/// A host that takes only signed releases keeps its build; the reason goes to the caller.
+fn attested_only_skip_result(h: &FleetHostStatus) -> FleetHostUpdateResult {
+    FleetHostUpdateResult {
+        uuid: h.uuid.clone(),
+        name: h.name.clone(),
+        host_ip: h.host_ip.clone(),
+        ssh_target: h.ssh_target.clone().unwrap_or_default(),
+        install_dir: h.install_dir.clone().unwrap_or_default(),
+        service_name: h.service_name.clone().unwrap_or_default(),
+        status: "skipped".into(),
+        previous_commit: h.current_commit.clone(),
+        new_commit: h.current_commit.clone(),
+        new_version: h.current_version.clone(),
+        binary_sha256: h.current_binary_sha256.clone(),
+        assets_manifest_sha256: None,
+        pq_tls_verified: h.pq_tls_ok,
+        rolled_back: false,
+        error: Some(format!(
+            "{} accepts only signed releases; use `sds-installer fleet-install-release`",
+            h.name
+        )),
+    }
+}
+
 fn should_build_client(
     include_client: bool,
     force: bool,
@@ -6870,45 +7006,7 @@ async fn acquire_fleet_worktree_lock(repo_root: &Path) -> Result<fs::File, Strin
 fn build_container_inner_script() -> &'static str {
     // Inside container: configure if needed, update only build/generated/sds_build_info.h when commit
     // changed (keeps Ninja cache warm!), build sunshine (+ optional tests), build web-ui, cmake --install.
-    r#"set -euo pipefail
-export PATH="/cargo/bin:$PATH"
-if [ -x scripts/check-no-external-urls.sh ]; then
-  ./scripts/check-no-external-urls.sh
-fi
-if [ ! -f build/build.ninja ]; then
-  ./scripts/linux_build.sh --step=cmake --skip-cuda --sudo-off --num-processors="$SDS_CPUS" \
-    --publisher-name=secure-desktop-stream --publisher-website=https://localhost.invalid --publisher-issue-url=https://localhost.invalid >/tmp/cmake.log 2>&1 || { tail -60 /tmp/cmake.log; exit 1; }
-fi
-mkdir -p build/generated
-new_hdr=$(printf '#pragma once\n#define SDS_BUILD_COMMIT "%s"\n#define SDS_BUILD_VERSION "%s"\n' "$SDS_BUILD_COMMIT" "$SDS_BUILD_VERSION")
-old_hdr=$(cat build/generated/sds_build_info.h 2>/dev/null || true)
-if [ "$new_hdr" != "$old_hdr" ]; then
-  printf '%s\n' "$new_hdr" > build/generated/sds_build_info.h.tmp
-  mv -f build/generated/sds_build_info.h.tmp build/generated/sds_build_info.h
-fi
-ninja -C build -j"$SDS_CPUS" sunshine
-if [ "$SDS_RUN_TESTS" = 1 ]; then
-  ninja -C build -j"$SDS_CPUS" test_sunshine
-  find build -name "*.gcda" -delete
-  (cd build/tests && xvfb-run -a ./test_sunshine --gtest_filter='Sds*' --gtest_brief=1)
-  npx vitest run
-fi
-if [ -f package.json ]; then
-  [ -d node_modules ] || { echo "Missing node_modules while package.json exists" >&2; exit 1; }
-  npm run build >/tmp/webui-build.log 2>&1 || { tail -40 /tmp/webui-build.log; exit 1; }
-fi
-rm -rf build/stage-release
-DESTDIR=/src/build/stage-release cmake --install build --prefix /usr >/tmp/install.log 2>&1 || { tail -40 /tmp/install.log; exit 1; }
-if [ -f package.json ] || [ -d build/stage-release/usr/share/sunshine/web ]; then
-  [ -d build/stage-release/usr/share/sunshine/web ] || { echo "Missing staged Web UI assets" >&2; exit 1; }
-  if grep -lE '(^|[^A-Za-z0-9_.$])Function\(' build/stage-release/usr/share/sunshine/web/assets/*.js 2>/dev/null; then
-    echo "Refusing Web UI Function constructor (needs unsafe-eval)" >&2; exit 1
-  fi
-  if grep -iE '<script[^>]*>[^<]+</script>' build/stage-release/usr/share/sunshine/web/*.html 2>/dev/null; then
-    echo "Refusing Web UI inline script violation" >&2; exit 1
-  fi
-fi
-echo SDS_CONTAINER_STAGE_OK"#
+    include_str!("../../tools/sunshine-container-build.sh")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6979,8 +7077,16 @@ printf 'BIN_SHA=%s\nASSETS_SHA=%s\nARCHIVE_SHA=%s\n' "$bin_sha" "$ast_sha" "$arc
 }
 
 fn build_remote_prep_cmd() -> String {
-    let script = concat!(
-        "set -euo pipefail\n",
+    // The host checks itself: it may not be among the hosts that were inspected.
+    let refuse_attested_only = format!(
+        "set -euo pipefail\n\
+         for m in /opt/secure-desktop-stream-*/{ATTESTED_ONLY_MARKER}; do\n\
+         \x20 if [ -e \"$m\" ] || [ -L \"$m\" ]; then\n\
+         \x20   echo \"$m: this host accepts only signed releases and must not build for other hosts\" >&2; exit 1\n\
+         \x20 fi\n\
+         done\n"
+    );
+    let prepare = concat!(
         "mkdir -p \"$HOME/build/sds/src\"\n",
         "exec 9>\"$HOME/build/sds/.build.lock\"\n",
         "flock 9\n",
@@ -6994,7 +7100,10 @@ fn build_remote_prep_cmd() -> String {
         "  fi\n",
         "fi\n",
     );
-    format!("bash -c {}", shell_single_quote(script))
+    format!(
+        "bash -c {}",
+        shell_single_quote(&format!("{refuse_attested_only}{prepare}"))
+    )
 }
 
 fn build_remote_node_sync_cmd() -> String {
@@ -7081,6 +7190,7 @@ mod tests {
                 &"b".repeat(64),
                 None,
                 Some(&"c".repeat(64)),
+                true,
             ),
             build_swap_script(
                 ".local/share/sds-installer-stage/update-abcd1234-1-2",
@@ -7091,6 +7201,7 @@ mod tests {
                 &"b".repeat(64),
                 Some("build/sds/release-abcd1234"),
                 None,
+                false,
             ),
             build_rollback_script(
                 ".local/share/sds-installer-stage/update-abcd1234-1-2",
@@ -7778,6 +7889,7 @@ mod tests {
             &"b".repeat(64),
             None,
             Some(&"c".repeat(64)),
+            true,
         );
         let swap_wrapped = format!("bash -c {}", shell_single_quote(&swap_body));
         let rollback_body = build_rollback_script(
@@ -7917,6 +8029,7 @@ mod tests {
             &"b".repeat(64),
             Some("build/sds/release-abcd1234"),
             None,
+            false,
         );
         let start_tag = "<<'ROOTEOF'\n";
         let start = swap_body.find(start_tag).unwrap() + start_tag.len();
@@ -8028,6 +8141,7 @@ mod tests {
             target_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
             commit_relation: Some(CommitRelation::Equal),
             update_available: false,
+            attested_only: false,
             error: None,
         };
         assert!(should_skip_up_to_date_host(&healthy_host, false));
@@ -8050,6 +8164,113 @@ mod tests {
         assert!(!should_build_client(true, false, Some(&up_to_date_client)));
         assert!(should_build_client(true, true, Some(&up_to_date_client)));
         assert!(!should_build_client(false, true, Some(&up_to_date_client)));
+    }
+
+    #[test]
+    fn host_with_the_marker_takes_only_signed_releases() {
+        let inspect = build_host_inspect_script(Some("/opt/secure-desktop-stream-host"), None);
+        assert!(inspect.contains(ATTESTED_ONLY_MARKER));
+        let base = "SERVICE=sds-host-sunshine.service\nDIR=/opt/secure-desktop-stream-host\n";
+        for (line, expected) in [
+            ("ATTESTED_ONLY=1\n", true),
+            ("ATTESTED_ONLY=0\n", false),
+            ("", false),
+        ] {
+            let parsed = parse_host_inspect_output(&format!("{base}{line}"));
+            assert_eq!(parsed.attested_only, expected, "{line:?}");
+        }
+
+        let host: FleetHostStatus = serde_json::from_value(serde_json::json!({
+            "uuid": "u1", "name": "linux-host", "host_ip": "192.168.10.50",
+            "reachable": true, "service_active": true, "pq_tls_ok": true,
+            "current_commit": "0123456789abcdef0123456789abcdef01234567",
+            "update_available": true, "attested_only": true,
+        }))
+        .unwrap();
+        let skipped = attested_only_skip_result(&host);
+        assert_eq!(skipped.status, "skipped");
+        assert_eq!(skipped.new_commit, host.current_commit);
+        assert!(skipped
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("fleet-install-release")));
+        // The other hosts and the Mac client still update.
+        assert!(host_results_allow_client_swap(&[skipped]));
+    }
+
+    #[tokio::test]
+    async fn host_for_signed_releases_does_not_build_for_the_others() {
+        let marked = [("stream-host".to_string(), "192.168.10.50".to_string())];
+        let err = refuse_attested_only_build_host("192.168.10.50", &marked)
+            .await
+            .unwrap_err();
+        assert!(err.contains("stream-host") && err.contains("--build-ssh"));
+        let other = refuse_attested_only_build_host("192.168.10.51", &marked).await;
+        assert_eq!(other, Ok(()));
+
+        // The build host checks itself too: it may not be among the inspected hosts.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let inst = dir.path().join("secure-desktop-stream-host");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&inst).unwrap();
+            let cmd =
+                build_remote_prep_cmd().replace("/opt/", &format!("{}/", dir.path().display()));
+            let run = || {
+                let out = std::process::Command::new("bash")
+                    .args(["-c", &cmd])
+                    .env("HOME", &home)
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&out.stderr).contains("must not build for other hosts")
+            };
+            fs::write(inst.join(ATTESTED_ONLY_MARKER), "x").unwrap();
+            assert!(run());
+            assert!(!home.join("build").exists());
+            fs::remove_file(inst.join(ATTESTED_ONLY_MARKER)).unwrap();
+            assert!(!run());
+            assert!(home.join("build").exists());
+        }
+    }
+
+    #[test]
+    fn signed_release_records_its_source_next_to_the_binary() {
+        let manifest = HostReleaseManifest {
+            version: 1,
+            source_repo: "dst0/Sunshine".into(),
+            branch: "main".into(),
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            pr_head: None,
+            build_version: "1.2.3".into(),
+            built_utc: "2026-12-23T10:00:00Z".into(),
+            sunshine_sha256: "a".repeat(64),
+            assets_manifest_sha256: "b".repeat(64),
+            archive_sha256: "c".repeat(64),
+            archive_filename: "release.tar.gz".into(),
+            signer_pubkey_hex: "d".repeat(64),
+        };
+        let origin = ReleaseOrigin::Attested {
+            commit: "f".repeat(40),
+            run_url: "https://github.com/dst0/secure-desktop-stream/actions/runs/42".into(),
+        };
+        let info = format_build_info_txt(&manifest, &origin);
+        assert!(info.contains(&format!("release_commit={}\n", "f".repeat(40))));
+        assert!(info.contains(&format!("release_sha256={}\n", "c".repeat(64))));
+        let parsed = parse_host_inspect_output(&format!("---BUILD-INFO---\n{info}"));
+        assert_eq!(parsed.commit.as_deref(), Some(manifest.commit.as_str()));
+
+        let note = format_do_not_overwrite_md(&manifest, "`old`", &origin);
+        for part in [
+            "GitHub Actions",
+            "runs/42",
+            &"c".repeat(64),
+            ATTESTED_ONLY_MARKER,
+        ] {
+            assert!(note.contains(part), "missing {part} in {note}");
+        }
+        assert!(!note.contains("~/build/sds"));
     }
 
     #[test]
@@ -8306,7 +8527,11 @@ mod tests {
             archive_filename: "release-01234567.tar.gz".into(),
             signer_pubkey_hex: "d".repeat(64),
         };
-        let bi_txt = format_build_info_txt(&sample_manifest);
+        let bi_txt = format_build_info_txt(
+            &sample_manifest,
+            &ReleaseOrigin::BuildHost("linux-host".into()),
+        );
+        assert!(!bi_txt.contains("release_"));
         let inspect_raw = format!(
             "SERVICE=sds-host-sunshine.service\nDIR=/opt/secure-desktop-stream-host\n---BUILD-INFO---\n{bi_txt}"
         );

@@ -1,0 +1,2 @@
+# The installer embeds a script from here; a Windows checkout must not add carriage returns.
+tools/*.sh text eol=lf

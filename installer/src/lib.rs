@@ -1,6 +1,7 @@
 //! Cross-platform hardened installer, dependency manager, orchestrator, and uninstaller.
 
 pub mod archive;
+pub mod attested;
 pub mod cli;
 pub mod config_gen;
 pub mod deps;

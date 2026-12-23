@@ -36,6 +36,7 @@ During inspection (`inspect_single_host`), each Linux host is checked over PQ-SS
 ### Host build/deploy is **also skipped** for:
 
 - [ ] **Non-Linux hosts** (`host_os` set to a non-`linux` value such as `windows` or `macos`): automated Linux SSH deployment is skipped (`up_to_date` or `skipped`).
+- [ ] **Hosts that take only signed releases** (`REQUIRE-ATTESTED-RELEASE` in the install directory): reported as `skipped` with the reason, also with `--force`. They are updated with `fleet-install-release`; see [SUNSHINE-HOST-RELEASE.md](SUNSHINE-HOST-RELEASE.md).
 - [ ] **Unreachable / missing-SSH hosts:** marked failed for that host; if no reachable Linux hosts remain in `hosts_needing_update`, no Sunshine build is started.
 
 ---

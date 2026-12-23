@@ -120,6 +120,9 @@ jobs:
 
       - name: Cargo tests
         working-directory: installer
+        env:
+          # Installs a test release as real root; only for disposable machines.
+          SDS_ROOT_INSTALL_TEST: "1"
         run: cargo test --locked --all-targets
 
       - name: Bootstrapper & static security tests
