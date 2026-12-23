@@ -39,7 +39,7 @@ The build is not bit-for-bit reproducible, so a second run gives another SHA-256
 The operator's machine needs:
 
 - the [GitHub CLI](https://cli.github.com) 2.68 or newer, signed in;
-- an `sds-installer` that has this command;
+- `sds-installer` 0.1.4 or newer;
 - a clone of this repository with the `sunshine` submodule (`git submodule update --init sunshine`).
   Run the command there or pass `--repo-root`.
 
