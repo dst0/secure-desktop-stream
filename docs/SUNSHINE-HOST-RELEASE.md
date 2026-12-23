@@ -103,8 +103,7 @@ the workflow run.
 
 ## What the signature does not cover
 
-- The packages that the build downloads. The base image, npm, Cargo and CMake packages are pinned by
-  hash or commit, but Ubuntu packages come from the current archive, and the prebuilt FFmpeg is
-  chosen by version without a checksum.
+- The packages that the build downloads. The base image, npm, Cargo and CMake packages and the
+  prebuilt FFmpeg are pinned by hash or commit, but Ubuntu packages come from the current archive.
 - The other files in the install directory, such as start scripts. They are text from this or the
   operator's own repository; compare them with Git.
