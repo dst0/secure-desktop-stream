@@ -1596,7 +1596,7 @@ fn handle_key_state(app: &mut TuiApp, key: KeyEvent) -> KeyDispatch {
                 }
             }
         }
-        KeyCode::Char(d) if matches!(d, '1' | '2' | '3' | '4' | '5') => {
+        KeyCode::Char(d) if matches!(d, '1'..='5') => {
             app.tab = match d {
                 '1' => UiTab::Overview,
                 '2' => UiTab::Client,
