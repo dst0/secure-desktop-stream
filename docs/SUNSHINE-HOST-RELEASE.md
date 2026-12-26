@@ -25,9 +25,12 @@ A host that must not trust the build host takes a signed release instead:
 
 - **Pull request** that changes the Sunshine pin or the build: builds it as a check. Nothing is
   signed or kept.
-- **Push to `main`** with such a change: builds, signs and keeps the archive for 90 days.
+- **Push to `main`** with such a change: builds, signs with `actions/attest-build-provenance`, keeps the workflow artifact for 90 days, and publishes an immutable **GitHub Release** (`sunshine-host-<sunshine-short>-<umbrella-short>`, marked `--prerelease --latest=false` so it never replaces `v*` installer releases as `Latest`) containing:
+  - `sunshine-host-release.tar.gz`
+  - `sunshine-host-release.json` (schema v1 metadata: umbrella commit, Sunshine commit, version, SHA-256, run URL)
+  - `sunshine-host-release.intoto.jsonl` (Sigstore build-provenance bundle for offline/unauthenticated verification)
 - **Manual run** (`gh workflow run sunshine-host-release.yml -f commit=<full commit>`): the same for
-  the current `main` commit, for example after the 90 days. Any other commit is refused.
+  the current `main` commit. Any other commit is refused.
 
 The script accepts only a full 40-character commit id that matches a clean checkout with the pinned
 Sunshine. It prints the SHA-256 of the archive; the run page shows it with the install command.
@@ -35,6 +38,31 @@ Sunshine. It prints the SHA-256 of the archive; the run page shows it with the i
 The build is not bit-for-bit reproducible, so a second run gives another SHA-256.
 
 ## Install
+
+### Automatic / one-command install (for everyone)
+
+Anyone can install the latest signed Sunshine host release without copying hashes or cloning the
+repository (`gh` is only used locally to run `gh attestation verify --bundle` against Sigstore):
+
+```bash
+sds-installer fleet-install-release --host <ssh-alias> --latest --dry-run
+sds-installer fleet-install-release --host <ssh-alias> --latest
+```
+
+`sds-installer fleet-update` (and Moonlight's **Update All** button) also automatically routes
+hosts marked `REQUIRE-ATTESTED-RELEASE` (`signed_only=true`) to the matching signed GitHub Release
+for `origin/main`'s pinned Sunshine commit, while still refusing to build for them on a local SSH
+build host. If CI has not finished publishing that release yet, the host is cleanly skipped with an
+explanation instead of falling back to an untrusted build.
+
+For unattended updates, run `sds-installer fleet-install-release --host <ssh-alias> --latest` from
+a periodic `systemd` timer (or cron job) on your controller machine.
+
+> **Branch protection note:** `--latest` trusts the newest release signed from `refs/heads/main`.
+> Enable GitHub branch protection requiring pull-request reviews on `main` if multiple people have
+> push access; when strict manual commit pinning is required, pass `--commit` and `--sha256` below.
+
+### Pinned install (manual commit and SHA-256)
 
 The operator's machine needs:
 
@@ -74,8 +102,7 @@ Docker access, is as good as root: do not run unreviewed code as a user who has 
 
 The first signed install writes `REQUIRE-ATTESTED-RELEASE` into the install directory. From then on:
 
-- `fleet-update`, also with `--force` and from Moonlight, leaves the host as it is and says why. The
-  other hosts and the Mac client still update.
+- `fleet-update` (including Moonlight's **Update All**) downloads and verifies the matching signed GitHub Release instead of building on a local SSH build host; if no release is published yet for the target commit, it leaves the host as it is and reports why. The other hosts and the Mac client still update.
 - The root step refuses a Fleet Update build even if the first check was skipped.
 - `install-host` and `deploy-ssh` refuse to install Sunshine there from an archive or from source,
   before they build or write anything.
