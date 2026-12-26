@@ -6008,6 +6008,7 @@ pub async fn run_fleet_update(
 
     let mut host_results = Vec::new();
     let mut hosts_needing_update: Vec<FleetHostStatus> = Vec::new();
+    let mut attested_hosts_needing_update: Vec<FleetHostStatus> = Vec::new();
     let attested_only_hosts: Vec<(String, String)> = host_statuses
         .iter()
         .filter(|h| h.attested_only)
@@ -6086,18 +6087,29 @@ pub async fn run_fleet_update(
             );
             host_results.push(r);
         } else if h.attested_only {
-            let r = attested_only_skip_result(&h);
-            let target_key = host_target_key(&h.uuid, &h.host_ip, &h.name);
-            emit_event(
-                &tx,
-                "deploy-host",
-                &target_key,
-                "warn",
-                100,
-                r.error.clone().unwrap_or_default(),
-                Some(r.clone()),
-            );
-            host_results.push(r);
+            if h.ssh_target.is_none() || !h.reachable {
+                let err_msg = h
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Host is unreachable over SSH for update".into());
+                errors.push(format!("{}: {err_msg}", h.name));
+                let target_key = host_target_key(&h.uuid, &h.host_ip, &h.name);
+                let r = fail_host_deploy(
+                    &tx,
+                    &target_key,
+                    h.uuid.clone(),
+                    h.name.clone(),
+                    h.host_ip.clone(),
+                    h.ssh_target.clone().unwrap_or_default(),
+                    h.install_dir.clone().unwrap_or_default(),
+                    h.service_name.clone().unwrap_or_default(),
+                    h.current_commit.clone(),
+                    err_msg,
+                );
+                host_results.push(r);
+            } else {
+                attested_hosts_needing_update.push(h);
+            }
         } else if h.ssh_target.is_none() || !h.reachable {
             let err_msg = h
                 .error
@@ -6417,11 +6429,195 @@ pub async fn run_fleet_update(
         }
     };
 
-    let ((pipeline_host_results, pipeline_host_errors), client_build_res) =
-        tokio::join!(host_pipeline_fut, client_build_fut);
+    let attested_pipeline_fut = async {
+        let mut a_results = Vec::new();
+        let mut a_errors = Vec::new();
+        if !req.include_hosts || attested_hosts_needing_update.is_empty() {
+            return (a_results, a_errors);
+        }
+        let mut active_hosts = Vec::new();
+        for h in attested_hosts_needing_update {
+            let aliases = host_cancel_aliases(&h);
+            if cancel_reg.is_any_cancelled(&aliases) {
+                let target_key = host_target_key(&h.uuid, &h.host_ip, &h.name);
+                a_results.push(cancelled_host_deploy(
+                    &tx,
+                    &target_key,
+                    &h,
+                    format!("Cancelled update for {}", h.name),
+                    true,
+                ));
+            } else {
+                active_hosts.push(h);
+            }
+        }
+        if active_hosts.is_empty() {
+            return (a_results, a_errors);
+        }
+        emit_event(
+            &tx,
+            "release",
+            "attested",
+            "running",
+            15,
+            format!(
+                "Checking signed GitHub Release for Sunshine {}...",
+                git.sunshine_short
+            ),
+            None,
+        );
+        let meta = match crate::attested::resolve_github_release(Some(&git.sunshine_commit)).await {
+            Ok(m) => m,
+            Err(crate::attested::ReleaseResolveError::NotFound(reason)) => {
+                for h in active_hosts {
+                    let mut r = attested_only_skip_result(&h);
+                    r.error = Some(reason.clone());
+                    let target_key = host_target_key(&h.uuid, &h.host_ip, &h.name);
+                    emit_event(
+                        &tx,
+                        "deploy-host",
+                        &target_key,
+                        "warn",
+                        100,
+                        &reason,
+                        Some(r.clone()),
+                    );
+                    a_results.push(r);
+                }
+                return (a_results, a_errors);
+            }
+            Err(crate::attested::ReleaseResolveError::Failed(reason)) => {
+                a_errors.push(format!("Signed GitHub Release lookup failed: {reason}"));
+                for h in active_hosts {
+                    let target_key = host_target_key(&h.uuid, &h.host_ip, &h.name);
+                    a_results.push(fail_host_deploy(
+                        &tx,
+                        &target_key,
+                        h.uuid,
+                        h.name,
+                        h.host_ip,
+                        h.ssh_target.unwrap_or_default(),
+                        h.install_dir.unwrap_or_default(),
+                        h.service_name.unwrap_or_default(),
+                        h.current_commit,
+                        reason.clone(),
+                    ));
+                }
+                return (a_results, a_errors);
+            }
+        };
+        let dl_dir = match tempfile::tempdir() {
+            Ok(d) => d,
+            Err(e) => {
+                let reason = format!("create download tempdir failed: {e}");
+                a_errors.push(reason.clone());
+                for h in active_hosts {
+                    let target_key = host_target_key(&h.uuid, &h.host_ip, &h.name);
+                    a_results.push(fail_host_deploy(
+                        &tx,
+                        &target_key,
+                        h.uuid,
+                        h.name,
+                        h.host_ip,
+                        h.ssh_target.unwrap_or_default(),
+                        h.install_dir.unwrap_or_default(),
+                        h.service_name.unwrap_or_default(),
+                        h.current_commit,
+                        reason.clone(),
+                    ));
+                }
+                return (a_results, a_errors);
+            }
+        };
+        emit_event(
+            &tx,
+            "release",
+            "attested",
+            "running",
+            35,
+            format!(
+                "Downloading & verifying signed release {} (SHA-256 {})...",
+                meta.tag,
+                &meta.archive_sha256[..12]
+            ),
+            None,
+        );
+        let built = match crate::attested::prepare_verified_attested_build(
+            Path::new("gh"),
+            &meta,
+            dl_dir.path(),
+        )
+        .await
+        {
+            Ok(b) => Arc::new(b),
+            Err(reason) => {
+                let msg = format!("Signed release verification failed: {reason}");
+                a_errors.push(msg.clone());
+                for h in active_hosts {
+                    let target_key = host_target_key(&h.uuid, &h.host_ip, &h.name);
+                    a_results.push(fail_host_deploy(
+                        &tx,
+                        &target_key,
+                        h.uuid,
+                        h.name,
+                        h.host_ip,
+                        h.ssh_target.unwrap_or_default(),
+                        h.install_dir.unwrap_or_default(),
+                        h.service_name.unwrap_or_default(),
+                        h.current_commit,
+                        msg.clone(),
+                    ));
+                }
+                return (a_results, a_errors);
+            }
+        };
+        let mut deploy_set = JoinSet::new();
+        for host in active_hosts {
+            let aliases = host_cancel_aliases(&host);
+            if cancel_reg.is_any_cancelled(&aliases) {
+                let target_key = host_target_key(&host.uuid, &host.host_ip, &host.name);
+                a_results.push(cancelled_host_deploy(
+                    &tx,
+                    &target_key,
+                    &host,
+                    format!("Cancelled update for {}", host.name),
+                    true,
+                ));
+                continue;
+            }
+            let rel = Arc::clone(&built);
+            let strict = req.strict_ssh_host_key;
+            let tx_c = tx.clone();
+            let cancel_c = Arc::clone(&cancel_reg);
+            deploy_set.spawn(async move {
+                deploy_release_to_host(host, rel, strict, tx_c, cancel_c).await
+            });
+        }
+        while let Some(res) = deploy_set.join_next().await {
+            match res {
+                Ok(hr) => {
+                    if let Some(ref e) = hr.error {
+                        a_errors.push(format!("{}: {e}", hr.name));
+                    }
+                    a_results.push(hr);
+                }
+                Err(e) => a_errors.push(format!("Attested host deploy task panicked: {e}")),
+            }
+        }
+        drop(dl_dir);
+        (a_results, a_errors)
+    };
+
+    let (
+        (pipeline_host_results, pipeline_host_errors),
+        (attested_host_results, attested_host_errors),
+        client_build_res,
+    ) = tokio::join!(host_pipeline_fut, attested_pipeline_fut, client_build_fut);
     drop(_wt_lock);
     host_results.extend(pipeline_host_results);
+    host_results.extend(attested_host_results);
     errors.extend(pipeline_host_errors);
+    errors.extend(attested_host_errors);
 
     let mut client_staged_app = None;
     let mut client_swap_spawned = false;

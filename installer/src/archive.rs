@@ -1101,7 +1101,7 @@ pub fn extract_archive_auto(
     }
 }
 
-async fn resolve_curl_bin_and_tls_flag() -> (&'static str, &'static str) {
+pub(crate) async fn resolve_curl_bin_and_tls_flag() -> (&'static str, &'static str) {
     let candidates = [
         "/opt/homebrew/opt/curl/bin/curl",
         "/usr/local/opt/curl/bin/curl",
@@ -1130,6 +1130,87 @@ async fn resolve_curl_bin_and_tls_flag() -> (&'static str, &'static str) {
         }
     }
     (chosen, tls_flag)
+}
+
+/// Fetches a bounded HTTPS response body via `curl` (HTTPS-only, TLS 1.2/1.3).
+/// Optional bearer token is passed via curl's stdin config (`-K -`) so it never appears in argv.
+pub(crate) async fn fetch_https_bytes(
+    url: &str,
+    max_bytes: u64,
+    accept: Option<&str>,
+    bearer_token: Option<&str>,
+) -> Result<Vec<u8>, ArchiveError> {
+    let valid_url = validate_https_url(url)?;
+    let max_arg = max_bytes.to_string();
+    let (curl_bin, tls_flag) = resolve_curl_bin_and_tls_flag().await;
+    let mut cfg = String::new();
+    if let Some(a) = accept {
+        if a.contains(['\r', '\n', '"', '\\']) {
+            return Err(ArchiveError::DownloadFailed("invalid Accept header".into()));
+        }
+        cfg.push_str(&format!("header = \"Accept: {a}\"\n"));
+    }
+    if let Some(tok) = bearer_token {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            if trimmed.contains(['\r', '\n', '"', '\\']) {
+                return Err(ArchiveError::DownloadFailed("invalid auth token".into()));
+            }
+            cfg.push_str(&format!("header = \"Authorization: Bearer {trimmed}\"\n"));
+        }
+    }
+
+    let mut cmd = tokio::process::Command::new(curl_bin);
+    cmd.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        tls_flag,
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "60",
+        "--max-filesize",
+        &max_arg,
+        "--header",
+        "User-Agent: sds-installer",
+    ]);
+    if !cfg.is_empty() {
+        cmd.args(["-K", "-"]).stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .arg("--")
+        .arg(&valid_url);
+
+    let mut child = cmd.spawn()?;
+    if !cfg.is_empty() {
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(cfg.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+    }
+    let output = child.wait_with_output().await?;
+    if !output.status.success() {
+        return Err(ArchiveError::DownloadFailed(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    if output.stdout.len() as u64 > max_bytes {
+        return Err(ArchiveError::SizeLimitExceeded {
+            actual: output.stdout.len() as u64,
+            max: max_bytes,
+        });
+    }
+    Ok(output.stdout)
 }
 
 /// Downloads an HTTPS release artifact via `curl` (HTTPS-only, TLS 1.3 enforced where supported;

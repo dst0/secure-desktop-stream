@@ -4,7 +4,9 @@ use crate::archive::{
     extract_archive_auto, inspect_binary_header, verify_archive_file, write_atomic, BinaryFormat,
     ExtractionLimits, MAX_ARCHIVE_BYTES,
 };
-use crate::attested::{install_attested_release, AttestedInstallRequest, ReleaseId};
+use crate::attested::{
+    install_attested_release, install_latest_attested_release, AttestedInstallRequest, ReleaseId,
+};
 use crate::config_gen::{
     generate_host_bundle, DesktopPrivilegeMode, EncoderKind, FirewallBackend, HostConfigParams,
     HostProfileKind,
@@ -582,11 +584,24 @@ pub enum Commands {
         #[arg(long)]
         host: String,
         /// Full id of the commit on main that the reviewed pull request was merged as
-        #[arg(long)]
-        commit: String,
+        #[arg(
+            long,
+            required_unless_present = "latest",
+            requires = "sha256",
+            conflicts_with = "latest"
+        )]
+        commit: Option<String>,
         /// SHA-256 of the release archive; a file with another hash is refused
-        #[arg(long)]
-        sha256: String,
+        #[arg(
+            long,
+            required_unless_present = "latest",
+            requires = "commit",
+            conflicts_with = "latest"
+        )]
+        sha256: Option<String>,
+        /// Automatically discover and verify the latest signed Sunshine host GitHub Release
+        #[arg(long, conflicts_with_all = ["commit", "sha256"])]
+        latest: bool,
         #[arg(long)]
         repo_root: Option<PathBuf>,
         #[arg(long)]
@@ -1741,17 +1756,11 @@ pub fn run_cli_status(cli: Cli) -> u8 {
             host,
             commit,
             sha256,
+            latest,
             repo_root,
             strict_ssh_host_key,
             dry_run,
         } => {
-            let release = match ReleaseId::parse(&commit, &sha256) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return 2;
-                }
-            };
             let rt = match Runtime::new() {
                 Ok(r) => r,
                 Err(e) => {
@@ -1765,18 +1774,40 @@ pub fn run_cli_status(cli: Cli) -> u8 {
                     println!("[{}%] [{}] {}", ev.progress_pct, ev.phase, ev.message);
                 }
             });
-            let req = AttestedInstallRequest {
-                repo_root,
-                release,
-                host,
-                strict_ssh_host_key,
-                dry_run,
+            let res = if latest {
+                rt.block_on(install_latest_attested_release(
+                    std::path::Path::new("gh"),
+                    &host,
+                    repo_root.as_deref(),
+                    strict_ssh_host_key,
+                    dry_run,
+                    Some(tx),
+                ))
+            } else {
+                let (Some(commit), Some(sha256)) = (commit, sha256) else {
+                    eprintln!("Either --latest or both --commit and --sha256 are required");
+                    return 2;
+                };
+                let release = match ReleaseId::parse(&commit, &sha256) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 2;
+                    }
+                };
+                let req = AttestedInstallRequest {
+                    repo_root,
+                    release,
+                    host,
+                    strict_ssh_host_key,
+                    dry_run,
+                };
+                rt.block_on(install_attested_release(
+                    std::path::Path::new("gh"),
+                    &req,
+                    Some(tx),
+                ))
             };
-            let res = rt.block_on(install_attested_release(
-                std::path::Path::new("gh"),
-                &req,
-                Some(tx),
-            ));
             let _ = rt.block_on(printer);
             match res {
                 Ok(r) => {
@@ -1869,11 +1900,13 @@ mod tests {
             Commands::FleetInstallRelease {
                 host,
                 sha256,
+                latest,
                 dry_run,
                 ..
             } => {
                 assert_eq!(host, "linux-host");
-                assert_eq!(sha256, sha);
+                assert_eq!(sha256.as_deref(), Some(sha.as_str()));
+                assert!(!latest);
                 assert!(!dry_run);
             }
             _ => panic!("expected FleetInstallRelease"),
@@ -1883,6 +1916,44 @@ mod tests {
             args.drain(missing..missing + 2);
             assert!(Cli::try_parse_from(args).is_err());
         }
+        match Cli::try_parse_from([
+            "sds-installer",
+            "fleet-install-release",
+            "--host",
+            "linux-host",
+            "--latest",
+            "--dry-run",
+        ])
+        .unwrap()
+        .command
+        .unwrap()
+        {
+            Commands::FleetInstallRelease {
+                host,
+                commit,
+                sha256,
+                latest,
+                dry_run,
+                ..
+            } => {
+                assert_eq!(host, "linux-host");
+                assert!(commit.is_none());
+                assert!(sha256.is_none());
+                assert!(latest);
+                assert!(dry_run);
+            }
+            _ => panic!("expected FleetInstallRelease --latest"),
+        }
+        assert!(Cli::try_parse_from([
+            "sds-installer",
+            "fleet-install-release",
+            "--host",
+            "linux-host",
+            "--latest",
+            "--commit",
+            "0123456789abcdef0123456789abcdef01234567",
+        ])
+        .is_err());
     }
 
     #[test]

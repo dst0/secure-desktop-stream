@@ -62,7 +62,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
-      contents: read
+      contents: write
       id-token: write
       attestations: write
     steps:
@@ -91,9 +91,57 @@ jobs:
 
       # In the same job as the build: the certificate then says where the build itself ran.
       - name: Sign the build provenance
+        id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/release/sunshine-host-release.tar.gz
+
+      - name: Publish signed GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+          SUNSHINE_COMMIT: ${{ steps.build.outputs.sunshine_commit }}
+          VERSION: ${{ steps.build.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          test -s "$BUNDLE_PATH"
+          cp "$BUNDLE_PATH" "$RUNNER_TEMP/release/sunshine-host-release.intoto.jsonl"
+          built_utc=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          sunshine_short=${SUNSHINE_COMMIT:0:8}
+          umbrella_short=${GITHUB_SHA:0:8}
+          tag="sunshine-host-${sunshine_short}-${umbrella_short}"
+          RELEASE_DIR="$RUNNER_TEMP/release" BUILT_UTC="$built_utc" python3 - <<'PY'
+          import json, os, pathlib
+          meta = {
+              "schema": 1,
+              "commit": os.environ["GITHUB_SHA"],
+              "sunshine_commit": os.environ["SUNSHINE_COMMIT"],
+              "version": os.environ["VERSION"],
+              "archive_name": "sunshine-host-release.tar.gz",
+              "archive_sha256": os.environ["SHA256"],
+              "bundle_name": "sunshine-host-release.intoto.jsonl",
+              "built_utc": os.environ["BUILT_UTC"],
+              "run_url": os.environ["RUN_URL"],
+          }
+          path = pathlib.Path(os.environ["RELEASE_DIR"]) / "sunshine-host-release.json"
+          path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+          PY
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            notes=$(printf 'Signed Sunshine host build `%s` (version `%s`).\n\n- Umbrella commit: `%s`\n- Sunshine commit: `%s`\n- Archive SHA-256: `%s`\n- Workflow run: %s\n\nInstall latest:\n```bash\nsds-installer fleet-install-release --host <ssh-alias> --latest\n```\n\nInstall pinned:\n```bash\nsds-installer fleet-install-release --host <ssh-alias> --commit %s --sha256 %s\n```\n' \
+              "$sunshine_short" "$VERSION" "$GITHUB_SHA" "$SUNSHINE_COMMIT" "$SHA256" "$RUN_URL" "$GITHUB_SHA" "$SHA256")
+            gh release create "$tag" \
+              "$RUNNER_TEMP/release/sunshine-host-release.tar.gz" \
+              "$RUNNER_TEMP/release/sunshine-host-release.json" \
+              "$RUNNER_TEMP/release/sunshine-host-release.intoto.jsonl" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Sunshine Host $VERSION ($sunshine_short)" \
+              --notes "$notes" \
+              --prerelease \
+              --latest=false
+          fi
 
       - name: Keep the archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
