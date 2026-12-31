@@ -22,6 +22,10 @@ If applying templates manually instead of using `sds-installer gen-config`:
 - User units in `~/.config/systemd/user/` (`sds-host-audio.service`, `sds-host-wayland.service`, `sds-host-sunshine.service`) plus drop-ins under `sds-host-wayland.service.d/` (`20-private-audio.conf`, optional `50-no-new-privileges.conf`) and `sds-host-sunshine.service.d/` (`20-private-audio.conf`, `35-private-wayland-input.conf`, `40-native-file-clipboard.conf`, optional `36-dual-display-default.conf`).
 - Private LXQt configs in `~/.config/sds-host-desktop/` (`lxqt/lxqt.conf`, `lxqt/panel.conf`, `pcmanfm-qt/sds-host/settings.conf`, `user-dirs.dirs`) and PipeWire mic priority rule in `~/.config/sds-host-sunshine/config/pipewire/client.conf.d/50-sds-microphone-priority.conf`.
 
+## Troubleshooting
+
+See [docs/LINUX-WAYLAND-TROUBLESHOOTING.md](../../docs/LINUX-WAYLAND-TROUBLESHOOTING.md) for headless `labwc`/systemd readiness, `pixman` fallback on small-BAR GPUs, PipeWire audio/mic priority and firewall rules, Wayland clipboard caveats, and isolated `XDG_CONFIG_HOME` desktop quirks.
+
 ## Generating a Concrete Instance Bundle
 
 ```bash
